@@ -574,8 +574,9 @@ def is_docker_vm(command: str) -> bool:
 
 
 def foreign_processes(processes: Dict[int, Tuple[int, float, str]], root_pid: int,
-                      own_roots: Iterable[int] = (), daemons: Iterable[int] = ()) -> List[dict]:
-    """Processes above the reporting threshold, without the harness's own and the Docker VM.
+                      own_roots: Iterable[int] = (), daemons: Iterable[int] = (),
+                      threshold: float = HOST_PROCESS_MIN_PCT) -> List[dict]:
+    """Processes at or above `threshold` % CPU, without the harness's own and the Docker VM.
 
     On macOS and Windows the database runs inside the VM, so the VM's process
     is the harness's own load. Other containers are counted from `docker stats`.
@@ -594,7 +595,7 @@ def foreign_processes(processes: Dict[int, Tuple[int, float, str]], root_pid: in
     return sorted(
         ({"pid": pid, "cpu_pct": cpu, "command": command[-60:]}
          for pid, (_, cpu, command) in processes.items()
-         if pid not in own and cpu >= HOST_PROCESS_MIN_PCT and not is_docker_vm(command)),
+         if pid not in own and cpu >= threshold and not is_docker_vm(command)),
         key=lambda item: -item["cpu_pct"],
     )
 
@@ -748,17 +749,24 @@ def host_load(backend: "Backend", with_docker: bool = True) -> dict:
         ci_jobs = sorted({f"{pid} {command[-80:]}" for pid, (_, _, command) in processes.items() if is_ci_job(command)})
     daemons = docker_daemons(after) if platform.system() == "Linux" else []
     foreign = foreign_processes(processes, os.getpid(), own, daemons)
+    foreign_cpu = sum(item["cpu_pct"] for item in foreign)
+    if platform.system() == "Linux":
+        # Every foreign process, as the readings in the window count (host CPU less the harness's):
+        # 70 processes at 4 % each are 280 %, not 0 (validate-76-findings, claim 7). The list still
+        # names only those at 5 % or more. macOS keeps the threshold: `ps` there is the only reading.
+        foreign_cpu = sum(item["cpu_pct"] for item in foreign_processes(processes, os.getpid(), own, daemons, threshold=0.0))
     stats = None
     if with_docker:
         stats = run_cmd(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}"], check=False)
         if stats.returncode == 0 and platform.system() != "Linux":
             # Inside the VM, which `ps` no longer counts. On Linux the processes are the host's.
-            foreign = sorted(foreign + other_containers_cpu(stats.stdout.splitlines(), backend.project),
-                             key=lambda item: -item["cpu_pct"])
+            others = other_containers_cpu(stats.stdout.splitlines(), backend.project)
+            foreign = sorted(foreign + others, key=lambda item: -item["cpu_pct"])
+            foreign_cpu += sum(item["cpu_pct"] for item in others)
     return {
         "load_1m": load_1m, "load_5m": load_5m, "load_15m": load_15m,
         "cpus": os.cpu_count(),
-        "foreign_cpu_pct": sum(item["cpu_pct"] for item in foreign),
+        "foreign_cpu_pct": foreign_cpu,
         "processes_above_5pct": foreign,
         "ci_jobs": ci_jobs,
         "docker_limits_gib": docker_limits_gib(stats.stdout.splitlines()) if stats is not None and stats.returncode == 0 else None,

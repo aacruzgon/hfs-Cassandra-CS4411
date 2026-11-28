@@ -1376,6 +1376,31 @@ class LightWatchTests(unittest.TestCase):
         own = bench.own_processes(processes, [self.HARNESS, self.DOCKERD, self.CONTAINERD, self.SHIM], daemons)
         self.assertEqual(own, sorted([self.HARNESS, self.DOCKERD, self.CONTAINERD, self.SHIM, self.POSTMASTER, self.BACKEND]))
 
+    def linux_host_load(self, processes_at):
+        """host_load on a faked Linux: `processes_at` is a list of CPU percentages over the 2 s reading."""
+        ticks = 100
+        before = {1000 + i: (1, "worker", 0, 1000, "") for i in range(len(processes_at))}
+        after = {pid: (1, "worker", round(pct / 100 * ticks * bench.LINUX_CPU_INTERVAL_SECONDS), 1000, "")
+                 for pid, pct in zip(before, processes_at)}
+        readings = iter([before, after])
+        backend = argparse.Namespace(port=1, container_id=lambda: "", project="t")
+        with mock.patch.object(bench.platform, "system", return_value="Linux"), \
+                mock.patch.object(bench, "read_proc", side_effect=lambda **k: next(readings)), \
+                mock.patch.object(bench.time, "sleep"), mock.patch.object(bench.os, "sysconf", return_value=ticks), \
+                mock.patch.object(bench, "own_database_pid", return_value=[]), \
+                mock.patch.object(bench, "read_cmdline", return_value="worker"):
+            return bench.host_load(backend, with_docker=False)
+
+    def test_many_small_processes_count_before_a_run(self):
+        # As the window counts them: 60 processes at 4.5 % are 270 %, though none is named.
+        record = self.linux_host_load([4.5] * 60)
+        self.assertAlmostEqual(record["foreign_cpu_pct"], 270.0)
+        self.assertEqual(record["processes_above_5pct"], [])
+        self.assertFalse(bench.host_is_quiet(record))
+        control = self.linux_host_load([4.5] * 10 + [50.0])
+        self.assertAlmostEqual(control["foreign_cpu_pct"], 95.0)
+        self.assertEqual([p["cpu_pct"] for p in control["processes_above_5pct"]], [50.0])
+
     def test_a_daemon_counts_without_its_reaped_children(self):
         watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)
         watch.own, watch.daemons, watch.seen = [self.HARNESS, self.DOCKERD], [self.DOCKERD], set()

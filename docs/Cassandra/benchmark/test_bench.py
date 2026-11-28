@@ -1737,6 +1737,14 @@ class ResumeSettingsTests(unittest.TestCase):
                                                         "hfs_binary_sha256": "c" * 64})
         self.assertEqual(measured, 0)
 
+    def test_an_interleaved_resume_checks_the_cell_s_other_runs(self):
+        # overnight's interleaved parts measure one run of a cell (only_run); run 1 was recorded at duration 1.
+        with tempfile.TemporaryDirectory() as root:
+            run_fake_cell(FakePostgres(cell_args()), cell_args(), root)
+            resumed = cell_args(resume=True, duration=120, runs=2, only_run=2)
+            with self.assertRaisesRegex(bench.Failure, "duration_s"):
+                run_fake_cell(FakePostgres(resumed), resumed, root)
+
     def test_resume_with_the_same_settings_skips_the_run(self):
         with tempfile.TemporaryDirectory() as root:
             run_fake_cell(FakePostgres(cell_args()), cell_args(), root)

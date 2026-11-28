@@ -2657,6 +2657,13 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
     # An interleaved night runs one repetition of a cell at a time (overnight's --order).
     only = getattr(args, "only_run", None)
     numbers = [only] if only else list(range(1, args.runs + 1))
+    if args.resume:
+        # Every run the cell has recorded, not only those this call measures: an interleaved night's
+        # part measures one, and a sibling from an earlier part with other settings would mix with it
+        # (pr76-fixes-reaudit, F2). already_done refuses on a difference.
+        for path in sorted(cell_dir.glob("run*/run.json")):
+            if path.parent.name[3:].isdigit():
+                already_done(int(path.parent.name[3:]))
     if cell_refused() or all(already_done(n) for n in numbers):
         log(f"skip {cell_id(dataset.size, op, vus)}: already recorded")
         return True

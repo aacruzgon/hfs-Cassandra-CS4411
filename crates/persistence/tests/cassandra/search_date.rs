@@ -8,10 +8,10 @@ mod date_boundary_suite;
 mod date_instant_suite;
 #[path = "../search/date_minute_index_suite.rs"]
 mod date_minute_index_suite;
-#[path = "../search/date_period_suite.rs"]
-mod date_period_suite;
 #[path = "../search/date_precision_suite.rs"]
 mod date_precision_suite;
+#[path = "search_date/period_cases.rs"]
+mod period_cases;
 
 use helios_fhir::FhirVersion;
 
@@ -52,7 +52,7 @@ date_parity_test!(
 date_parity_test!(
     #[ignore = "requires Cassandra's Step 6 search framework (#128)"]
     date_parity_periods,
-    date_period_suite::date_period_prefixes
+    period_cases::date_period_prefixes
 );
 
 // The direct slice-level instant regression in date.rs runs in the node job.

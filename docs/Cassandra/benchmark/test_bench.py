@@ -1641,7 +1641,7 @@ CELL_METRICS = {"container": {"mem_limit_bytes": 1}, "s2xx": 100, "completed": 1
                 "host_slept_s": 0.0, "measure_wall_s": 1.0}
 
 
-def run_fake_cell(backend, args, root, op="read"):
+def run_fake_cell(backend, args, root, op="read", environment=None):
     """bench.run_cell once, with HFS, k6 and the load faked; returns (ok, run.json, the number of measurements)."""
     path = Path(root) / "patient-observation-10.ndjson"
     path.write_text("{}\n")
@@ -1659,7 +1659,8 @@ def run_fake_cell(backend, args, root, op="read"):
             mock.patch.object(bench, "log"), \
             mock.patch.object(bench, "wait_for_quiet_host", return_value={"busy": False, "load_1m": 0.0, "foreign_cpu_pct": 0.0,
                                                                           "docker_limits_gib": 0.0, "ci_jobs": []}):
-        ok = bench.run_cell(args, backend, dataset, op, 8, 10, Path(root), {"hfs_commit": "x", "hfs_build_profile": "release"})
+        ok = bench.run_cell(args, backend, dataset, op, 8, 10, Path(root),
+                            environment or {"hfs_commit": "x", "hfs_build_profile": "release"})
     run = json.loads((Path(root) / backend.label / "10" / op / "c8" / "run1" / "run.json").read_text())
     return ok, run, len(measured)
 
@@ -1713,6 +1714,28 @@ class ResumeSettingsTests(unittest.TestCase):
                 resumed = cell_args(resume=True, **{change: value})
                 with self.assertRaisesRegex(bench.Failure, named):
                     run_fake_cell(FakePostgres(resumed), resumed, root)
+
+    def test_resume_with_another_hfs_is_refused(self):
+        # pr76-fixes-reaudit, F3: another commit, or another binary at one commit.
+        first = {"hfs_commit": "x", "hfs_build_profile": "release", "hfs_binary_sha256": "a" * 64}
+        for key, value in (("hfs_commit", "y"), ("hfs_binary_sha256", "b" * 64)):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as root:
+                run_fake_cell(FakePostgres(cell_args()), cell_args(), root, environment=first)
+                with self.assertRaisesRegex(bench.Failure, key):
+                    run_fake_cell(FakePostgres(cell_args(resume=True)), cell_args(resume=True), root,
+                                  environment=dict(first, **{key: value}))
+
+    def test_a_record_without_a_binary_hash_is_compared_on_the_rest(self):
+        with tempfile.TemporaryDirectory() as root:
+            run_fake_cell(FakePostgres(cell_args()), cell_args(), root)  # no hfs_binary_sha256 in the environment
+            path = next(Path(root).glob("*/10/read/c8/run1/run.json"))
+            record = json.loads(path.read_text())
+            record.pop("hfs_binary_sha256")
+            path.write_text(json.dumps(record))
+            _, _, measured = run_fake_cell(FakePostgres(cell_args(resume=True)), cell_args(resume=True), root,
+                                           environment={"hfs_commit": "x", "hfs_build_profile": "release",
+                                                        "hfs_binary_sha256": "c" * 64})
+        self.assertEqual(measured, 0)
 
     def test_resume_with_the_same_settings_skips_the_run(self):
         with tempfile.TemporaryDirectory() as root:

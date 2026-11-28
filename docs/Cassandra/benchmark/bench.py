@@ -2610,8 +2610,10 @@ def check_restored(hfs: Hfs, dataset: "Dataset") -> None:
         raise Failure(f"the restored database answered {status} for {first}")
 
 
-# What a recorded run must match for --resume to count it: the measurement's own settings.
-RESUME_KEYS = ("duration_s", "warmup_s", "target_rate", "mode", "profile", "max_vus")
+# What a recorded run must match for --resume to count it: the measurement's own settings, and the
+# hfs that served it (pr76-fixes-reaudit, F3): a rebuilt binary mid-matrix is the likelier mix.
+# A key a record lacks (it predates the key) is not compared.
+RESUME_KEYS = ("duration_s", "warmup_s", "target_rate", "mode", "profile", "max_vus", "hfs_commit", "hfs_binary_sha256")
 
 
 def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: str, vus: int,
@@ -2626,6 +2628,7 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
         "dataset_file": dataset.path.name, "dataset_sha256": dataset.sha256,
         "dataset_verified": dataset.verified, "reset": args.reset, "synchronous_commit": backend.baseline if backend.name == "postgres" else None,
         "hfs_commit": environment["hfs_commit"], "hfs_build_profile": environment["hfs_build_profile"],
+        "hfs_binary_sha256": environment.get("hfs_binary_sha256", ""),
     }
 
     def already_done(number: int) -> bool:
@@ -2942,7 +2945,7 @@ RUN_FIELDS = [
     "cassandra_dropped_messages", "cassandra_pending_after", "cassandra_blocked",
 ] + [
     # Added after the night of 2026-11-28 (validate-76-findings).
-    "collector_errors", "host_irq_softirq_steal_max_pct", "host_foreign_cpu_raw_min_pct",
+    "collector_errors", "host_irq_softirq_steal_max_pct", "host_foreign_cpu_raw_min_pct", "hfs_binary_sha256",
 ]
 
 SUMMARY_KEY = [

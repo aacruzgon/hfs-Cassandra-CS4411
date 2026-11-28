@@ -7,7 +7,7 @@ The harness of roadmap row 0.6 (`docs/Cassandra/development-roadmap.md`): open-l
 | `bench.py` | The driver: fetches k6, resets the database, loads the dataset, warms up, measures, records the environment, writes the CSVs. Python 3.9 or later, standard library only. |
 | `load.js` | The k6 script: one operation at a time, open-loop or closed-loop. |
 | `rates.json` | The calibrated arrival rates, one per dataset size, operation and concurrency. **Committed.** Written by `bench.py calibrate` on the benchmark machine. |
-| `test_bench.py` | Tests for the analysis (no Docker or server): `python3 docs/Cassandra/benchmark/test_bench.py`. |
+| `test_bench.py` | Tests for the analysis (no Docker or server): `python3 -I docs/Cassandra/benchmark/test_bench.py`, from any directory. |
 
 ## What a run does
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for bench.py's analysis. No Docker, k6 or server needed.
 
-    python3 docs/Cassandra/benchmark/test_bench.py
+    python3 -I docs/Cassandra/benchmark/test_bench.py
 """
 
 import argparse
@@ -20,7 +20,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import bench
+# From the file's own directory, also under `python3 -I`, which adds no script directory to sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench  # noqa: E402
 
 
 def write_k6_csv(path: Path, rows) -> None:
@@ -1599,6 +1601,15 @@ class MetricsScrapeTests(unittest.TestCase):
             path = Path(root) / "metrics.txt"
             bench.scrape_metrics(self.serve(short_by=0), path)
             self.assertTrue(path.read_text().startswith("# HELP up"))
+
+
+class IsolatedModeTests(unittest.TestCase):
+    def test_the_tests_run_under_python_isolated_mode(self):
+        # -I adds neither the script's directory nor the current one to sys.path (validate-76-findings, claim 13).
+        test = "MetricsScrapeTests.test_a_full_answer_is_kept"
+        result = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), test],
+                                cwd=tempfile.gettempdir(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr[-500:])
 
 
 class CollectorTests(unittest.TestCase):

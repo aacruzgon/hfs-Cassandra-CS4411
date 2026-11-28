@@ -6,10 +6,10 @@
 //!
 //! 1. charges the candidate cap and point-reads R1 (5.1, steps 4 and 7);
 //! 2. runs the tag check: kept only if R1 exists, is live, and one of the
-//!    candidate's index rows carries R1's `version_id`. Every row tagged
-//!    otherwise is stale and is queued for repair with this R1 (`repair.rs`,
-//!    "Step 6's contract"), so a hidden candidate and a kept one with a
-//!    leftover row are both repaired;
+//!    candidate's index rows carries R1's `version_id`. On a page, every row
+//!    tagged otherwise is stale and is queued for repair with this R1
+//!    (`repair.rs`, "Step 6's contract"), so a hidden candidate and a kept
+//!    one with a leftover row are both repaired; a count queues none;
 //! 3. applies the residuals on R1's columns: the FHIR version (G34) and
 //!    `_lastUpdated` on `resources.last_updated` (5.8);
 //! 4. checks the candidate against the rest of the search: the driving
@@ -36,7 +36,7 @@ use super::paging::{self, OrderKey};
 use super::planner::Checks;
 use super::{
     BATCH_ROWS, CandidateBudget, DEFAULT_PAGE_SIZE, ParamPlan, R1_CONCURRENCY, ReadCtx,
-    Undecodable, finish_page_in, max_candidates, stored_resource,
+    Undecodable, finish_page_in, max_candidates, queue_repair, stored_resource,
 };
 use crate::backends::cassandra::backend::CassandraBackend;
 use crate::backends::cassandra::index_keys::IndexKey;
@@ -83,7 +83,7 @@ impl CassandraBackend {
                 &filter,
                 &position,
                 &budget,
-                &mut repairs,
+                Some(&mut repairs),
                 Some(page_size + 1),
             )
             .await;
@@ -98,7 +98,7 @@ impl CassandraBackend {
 
     /// Every match of `driver`, counted: the stream run to the end, with
     /// tag checks, under the cap; a filtered `search_count` queues no
-    /// repairs (walkthrough 5.9).
+    /// repairs (walkthrough 5.9; `repair.rs`, "Step 6's contract").
     pub(super) async fn plan_count(
         &self,
         tenant: &TenantContext,
@@ -108,11 +108,10 @@ impl CassandraBackend {
     ) -> StorageResult<u64> {
         let filter = LastUpdatedFilter::of(query)?;
         let budget = CandidateBudget::new(max_candidates());
-        let mut unrun = RepairContext::new(tenant.tenant_id().as_str());
         let first = paging::Position::First(driver.order());
         let scan = self
             .plan_scan(
-                tenant, query, driver, checks, &filter, &first, &budget, &mut unrun, None,
+                tenant, query, driver, checks, &filter, &first, &budget, None, None,
             )
             .await?;
         Ok(scan.matched as u64)
@@ -120,6 +119,8 @@ impl CassandraBackend {
 
     /// The loop of the module docs. With `keep` set, returns the first
     /// `keep` kept resources; with `None`, reads to the end and only counts.
+    /// `repairs` is `None` for a count, which queues none (`repair.rs`,
+    /// "Step 6's contract").
     #[allow(clippy::too_many_arguments)]
     async fn plan_scan(
         &self,
@@ -130,7 +131,7 @@ impl CassandraBackend {
         filter: &LastUpdatedFilter,
         position: &paging::Position,
         budget: &CandidateBudget,
-        repairs: &mut RepairContext,
+        mut repairs: Option<&mut RepairContext>,
         keep: Option<usize>,
     ) -> StorageResult<PlanScan> {
         let tenant_id = tenant.tenant_id().as_str();
@@ -169,28 +170,33 @@ impl CassandraBackend {
                 }
                 previous = Some(key);
 
-                // The tag check (5.1, step 4).
+                // The tag check (5.1, step 4), which on a page queues every
+                // stale row for repair.
                 let live_version = r1
                     .as_ref()
                     .filter(|r1| !r1.is_deleted())
                     .map(|r1| r1.version_id);
-                let stale: Vec<StaleIndexRow> = candidate
-                    .rows
-                    .iter()
-                    .filter(|row| Some(row.version_id) != live_version)
-                    .filter_map(|row| {
-                        StaleIndexRow::new(row.key.clone(), row.last_updated, row.version_id)
-                            .map_err(|error| repairs.skip_undecodable(table_of(&row.key), &error))
-                            .ok()
-                    })
-                    .collect();
+                if let Some(repairs) = repairs.as_deref_mut() {
+                    let stale: Vec<StaleIndexRow> = candidate
+                        .rows
+                        .iter()
+                        .filter(|row| Some(row.version_id) != live_version)
+                        .filter_map(|row| {
+                            StaleIndexRow::new(row.key.clone(), row.last_updated, row.version_id)
+                                .map_err(|error| {
+                                    repairs.skip_undecodable(table_of(&row.key), &error)
+                                })
+                                .ok()
+                        })
+                        .collect();
+                    if !stale.is_empty() {
+                        queue_repair(repairs, resource_type, &candidate.id, r1.clone(), stale);
+                    }
+                }
                 let tagged = candidate
                     .rows
                     .iter()
                     .any(|row| Some(row.version_id) == live_version);
-                if !stale.is_empty() {
-                    repairs.queue(resource_type, &candidate.id, r1.clone(), stale);
-                }
                 let Some(r1) = r1.filter(|_| tagged) else {
                     return Ok(None);
                 };
@@ -243,7 +249,7 @@ impl CassandraBackend {
             }
         }
         drop(checked);
-        undecodable.drain_into(repairs);
+        undecodable.drain_or_log(repairs, tenant_id);
         Ok(scan)
     }
 }
@@ -720,6 +726,48 @@ mod node_tests {
                 .unwrap(),
             2,
             "a count counts each resource once, as a page keeps it once"
+        );
+    }
+
+    /// A filtered count queues no repair (`repair.rs`, "Step 6's contract";
+    /// walkthrough 5.9), while a page of the same plan queues its stale row.
+    #[tokio::test]
+    async fn a_plan_count_queues_no_repair() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-engine-count-no-repair");
+        let made = create_patients(&backend, &tenant, 2).await;
+        let day = |n: i64| {
+            DateTime::<Utc>::from_timestamp(0, 0).unwrap() + chrono::Duration::days(10_000 + n)
+        };
+        let plan = ListPlan(vec![
+            date_candidate(day(1), &made[0].1, 1),
+            date_candidate(day(2), &made[1].1, 99), // stale: R1 is at version 1
+        ]);
+        let query = SearchQuery::new("Patient");
+        super::super::repair_probe::take();
+
+        let count = backend
+            .plan_count(&tenant, &query, &plan, &Checks::none())
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "the stale candidate is hidden");
+        assert_eq!(
+            super::super::repair_probe::take(),
+            0,
+            "a count queued a repair"
+        );
+
+        backend
+            .plan_search(&tenant, &query.with_count(10), &plan, &Checks::none())
+            .await
+            .unwrap();
+        assert_eq!(
+            super::super::repair_probe::take(),
+            1,
+            "a page queues the stale row"
         );
     }
 

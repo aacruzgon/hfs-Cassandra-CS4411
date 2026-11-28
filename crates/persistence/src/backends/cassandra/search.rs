@@ -204,6 +204,15 @@ impl Undecodable {
             repairs.skip_undecodable(table, &error);
         }
     }
+
+    /// Hands every recorded row to `repairs`; with none, as for a count,
+    /// to a context that only logs them, since it never runs.
+    fn drain_or_log(&self, repairs: Option<&mut RepairContext>, tenant_id: &str) {
+        match repairs {
+            Some(repairs) => self.drain_into(repairs),
+            None => self.drain_into(&mut RepairContext::new(tenant_id)),
+        }
+    }
 }
 
 /// What every read of a search needs.
@@ -1063,7 +1072,7 @@ impl CassandraBackend {
                 filter,
                 position,
                 budget,
-                repairs,
+                Some(repairs),
                 Some(page_size + 1),
             )
             .await?;
@@ -1074,7 +1083,8 @@ impl CassandraBackend {
     /// batches after `position`, and tag-checks each row that passes
     /// `filter` and the FHIR version (walkthrough 5.1). With `keep` set,
     /// returns the first `keep` kept resources; with `None`, reads to the
-    /// end and only counts them (`search_count`, 5.9).
+    /// end and only counts them (`search_count`, 5.9). `repairs` is `None`
+    /// for a count, which queues none (`repair.rs`, "Step 6's contract").
     #[allow(clippy::too_many_arguments)]
     async fn type_scan(
         &self,
@@ -1084,7 +1094,7 @@ impl CassandraBackend {
         filter: &LastUpdatedFilter,
         position: Position,
         budget: &CandidateBudget,
-        repairs: &mut RepairContext,
+        mut repairs: Option<&mut RepairContext>,
         keep: Option<usize>,
     ) -> StorageResult<TypeScan> {
         let tenant_id = tenant.tenant_id().as_str();
@@ -1137,8 +1147,8 @@ impl CassandraBackend {
                 }
             })
             .buffered(R1_CONCURRENCY);
-        // In order: the tag check, which queues what it hides for repair,
-        // and the FHIR version on R1 (G34).
+        // In order: the tag check, which queues what it hides for repair
+        // (a page only), and the FHIR version on R1 (G34).
         let tagged = read.filter_map(|read| {
             let tagged = read.and_then(|(row, r1)| match r1 {
                 Some(r1) if !r1.is_deleted() && Some(r1.version_id) == row.version_id => {
@@ -1149,7 +1159,9 @@ impl CassandraBackend {
                     Ok(Some((row, r1, resource)))
                 }
                 r1 => {
-                    queue_hidden(repairs, resource_type, &row, r1);
+                    if let Some(repairs) = repairs.as_deref_mut() {
+                        queue_hidden(repairs, resource_type, &row, r1);
+                    }
                     Ok(None)
                 }
             });
@@ -1181,7 +1193,7 @@ impl CassandraBackend {
             }
         }
         drop(checked);
-        undecodable.drain_into(repairs);
+        undecodable.drain_or_log(repairs, tenant_id);
         Ok(scan)
     }
 
@@ -1451,7 +1463,7 @@ impl CassandraBackend {
 
     /// A filtered `search_count` on `resources_by_type`: the stream of 5.1
     /// run to the end, with tag checks, under the cap; it queues no repairs
-    /// (walkthrough 5.9).
+    /// (walkthrough 5.9; `repair.rs`, "Step 6's contract").
     async fn type_count(
         &self,
         tenant: &TenantContext,
@@ -1460,7 +1472,6 @@ impl CassandraBackend {
     ) -> StorageResult<u64> {
         let filter = LastUpdatedFilter::of(query)?;
         let budget = CandidateBudget::new(max_candidates());
-        let mut unrun = RepairContext::new(tenant.tenant_id().as_str());
         let scan = self
             .type_scan(
                 tenant,
@@ -1469,7 +1480,7 @@ impl CassandraBackend {
                 &filter,
                 Position::First(Order::Default),
                 &budget,
-                &mut unrun,
+                None,
                 None,
             )
             .await?;
@@ -1702,8 +1713,42 @@ fn queue_hidden(
         return;
     };
     match StaleIndexRow::new(IndexKey::ResourcesByType, Some(row.last_updated), tag) {
-        Ok(stale) => repairs.queue(resource_type, &row.id, r1, vec![stale]),
+        Ok(stale) => queue_repair(repairs, resource_type, &row.id, r1, vec![stale]),
         Err(error) => repairs.skip_undecodable("resources_by_type", &error),
+    }
+}
+
+/// Queues one candidate's stale rows: the only way the search queues a
+/// repair, so a test can see whether a count queued one.
+fn queue_repair(
+    repairs: &mut RepairContext,
+    resource_type: &str,
+    id: &str,
+    r1: Option<ResourceRow>,
+    stale: Vec<StaleIndexRow>,
+) {
+    #[cfg(test)]
+    repair_probe::queued();
+    repairs.queue(resource_type, id, r1, stale);
+}
+
+/// Test-only: how many times this thread's searches called
+/// [`queue_repair`]. Thread-local, as `TEST_MAX_CANDIDATES` is.
+#[cfg(test)]
+mod repair_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static QUEUED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn queued() {
+        QUEUED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The calls since the last `take`, and resets the count.
+    pub(super) fn take() -> usize {
+        QUEUED.with(|n| n.replace(0))
     }
 }
 
@@ -2700,6 +2745,54 @@ mod node_tests {
         assert_eq!(found, expected, "each Patient once, the stale row hidden");
         let ran = backend.repair_stats().since(&before);
         assert_eq!(ran.queued, 1, "the stale row was queued: {ran:?}");
+    }
+
+    /// A filtered `search_count` hides a stale type row and queues no
+    /// repair (`repair.rs`, "Step 6's contract"; walkthrough 5.9); a page
+    /// of the same query queues it. Planted, so the tenant is
+    /// `test-planted-` (#127).
+    #[tokio::test]
+    async fn a_filtered_count_queues_no_repair() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-planted-search-count-no-repair");
+        let ids = create_patients(&backend, &tenant, 2).await;
+        let version = crate::backends::cassandra::test_support::test_fhir_version();
+        backend
+            .session
+            .execute(
+                "INSERT INTO resources_by_type \
+                 (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                    Value::from(Utc::now() + chrono::Duration::hours(1)),
+                    Value::from(ids[0].as_str()),
+                    Value::from(99_i32),
+                    Value::from(version.as_mime_param()),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .expect("plant");
+        let filtered = last_updated(&[&["ge2000-01-01".to_string()]]);
+        super::repair_probe::take();
+
+        assert_eq!(backend.search_count(&tenant, &filtered).await.unwrap(), 2);
+        assert_eq!(super::repair_probe::take(), 0, "a count queued a repair");
+
+        backend
+            .search(&tenant, &filtered.with_count(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            super::repair_probe::take(),
+            1,
+            "a page queues the stale row"
+        );
     }
 
     /// With a FHIR version named, the type scan drops another version's

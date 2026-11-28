@@ -1475,14 +1475,17 @@ impl CassandraBackend {
     /// `search_count` with no filters and `query.fhir_version` set: the rows
     /// of `(tenant, resource_type)` whose `fhir_version` is `version`, read
     /// from `resources_by_type` alone, with no point reads (walkthrough 5.9,
-    /// G34). Like `count`, it has no tag check.
+    /// G34). Like `count`, it has no tag check. It counts each page's
+    /// matches as it reads them and keeps no row, so a type of any size is
+    /// counted in the memory of one page.
     async fn count_type_version(
         &self,
         tenant: &TenantContext,
         resource_type: &str,
         version: &str,
     ) -> StorageResult<u64> {
-        let rows = self
+        let matches = std::sync::atomic::AtomicU64::new(0);
+        let kept = self
             .session
             .rows_paged_keeping(
                 SELECT_TYPE_VERSIONS,
@@ -1493,15 +1496,19 @@ impl CassandraBackend {
                 StatementKind::Read,
                 VERSION_SCAN_PAGE,
                 |row| {
-                    IntoRustByName::<String>::get_by_name(row, "fhir_version")
+                    let stored = IntoRustByName::<String>::get_by_name(row, "fhir_version")
                         .ok()
-                        .flatten()
-                        .is_some_and(|stored| stored == version)
+                        .flatten();
+                    if stored.is_some_and(|stored| stored == version) {
+                        matches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    false
                 },
             )
             .await
             .map_err(|error| StorageError::Backend(map_driver_error(&error, "count")))?;
-        Ok(rows.len() as u64)
+        debug_assert!(kept.is_empty());
+        Ok(matches.into_inner())
     }
 
     /// Every `resources_by_type` row of `slices`, in order, strictly after

@@ -25,6 +25,10 @@
 //!   row 6.2), and `test_pagination_with_filter` also needs date search
 //!   (#132). Each `#[ignore]` goes in the commit that makes its test pass.
 //!
+//! **Not compiled in CI yet:** `tests/cassandra_tests.rs` (Sara's file) has
+//! no `#[path] mod` line for this file, which has been asked of her, so CI
+//! neither builds nor runs it until then.
+//!
 //! [`parity`] reads `tests/search/pagination_tests.rs` when it runs, so an
 //! upstream sync that adds, renames or removes a test there, or changes the
 //! file, fails it until this copy follows.

@@ -124,9 +124,9 @@ impl Position {
 
 /// Decodes the request's cursor for a plan of order `expected`.
 ///
-/// `None` is the first page. Everything else must be a cursor [`mint`] could
-/// have made for `expected`, or it is `InvalidCursor` (400; `coverage.md`
-/// section 5):
+/// `None` is the first page. Everything else must name a position [`mint`]
+/// could have written for `expected`, or it is `InvalidCursor` (400;
+/// `coverage.md` section 5):
 /// - not a [`PageCursor`] at all;
 /// - a `Previous` cursor: Cassandra pages forward only and never mints one;
 /// - an empty `resource_id`;
@@ -135,6 +135,10 @@ impl Position {
 ///   exactly as [`mint`] writes it, RFC 3339 with milliseconds and `Z`;
 /// - a cursor of another order, or naming a date table the plan doesn't read
 ///   (walkthrough 5.7, "Cursor").
+///
+/// Not checked, since none of them changes the read: the `PageCursor` format
+/// version, unknown JSON fields, and the id beyond being non-empty
+/// (ADR-anastasiabryz-0004).
 pub(crate) fn decode(cursor: Option<&str>, expected: Order) -> Result<Position, SearchError> {
     let Some(text) = cursor else {
         return Ok(Position::First(expected));

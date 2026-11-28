@@ -1242,6 +1242,10 @@ impl CassandraBackend {
     /// order, with `_lastUpdated` (a residual on `resources.last_updated`)
     /// and the query's FHIR version applied (G34). Every id read is a
     /// candidate point-read, charged to `budget` (G27).
+    ///
+    /// `ids` is deduplicated (`id_set`) and every id is charged whether or
+    /// not it exists, so more ids than the cap is refused before any read,
+    /// with the error the budget gives at the first id past it.
     async fn live_by_id(
         &self,
         tenant: &TenantContext,
@@ -1251,6 +1255,13 @@ impl CassandraBackend {
         filter: &LastUpdatedFilter,
         budget: &CandidateBudget,
     ) -> StorageResult<Vec<(DateTime<Utc>, StoredResource)>> {
+        if ids.len() > budget.max {
+            return Err(SearchError::TooManyResults {
+                count: budget.max + 1,
+                max: budget.max,
+            }
+            .into());
+        }
         let tenant_id = tenant.tenant_id().as_str();
         let resource_type = query.resource_type.as_str();
         let undecodable = Undecodable::default();
@@ -3496,6 +3507,42 @@ mod node_tests {
                 .unwrap(),
             6,
             "count reads no resources, so it runs under no cap"
+        );
+    }
+
+    /// An `_id` list longer than the cap is 422 before any read, for search
+    /// and count, with the error the 4th read would give: the set is
+    /// deduplicated first, so 5 values naming 3 ids are served (G27).
+    #[tokio::test]
+    async fn an_id_list_past_the_cap_is_refused_before_any_read() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-cap-ids");
+        let _cap = TestCap::set(3);
+
+        let past = id_query(&["a", "b", "c", "d", "a"]);
+        let before = backend.statement_counts();
+        assert!(is_too_many(&backend.search(&tenant, &past).await, 4, 3));
+        assert!(is_too_many(
+            &backend.search_count(&tenant, &past).await,
+            4,
+            3
+        ));
+        assert_eq!(
+            backend.statement_counts().since(&before).read,
+            0,
+            "refused before any R1 read"
+        );
+
+        let at_cap = id_query(&["a", "b", "c", "a", "b"]);
+        let before = backend.statement_counts();
+        assert_eq!(backend.search_count(&tenant, &at_cap).await.unwrap(), 0);
+        assert_eq!(
+            backend.statement_counts().since(&before).read,
+            3,
+            "one read per distinct id"
         );
     }
 

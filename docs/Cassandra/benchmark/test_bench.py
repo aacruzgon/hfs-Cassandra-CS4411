@@ -1374,7 +1374,9 @@ class LightWatchTests(unittest.TestCase):
 
     def test_non_idle_ticks_leave_idle_and_iowait_out(self):
         text = "cpu  100 5 50 9000 70 3 2 1 0 0\ncpu0 50 2 25 4500 35 1 1 0 0 0\n"
-        self.assertEqual(bench.host_busy_ticks(text), 100 + 5 + 50 + 3 + 2 + 1)
+        # irq, softirq and steal are no process's: their own figure, not foreign CPU (validate-76-findings).
+        self.assertEqual(bench.host_busy_ticks(text), 100 + 5 + 50)
+        self.assertEqual(bench.host_kernel_ticks(text), 3 + 2 + 1)
         self.assertIsNone(bench.host_busy_ticks("intr 1 2 3\n"))
 
     def test_own_processes_are_the_roots_and_their_descendants(self):
@@ -1444,6 +1446,20 @@ class LightWatchTests(unittest.TestCase):
         control = self.linux_host_load([4.5] * 10 + [50.0])
         self.assertAlmostEqual(control["foreign_cpu_pct"], 95.0)
         self.assertEqual([p["cpu_pct"] for p in control["processes_above_5pct"]], [50.0])
+
+    def test_softirq_is_recorded_apart_from_foreign_cpu(self):
+        watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)
+        watch.own, watch.daemons, watch.seen = [], [], set()
+        stats = iter(["cpu  0 0 0 0 0 0 0 0\n", "cpu  100 0 0 0 0 0 40 0\n"])  # 1 s: 100 % user, 40 % softirq
+        clock = iter([0.0, 1.0])
+        with mock.patch.object(bench.Path, "read_text", side_effect=lambda *a, **k: next(stats)), \
+                mock.patch.object(bench.os, "listdir", return_value=[]), mock.patch.object(bench.os, "sysconf", return_value=100), \
+                mock.patch.object(bench.time, "monotonic", side_effect=lambda: next(clock)):
+            _, last = watch.linux_reading(None)
+            record, _ = watch.linux_reading(last)
+        self.assertAlmostEqual(record["foreign_cpu_pct"], 100.0)
+        self.assertAlmostEqual(record["irq_softirq_steal_pct"], 40.0)
+        self.assertEqual(bench.host_watch_summary([record])["host_irq_softirq_steal_max_pct"], 40.0)
 
     def test_a_daemon_counts_without_its_reaped_children(self):
         watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)

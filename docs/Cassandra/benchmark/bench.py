@@ -789,15 +789,30 @@ def proc_ticks(pid: int, children: bool = True) -> Optional[int]:
         return None
 
 
-def host_busy_ticks(text: str) -> Optional[int]:
-    """Every CPU's non-idle ticks since boot, from /proc/stat's first line (idle and iowait left out)."""
+def cpu_line(text: str) -> Optional[List[int]]:
+    """/proc/stat's first line, every CPU together: user nice system idle iowait irq softirq steal …"""
     for line in text.splitlines():
         fields = line.split()
         if fields and fields[0] == "cpu":
-            values = [int(v) for v in fields[1:]]
-            # user nice system idle iowait irq softirq steal (guest time is inside user).
-            return sum(values[:3]) + sum(values[5:8])
+            return [int(v) for v in fields[1:]] + [0] * max(0, 8 - len(fields[1:]))
     return None
+
+
+def host_busy_ticks(text: str) -> Optional[int]:
+    """Every CPU's ticks in processes since boot: user, nice and system (guest time is inside user).
+
+    irq, softirq and steal are left out (host_kernel_ticks): no process owns them,
+    so they would always read as foreign, a 32-40 % floor on validate-76-findings'
+    VM, and steal is another guest's. Idle and iowait are idle.
+    """
+    values = cpu_line(text)
+    return sum(values[:3]) if values is not None else None
+
+
+def host_kernel_ticks(text: str) -> Optional[int]:
+    """irq, softirq and steal since boot, recorded on their own (host_irq_softirq_steal_max_pct)."""
+    values = cpu_line(text)
+    return sum(values[5:8]) if values is not None else None
 
 
 def adopt_children(own: Iterable[int], parents: Dict[int, int], daemons: Iterable[int] = ()) -> List[int]:
@@ -886,9 +901,11 @@ class HostWatch(threading.Thread):
         self.seen = set(processes)
         self.ci_jobs = {pid: entry[4] or entry[1] for pid, entry in processes.items() if is_ci_job(entry[1])}
 
-    def linux_reading(self, last: Optional[Tuple[float, int, int]]) -> Tuple[dict, Tuple[float, int, int]]:
+    def linux_reading(self, last: Optional[Tuple[float, int, int, int]]) -> Tuple[dict, Tuple[float, int, int, int]]:
         now = time.monotonic()
-        busy = host_busy_ticks(Path("/proc/stat").read_text(encoding="utf-8")) or 0
+        stat = Path("/proc/stat").read_text(encoding="utf-8")
+        busy = host_busy_ticks(stat) or 0
+        kernel = host_kernel_ticks(stat) or 0
         current = set(int(name) for name in os.listdir("/proc") if name.isdigit())
         parents: Dict[int, int] = {}
         for pid in current - self.seen:
@@ -918,10 +935,12 @@ class HostWatch(threading.Thread):
             seconds = now - last[0]
             foreign_ticks = (busy - last[1]) - (own - last[2])
             record["foreign_cpu_pct"] = max(0.0, 100.0 * foreign_ticks / os.sysconf("SC_CLK_TCK") / seconds) if seconds > 0 else 0.0
+            record["irq_softirq_steal_pct"] = (100.0 * (kernel - last[3]) / os.sysconf("SC_CLK_TCK") / seconds
+                                               if seconds > 0 and len(last) > 3 else None)
             if not host_is_quiet(record):
                 # Busy already: name what is busy, as the reading before a run does.
                 record["processes_above_5pct"] = host_load(self.backend, with_docker=False)["processes_above_5pct"]
-        return record, (now, busy, own)
+        return record, (now, busy, own, kernel)
 
     def run(self) -> None:
         # Not during k6's start-up, when every VU starts at once.
@@ -954,6 +973,7 @@ def host_watch_summary(samples: Sequence[dict]) -> dict:
     busy = [s for s in readings if not host_is_quiet(s)]
     peak = max(readings, key=lambda s: s["foreign_cpu_pct"], default=None)
     jobs = sorted({job for s in readings for job in s.get("ci_jobs", [])})
+    kernel = [s["irq_softirq_steal_pct"] for s in readings if isinstance(s.get("irq_softirq_steal_pct"), (int, float))]
     return {
         "host_watch_samples": len(readings),
         "host_watch_failed_samples": len(samples) - len(readings),
@@ -962,6 +982,7 @@ def host_watch_summary(samples: Sequence[dict]) -> dict:
         "host_foreign_cpu_max_pct": peak["foreign_cpu_pct"] if peak else None,
         "host_peak_processes": peak["processes_above_5pct"][:8] if peak else [],
         "host_ci_jobs_during": jobs,
+        "host_irq_softirq_steal_max_pct": max(kernel) if kernel else None,
     }
 
 
@@ -2894,7 +2915,7 @@ RUN_FIELDS = [
     "cassandra_dropped_messages", "cassandra_pending_after", "cassandra_blocked",
 ] + [
     # Added after the night of 2026-11-28 (validate-76-findings).
-    "collector_errors",
+    "collector_errors", "host_irq_softirq_steal_max_pct",
 ]
 
 SUMMARY_KEY = [

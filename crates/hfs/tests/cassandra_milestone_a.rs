@@ -524,7 +524,9 @@ async fn step3_crud_through_rest() {
 /// are refused by REST before the backend runs (a modifier REST validates,
 /// `:in` without a terminology server, `_query`, `Prefer: handling=strict`),
 /// and the rest by the backend's validation, in its order. The served
-/// controls show that a query Cassandra can serve answers 200.
+/// controls show that a query Cassandra can serve answers 200. Past
+/// validation, a cursor the backend did not mint is 400 (#129), and a search
+/// over the candidate cap is 422 (G27).
 #[tokio::test]
 async fn step6_search_rejections_through_rest() {
     let _lock;
@@ -685,14 +687,38 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
             200,
             "-",
         ),
-        // An unknown parameter is ignored (search.html#errors) ...
-        ("S6.1-unknown-ignored", "Patient?foo=bar", 200, "-"),
+        // A cursor the backend did not mint (#129, `InvalidCursor`).
+        (
+            "S6.1-invalid-cursor",
+            "Patient?_cursor=not-a-cursor",
+            400,
+            "invalid",
+        ),
     ];
     for (row, path, status, issue) in rows {
         let answer = rest.get(path).await;
         spec(row, status, answer.code(), hfs);
         spec(&format!("{row}-issue"), issue, answer.issue(), hfs);
     }
+
+    // An unknown parameter is ignored (search.html#errors), and the self
+    // link reports the search without it, since a client reads that link to
+    // learn which parameters were applied ...
+    let ignored = rest.get("Patient?foo=bar").await;
+    spec("S6.1-unknown-ignored", 200, ignored.code(), hfs);
+    spec("S6.1-unknown-ignored-issue", "-", ignored.issue(), hfs);
+    let self_link = ignored.body["link"]
+        .as_array()
+        .and_then(|links| links.iter().find(|link| link["relation"] == "self"))
+        .and_then(|link| link["url"].as_str())
+        .unwrap_or("-")
+        .to_owned();
+    spec(
+        "S6.1-unknown-ignored-self-link-has-foo",
+        false,
+        self_link == "-" || self_link.contains("foo"),
+        hfs,
+    );
     // ... unless the client asks for strict handling.
     let strict = rest
         .send(
@@ -703,6 +729,54 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
         .await;
     spec("S6.1-unknown-strict", 400, strict.code(), hfs);
     spec("S6.1-unknown-strict-issue", "invalid", strict.issue(), hfs);
+    // `Prefer: handling=lenient` does not turn a refused parameter type into
+    // an ignored one. Refusing it is our stricter choice (roadmap Step 6,
+    // "Spec"), which search.html#errors allows: "Servers SHOULD honor the
+    // client's request, but are not required to do so."
+    let lenient = rest
+        .send(
+            rest.client
+                .get(rest.url("Patient?name=smith"))
+                .header("Prefer", "handling=lenient"),
+        )
+        .await;
+    spec("S6.1-lenient-string", 400, lenient.code(), hfs);
+    spec("S6.1-lenient-string-issue", "invalid", lenient.issue(), hfs);
+
+    // Over the candidate cap: 422 `TooManyResults`, issue `processing`, never
+    // a partial page (`coverage.md`, "candidate cap exceeded"; G27). The cap is
+    // 100,000 distinct candidates point-read (ADR-anastasiabryz-0002), and
+    // every `_id` value is one point read, so 100,001 absent ids exceed it.
+    // They go as a `POST _search` form body (about 0.8 MB), which no URL holds.
+    let over_cap = (0..100_001)
+        .map(|i| format!("x{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let too_many = rest
+        .send(
+            rest.client
+                .post(rest.url("Patient/_search"))
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(format!("_id={over_cap}")),
+        )
+        .await;
+    spec("S6.1-over-the-cap", 422, too_many.code(), hfs);
+    spec(
+        "S6.1-over-the-cap-issue",
+        "processing",
+        too_many.issue(),
+        hfs,
+    );
+    // REST puts the message in `issue[0].details.text`; it names the cap, so
+    // the 422 is the cap's and not another refusal's.
+    spec(
+        "S6.1-over-the-cap-details",
+        "Search returned 100001 results, maximum is 100000",
+        too_many.body["issue"][0]["details"]["text"]
+            .as_str()
+            .unwrap_or("-"),
+        hfs,
+    );
 }
 
 /// One printed, then asserted, spec check.

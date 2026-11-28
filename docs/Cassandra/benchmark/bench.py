@@ -799,18 +799,26 @@ def cpu_line(text: str) -> Optional[List[int]]:
 
 
 def host_busy_ticks(text: str) -> Optional[int]:
-    """Every CPU's ticks in processes since boot: user, nice and system (guest time is inside user).
+    """Every CPU's busy ticks since boot: user, nice, system, irq and softirq (guest time is inside user).
 
-    irq, softirq and steal are left out (host_kernel_ticks): no process owns them,
-    so they would always read as foreign, a 32-40 % floor on validate-76-findings'
-    VM, and steal is another guest's. Idle and iowait are idle.
+    irq and softirq are counted. A kernel with tick-based accounting (Debian's
+    stock amd64 kernels: CONFIG_IRQ_TIME_ACCOUNTING unset) charges an irq tick to
+    the interrupted task's stime as well as to /proc/stat's irq or softirq column
+    (kernel/sched/cputime.c, account_system_index_time). The harness's own ticks
+    then include its share, and leaving irq and softirq out of the host's would
+    make foreign CPU read low by that share, which grows with the harness's own
+    request rate: a 216 % load read busy at 200/s and quiet at 1200/s
+    (pr76-fixes-reaudit, F-IRQ). Counted, the reading can only over-read, by the
+    irq no process is charged with, which stays far under the 200 % threshold.
+    Steal is another guest's time, not this host's load: left out, and recorded
+    apart with irq and softirq (host_kernel_ticks). Idle and iowait are idle.
     """
     values = cpu_line(text)
-    return sum(values[:3]) if values is not None else None
+    return sum(values[:3]) + sum(values[5:7]) if values is not None else None
 
 
 def host_kernel_ticks(text: str) -> Optional[int]:
-    """irq, softirq and steal since boot, recorded on their own (host_irq_softirq_steal_max_pct)."""
+    """irq, softirq and steal since boot, recorded on their own as well (host_irq_softirq_steal_max_pct)."""
     values = cpu_line(text)
     return sum(values[5:8]) if values is not None else None
 

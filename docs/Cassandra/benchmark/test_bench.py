@@ -1374,8 +1374,9 @@ class LightWatchTests(unittest.TestCase):
 
     def test_non_idle_ticks_leave_idle_and_iowait_out(self):
         text = "cpu  100 5 50 9000 70 3 2 1 0 0\ncpu0 50 2 25 4500 35 1 1 0 0 0\n"
-        # irq, softirq and steal are no process's: their own figure, not foreign CPU (validate-76-findings).
-        self.assertEqual(bench.host_busy_ticks(text), 100 + 5 + 50)
+        # irq and softirq are busy (a tick-based kernel charges them to tasks too); steal is another guest's
+        # (pr76-fixes-reaudit, F-IRQ). All three are also recorded apart.
+        self.assertEqual(bench.host_busy_ticks(text), 100 + 5 + 50 + 3 + 2)
         self.assertEqual(bench.host_kernel_ticks(text), 3 + 2 + 1)
         self.assertIsNone(bench.host_busy_ticks("intr 1 2 3\n"))
 
@@ -1447,19 +1448,37 @@ class LightWatchTests(unittest.TestCase):
         self.assertAlmostEqual(control["foreign_cpu_pct"], 95.0)
         self.assertEqual([p["cpu_pct"] for p in control["processes_above_5pct"]], [50.0])
 
-    def test_softirq_is_recorded_apart_from_foreign_cpu(self):
+    def test_softirq_is_foreign_and_steal_is_not(self):
         watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)
         watch.own, watch.daemons, watch.seen = [], [], set()
-        stats = iter(["cpu  0 0 0 0 0 0 0 0\n", "cpu  100 0 0 0 0 0 40 0\n"])  # 1 s: 100 % user, 40 % softirq
+        # 1 s: 100 % user, 30 % softirq, 10 % steal. Nothing of the harness's ran, so the softirq is foreign.
+        stats = iter(["cpu  0 0 0 0 0 0 0 0\n", "cpu  100 0 0 0 0 0 30 10\n"])
         clock = iter([0.0, 1.0])
         with mock.patch.object(bench.Path, "read_text", side_effect=lambda *a, **k: next(stats)), \
                 mock.patch.object(bench.os, "listdir", return_value=[]), mock.patch.object(bench.os, "sysconf", return_value=100), \
                 mock.patch.object(bench.time, "monotonic", side_effect=lambda: next(clock)):
             _, last = watch.linux_reading(None)
             record, _ = watch.linux_reading(last)
-        self.assertAlmostEqual(record["foreign_cpu_pct"], 100.0)
+        self.assertAlmostEqual(record["foreign_cpu_pct"], 130.0)
         self.assertAlmostEqual(record["irq_softirq_steal_pct"], 40.0)
         self.assertEqual(bench.host_watch_summary([record])["host_irq_softirq_steal_max_pct"], 40.0)
+
+    def test_the_harness_own_irq_share_does_not_hide_foreign_load(self):
+        # A tick-based kernel: the harness's tasks are charged 60 ticks of softirq in their stime, and /proc/stat
+        # files those 60 under softirq. A 200 % foreign load must still read 200 %, whatever the harness's rate.
+        watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)
+        watch.own, watch.daemons, watch.seen = [self.HARNESS], [], set()
+        stats = iter(["cpu  0 0 0 0 0 0 0 0\n", "cpu  240 0 40 0 0 0 60 0\n"])  # user+system 280, softirq 60
+        own = iter([0, 140])  # the harness: 80 user+system and its 60 softirq ticks
+        clock = iter([0.0, 1.0])
+        with mock.patch.object(bench.Path, "read_text", side_effect=lambda *a, **k: next(stats)), \
+                mock.patch.object(bench, "proc_ticks", side_effect=lambda pid, children=True: next(own)), \
+                mock.patch.object(bench.os, "listdir", return_value=[]), mock.patch.object(bench.os, "sysconf", return_value=100), \
+                mock.patch.object(bench.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(bench, "host_load", return_value={"processes_above_5pct": []}):
+            _, last = watch.linux_reading(None)
+            record, _ = watch.linux_reading(last)
+        self.assertAlmostEqual(record["foreign_cpu_pct"], 200.0)
 
     def test_a_clamped_reading_keeps_its_raw_value(self):
         # The harness's share above the host's: foreign reads 0, and the raw value says by how much.

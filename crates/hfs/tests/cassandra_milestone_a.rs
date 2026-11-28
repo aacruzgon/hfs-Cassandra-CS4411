@@ -41,9 +41,25 @@
 //! line per check, as the Step 3 test does, and writes nothing a later test
 //! reads.
 //!
+//! # Step 6's scope rows through REST
+//!
+//! `step6_scope_rows_through_rest` (roadmap Step 6, section 5's scope rows;
+//! #127 rows 4c and 4d; #128, C7) starts `hfs` with auth on, against a JWKS
+//! this test serves on a thread of its own, and signs each token with
+//! `helios-auth`'s test key ([SMART v2 scopes]). With a `user/Patient.rs`
+//! token, a `_has` through Observation is 403 `forbidden` before any search
+//! reaches the backend, while the same token still reads `Patient?_id=p1`; a
+//! request without a token is 401. `step6_scope_rows_needing_token_search` is
+//! ignored until token search (6a, #130): under p1's `patient/*.rs` token, a
+//! `_has` through an Observation that names p1 only as its `focus` (so it is
+//! not in p1's compartment, [R4 Patient compartment]) is 200 and empty, the
+//! `system/*.cruds` caller gets p1, and a chain through an identifier p2 has
+//! answers the same as one no Patient has, 200 and empty. Both write `p1`,
+//! `p2` and `o-leak` under their own tenant, with the system token.
+//!
 //! # Where the node comes from
 //!
-//! - The round trip, the Step 3 test and the Step 6 test use
+//! - The round trip, the Step 3 test and the Step 6 tests use
 //!   `HFS_TEST_CASSANDRA_URL` (one `host:port`, the schema already applied;
 //!   ADR-aacruzgon-0020) when it is set, and otherwise a container of its
 //!   own.
@@ -100,16 +116,24 @@
 //! and the Step 6 test alone with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_search_rejections_through_rest --show-output`
 //!
+//! and the Step 6 scope rows alone with:
+//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_scope_rows_through_rest --show-output`
+//!
+//! and the ones that need token search with:
+//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --include-ignored --exact step6_scope_rows_needing_token_search --show-output`
+//!
 //! and the boot-time report with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 HFS_TEST_BOOT_REPORT=target/boot-report cargo test -p helios-hfs --features cassandra --test cassandra_milestone_a -- --exact boot_time_report`
 //!
 //! [R4 http.html#create]: https://hl7.org/fhir/R4/http.html#create
 //! [#read]: https://hl7.org/fhir/R4/http.html#read
 //! [#vread]: https://hl7.org/fhir/R4/http.html#vread
+//! [SMART v2 scopes]: https://hl7.org/fhir/smart-app-launch/scopes-and-launch-context.html
+//! [R4 Patient compartment]: https://hl7.org/fhir/R4/compartmentdefinition-patient.html
 
 #![cfg(feature = "cassandra")]
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -912,6 +936,365 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     );
 }
 
+// Step 6's scope rows (C7, HeliosSoftware/hfs#2501; #127 rows 4c and 4d).
+
+/// The test tokens' issuer, audience and key id. The key is `helios-auth`'s
+/// test key, `crates/auth/tests/data/test_rsa_key.pem`; [`JWK_N`] and
+/// [`JWK_E`] are its public half, as `crates/auth/tests/jwks_bearer_e2e.rs:24-25`
+/// has them.
+const SCOPE_ISSUER: &str = "https://hfs-cassandra-scope.invalid";
+const SCOPE_AUDIENCE: &str = "hfs-cassandra-scope";
+const SCOPE_KID: &str = "hfs-cassandra-scope-key";
+const JWK_N: &str = "zbeWVBfqrPsdF1phb2EB5hxjz1EMb5WT4MnhMatFnNFquEZIcgXG1DBAUICEZLQM8gRj9kZ83YA1cFhUtkgUx1qMio8YkKweLV6r8RAqnuxrS5Khm4a25M85qB5MhGoCLZgGtla9lJ79mjVN5XBqD7sPL0ENN1GPcnus1I6WF-E-5Uiih-QWsQVlGeUqMH81vTBLemDxvMQv-TiKZP3LHH_T41G1FfyF-rlbkj7WXGkbqG_WvR4FKeRm1X2_RRVw87h2j1lfK4AiUKs4h_DqwqZju3fgOH_0MHj2RKCu0wo0cTx8mQGbLCNSb-sRoWRnWGpGPphI9xVS8znuPB1JYQ";
+const JWK_E: &str = "AQAB";
+
+/// Serves the JWKS at `http://127.0.0.1:<port>/jwks` on a thread of its own,
+/// for the rest of the test binary's life, and returns that URL. `hfs`
+/// fetches it before it serves (`crates/hfs/src/main.rs:1944`), so it is up
+/// before [`Hfs::start_with`]. Every request gets the key set.
+fn serve_jwks() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the JWKS port");
+    let url = format!(
+        "http://{}/jwks",
+        listener.local_addr().expect("the JWKS address")
+    );
+    let body = json!({"keys": [{"kty": "RSA", "kid": SCOPE_KID, "use": "sig",
+        "alg": "RS256", "n": JWK_N, "e": JWK_E}]})
+    .to_string();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// The variables that turn auth on, for [`Hfs::start_with`]. `hfs` refuses
+/// an enabled config without the JWKS URL or the issuer
+/// (`crates/auth/src/config.rs:284-299`); the audience is optional, and set
+/// so every token is checked against it.
+fn auth_env(jwks_url: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("HFS_AUTH_ENABLED", "true".into()),
+        ("HFS_AUTH_JWKS_URL", jwks_url.into()),
+        ("HFS_AUTH_ISSUER", SCOPE_ISSUER.into()),
+        ("HFS_AUTH_AUDIENCE", SCOPE_AUDIENCE.into()),
+    ]
+}
+
+/// An RS256 token granting `scope`, with `patient` as its launch patient
+/// (`HFS_AUTH_PATIENT_CLAIM`'s default claim). No tenant claim: a claimless
+/// token whose request names no tenant is served from `HFS_DEFAULT_TENANT`
+/// (`crates/rest/src/extractors/tenant.rs:286-330`), the test's own.
+fn token(scope: &str, patient: Option<&str>) -> String {
+    let pem = include_bytes!("../../auth/tests/data/test_rsa_key.pem");
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem).expect("an RSA PEM");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some(SCOPE_KID.to_owned());
+    let mut claims = json!({"sub": format!("scope-test {scope}"), "iss": SCOPE_ISSUER,
+        "aud": SCOPE_AUDIENCE, "exp": jsonwebtoken::get_current_timestamp() + 3600,
+        "scope": scope});
+    if let Some(patient) = patient {
+        claims["patient"] = json!(patient);
+    }
+    jsonwebtoken::encode(&header, &claims, &key).expect("sign the test token")
+}
+
+/// Upstream's three tokens for these rows
+/// (`crates/rest/tests/common/patient_scope.rs:36-51`, `:67-74`).
+struct Tokens {
+    /// `system/*.cruds`: writes the fixtures, and stands for a caller no
+    /// scope confines.
+    system: String,
+    /// `patient/*.rs` with `patient` p1: p1's app.
+    p1_read: String,
+    /// `user/Patient.rs` only: no scope for any other type.
+    patient_only: String,
+}
+
+impl Tokens {
+    fn new() -> Self {
+        Self {
+            system: token("system/*.cruds", None),
+            p1_read: token("patient/*.rs", Some("p1")),
+            patient_only: token("user/Patient.rs", None),
+        }
+    }
+}
+
+/// Serves the JWKS, starts `hfs` with auth on under a fresh tenant, and
+/// waits until it serves. `/metadata` is exempt from auth
+/// (`crates/rest/src/middleware/auth.rs:64`), so the wait is unchanged.
+async fn start_with_auth(contact_point: &str, test: &str) -> Hfs {
+    let jwks = serve_jwks();
+    let mut hfs = Hfs::start_with(contact_point, &unique_tenant(test), false, &auth_env(&jwks));
+    hfs.wait_until_serving().await;
+    hfs
+}
+
+/// Step 6's scope rows, as far as Cassandra serves them before token search
+/// (6a, #130): a token with only `user/Patient.rs` is refused a `_has`
+/// through Observation with 403, before any search reaches the backend, and
+/// a request without a token is 401 (#127 rows 4c and 4d; `coverage.md`
+/// C7). Its `hfs` runs with auth on, against a JWKS this test serves.
+#[tokio::test]
+async fn step6_scope_rows_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+    let hfs = start_with_auth(&contact_point, "step6-scope").await;
+    let rest = Rest::new(&hfs);
+    let tokens = Tokens::new();
+    seed_scope_fixtures(&rest, &tokens).await;
+    scope_wiring_through_rest(&rest, &tokens).await;
+    scope_has_without_its_scope_through_rest(&rest, &tokens).await;
+    // When 6a lands, the two calls of `step6_scope_rows_needing_token_search`
+    // move here and that test goes, so the CI step stays as it is.
+}
+
+/// The scope rows whose hops are token searches (cases 1, 2 and 4 of #127
+/// row 4c). Until token search lands (6a, #130), the backend answers those
+/// 501 `not-supported`, so this fails.
+#[tokio::test]
+#[ignore = "needs token search (6a, #130): until then its hops answer 501"]
+async fn step6_scope_rows_needing_token_search() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+    let hfs = start_with_auth(&contact_point, "step6-scope-token").await;
+    let rest = Rest::new(&hfs);
+    let tokens = Tokens::new();
+    seed_scope_fixtures(&rest, &tokens).await;
+    scope_has_through_focus_through_rest(&rest, &tokens).await;
+    scope_chain_through_identifier_through_rest(&rest, &tokens).await;
+}
+
+/// p1 and p2, each with an MRN, and `o-leak`: p2's Observation, which names
+/// p1 only as its `focus`. R4's Patient CompartmentDefinition puts an
+/// Observation in a patient's compartment through `subject` and `performer`
+/// only, so `o-leak` is p2's, not p1's. Written with the system token as
+/// `PUT`s, as upstream's `seed` and `o-leak` are
+/// (`crates/rest/tests/common/patient_scope.rs:342-380`, `:797-807`); the
+/// MRNs are new, for case 4.
+async fn seed_scope_fixtures(rest: &Rest<'_>, tokens: &Tokens) {
+    let mrn = |value: &str| json!([{"system": "http://example.org/mrn", "value": value}]);
+    for (path, body) in [
+        (
+            "Patient/p1",
+            json!({"resourceType": "Patient", "id": "p1",
+                "name": [{"family": "One"}], "identifier": mrn("mrn-p1")}),
+        ),
+        (
+            "Patient/p2",
+            json!({"resourceType": "Patient", "id": "p2",
+                "name": [{"family": "Two"}], "identifier": mrn("mrn-p2")}),
+        ),
+        (
+            "Observation/o-leak",
+            json!({"resourceType": "Observation", "id": "o-leak", "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "LEAK-1"}]},
+                "subject": {"reference": "Patient/p2"},
+                "focus": [{"reference": "Patient/p1"}]}),
+        ),
+    ] {
+        let answer = rest.put_as(&tokens.system, path, &body).await;
+        spec(
+            &format!("S6-scope-seed-{}", path.replace('/', "-")),
+            true,
+            answer.status.is_success(),
+            rest.hfs,
+        );
+    }
+}
+
+/// Auth is on: no token is 401 `login` (`crates/rest/src/middleware/auth.rs:161`),
+/// and p1's token reaches the backend for p1's own `Patient?_id=p1`.
+async fn scope_wiring_through_rest(rest: &Rest<'_>, tokens: &Tokens) {
+    let hfs = rest.hfs;
+    let none = rest.get("Patient?_id=p1").await;
+    spec("S6-scope-no-token", 401, none.code(), hfs);
+    spec("S6-scope-no-token-issue", "login", none.issue(), hfs);
+    spec(
+        "S6-scope-no-token-details",
+        "Missing Authorization header",
+        none.details_containing("Missing Authorization header"),
+        hfs,
+    );
+    let own = rest.get_as(&tokens.p1_read, "Patient?_id=p1").await;
+    spec("S6-scope-p1-own", 200, own.code(), hfs);
+    spec(
+        "S6-scope-p1-own-searchset",
+        "Bundle searchset",
+        searchset(&own),
+        hfs,
+    );
+    spec("S6-scope-p1-own-ids", "p1", entry_ids(&own), hfs);
+}
+
+/// Case 3 (#127 row 4c, C7): a token with no Observation scope can't ask
+/// about Observations through a `_has` either. REST's hop guard refuses it
+/// (`crates/rest/src/chain_access.rs:93-113`), as `Forbidden`
+/// (`crates/rest/src/error.rs:1191`): a search that fails answers 4xx with
+/// an OperationOutcome (R4 search.html#errors). Upstream asserts the same
+/// (`patient_scope.rs:842-852`).
+async fn scope_has_without_its_scope_through_rest(rest: &Rest<'_>, tokens: &Tokens) {
+    let hfs = rest.hfs;
+    let refused = rest
+        .get_as(
+            &tokens.patient_only,
+            "Patient?_has:Observation:subject:code=8867-4",
+        )
+        .await;
+    spec("S6-scope-has-no-scope", 403, refused.code(), hfs);
+    spec(
+        "S6-scope-has-no-scope-outcome",
+        "OperationOutcome",
+        refused.body["resourceType"].as_str().unwrap_or("-"),
+        hfs,
+    );
+    spec(
+        "S6-scope-has-no-scope-issue",
+        "forbidden",
+        refused.issue(),
+        hfs,
+    );
+    spec(
+        "S6-scope-has-no-scope-details",
+        "search through Observation is not permitted",
+        refused.details_containing("search through Observation is not permitted"),
+        hfs,
+    );
+    // The token itself works: only the hop is refused.
+    let direct = rest.get_as(&tokens.patient_only, "Patient?_id=p1").await;
+    spec("S6-scope-has-no-scope-direct", 200, direct.code(), hfs);
+    spec(
+        "S6-scope-has-no-scope-direct-searchset",
+        "Bundle searchset",
+        searchset(&direct),
+        hfs,
+    );
+    spec(
+        "S6-scope-has-no-scope-direct-ids",
+        "p1",
+        entry_ids(&direct),
+        hfs,
+    );
+}
+
+/// Cases 1 and 2 (#127 row 4c, C7): under p1's token, the `focus` `_has` is
+/// confined like the direct search, so it doesn't find `o-leak`, which isn't
+/// in p1's compartment; the system caller, whom no scope confines, gets p1
+/// (`patient_scope.rs:808-819`).
+async fn scope_has_through_focus_through_rest(rest: &Rest<'_>, tokens: &Tokens) {
+    let hfs = rest.hfs;
+    let direct = rest
+        .get_as(&tokens.p1_read, "Observation?code=LEAK-1")
+        .await;
+    spec("S6-scope-focus-direct", 200, direct.code(), hfs);
+    spec(
+        "S6-scope-focus-direct-searchset",
+        "Bundle searchset",
+        searchset(&direct),
+        hfs,
+    );
+    spec("S6-scope-focus-direct-ids", "-", entry_ids(&direct), hfs);
+    let has = "Patient?_has:Observation:focus:code=LEAK-1";
+    let confined = rest.get_as(&tokens.p1_read, has).await;
+    spec("S6-scope-focus-p1", 200, confined.code(), hfs);
+    spec(
+        "S6-scope-focus-p1-searchset",
+        "Bundle searchset",
+        searchset(&confined),
+        hfs,
+    );
+    spec("S6-scope-focus-p1-ids", "-", entry_ids(&confined), hfs);
+    let unconfined = rest.get_as(&tokens.system, has).await;
+    spec("S6-scope-focus-system", 200, unconfined.code(), hfs);
+    spec(
+        "S6-scope-focus-system-searchset",
+        "Bundle searchset",
+        searchset(&unconfined),
+        hfs,
+    );
+    spec(
+        "S6-scope-focus-system-ids",
+        "p1",
+        entry_ids(&unconfined),
+        hfs,
+    );
+}
+
+/// Case 4 (#127 row 4c, C7): under p1's token, a chain through an identifier
+/// p2 has and one no Patient has answer the same, 200 and empty, so the
+/// answer says nothing about p2. Each is checked whole: 501 twice would also
+/// be "the same answer".
+async fn scope_chain_through_identifier_through_rest(rest: &Rest<'_>, tokens: &Tokens) {
+    let hfs = rest.hfs;
+    for (row, mrn) in [("p2", "mrn-p2"), ("none", "mrn-none")] {
+        let path = format!("Observation?subject:Patient.identifier=http://example.org/mrn%7C{mrn}");
+        let answer = rest.get_as(&tokens.p1_read, &path).await;
+        spec(&format!("S6-scope-chain-{row}"), 200, answer.code(), hfs);
+        spec(
+            &format!("S6-scope-chain-{row}-searchset"),
+            "Bundle searchset",
+            searchset(&answer),
+            hfs,
+        );
+        spec(
+            &format!("S6-scope-chain-{row}-ids"),
+            "-",
+            entry_ids(&answer),
+            hfs,
+        );
+    }
+}
+
+/// The ids of a searchset's entries other than `include` and `outcome`
+/// ones, sorted and comma-joined, or `-` when there are none.
+fn entry_ids(answer: &Answer) -> String {
+    let mut ids: Vec<&str> = answer.body["entry"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["search"]["mode"] != "include" && e["search"]["mode"] != "outcome")
+        .filter_map(|e| e["resource"]["id"].as_str())
+        .collect();
+    ids.sort_unstable();
+    if ids.is_empty() {
+        "-".to_owned()
+    } else {
+        ids.join(",")
+    }
+}
+
 /// A body's `resourceType` and `type`, as `"Bundle searchset"` for a search
 /// result, so a 200 that is not a searchset fails its row.
 fn searchset(answer: &Answer) -> String {
@@ -1015,6 +1398,24 @@ impl<'a> Rest<'a> {
 
     async fn get(&self, path: &str) -> Answer {
         self.send(self.client.get(self.url(path))).await
+    }
+
+    /// [`Rest::get`] with `token` as the bearer.
+    async fn get_as(&self, token: &str, path: &str) -> Answer {
+        self.send(self.client.get(self.url(path)).bearer_auth(token))
+            .await
+    }
+
+    /// `PUT` with `token` as the bearer.
+    async fn put_as(&self, token: &str, path: &str, body: &Value) -> Answer {
+        self.send(
+            self.client
+                .put(self.url(path))
+                .bearer_auth(token)
+                .header(CONTENT_TYPE, "application/fhir+json")
+                .json(body),
+        )
+        .await
     }
 
     async fn head(&self, path: &str) -> Answer {
@@ -1906,6 +2307,18 @@ struct Hfs {
 
 impl Hfs {
     fn start(contact_point: &str, tenant: &str, seed: bool) -> Self {
+        Self::start_with(contact_point, tenant, seed, &[])
+    }
+
+    /// [`Hfs::start`], then each `(name, value)` of `extra` set on top, such
+    /// as the scope rows' [`auth_env`]. The caller's `HFS_*` are still
+    /// removed first, so only `extra` adds to the fixed variables.
+    fn start_with(
+        contact_point: &str,
+        tenant: &str,
+        seed: bool,
+        extra: &[(&'static str, String)],
+    ) -> Self {
         let port = free_port();
         let base = format!("http://127.0.0.1:{port}");
         let mut command = Command::new(env!("CARGO_BIN_EXE_hfs"));
@@ -1932,6 +2345,7 @@ impl Hfs {
             // The tests' FHIR version, in the `R5` form the server's
             // `value_enum` parses; unset, hfs keeps its own default.
             .envs(test_fhir_version().map(|version| ("HFS_DEFAULT_FHIR_VERSION", version.as_str())))
+            .envs(extra.iter().map(|(name, value)| (*name, value.as_str())))
             .current_dir(repo_path(""))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

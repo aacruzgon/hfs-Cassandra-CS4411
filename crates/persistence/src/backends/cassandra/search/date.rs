@@ -322,7 +322,15 @@ impl DateMatchRange {
             let endpoint = match kind {
                 DateEnd::Precision => Some(raw.as_str()),
                 DateEnd::At(explicit) => Some(explicit.as_str()),
-                DateEnd::Point | DateEnd::Open => None,
+                DateEnd::Point => None,
+                DateEnd::Open => {
+                    // Compare through the final millisecond while keeping
+                    // the stored endpoint for ordering and repair.
+                    return Some(Self {
+                        indexed,
+                        comparison_end: exclusive_date_limit(),
+                    });
+                }
             };
             endpoint.and_then(parse_stored_date).map_or(end, |parsed| {
                 // A closed range can reach the terminal millisecond even
@@ -721,6 +729,9 @@ fn date_slices_cover_every_matching_range_at_precision_boundaries() {
 const FINAL_MILLISECONDS: [&str; 2] = ["9999-12-31T23:59:59.998Z", "9999-12-31T23:59:59.999Z"];
 
 #[cfg(test)]
+const TERMINAL_PERIOD_START: &str = "9999-12-31T23:59:59.997Z";
+
+#[cfg(test)]
 fn final_millisecond_cases() -> impl Iterator<Item = (SearchPrefix, &'static str, &'static [usize])>
 {
     use SearchPrefix::*;
@@ -785,7 +796,7 @@ fn date_slice_keeps_the_final_indexed_millisecond() {
 }
 
 #[test]
-fn date_plan_distinguishes_closed_ranges_with_the_same_terminal_index_key() {
+fn date_plan_distinguishes_ranges_with_the_same_terminal_index_key() {
     use SearchPrefix::*;
 
     let [previous, last] = FINAL_MILLISECONDS;
@@ -793,6 +804,8 @@ fn date_plan_distinguishes_closed_ranges_with_the_same_terminal_index_key() {
         IndexValue::date("9999-12-31T23:59:59Z"),
         IndexValue::date_range(Some(previous), Some(last)).unwrap(),
         IndexValue::date_range(Some(previous), Some(previous)).unwrap(),
+        IndexValue::date_range(Some(TERMINAL_PERIOD_START), None).unwrap(),
+        IndexValue::date_range(Some(TERMINAL_PERIOD_START), Some(previous)).unwrap(),
     ];
     let ranges = fixtures
         .each_ref()
@@ -800,12 +813,15 @@ fn date_plan_distinguishes_closed_ranges_with_the_same_terminal_index_key() {
     assert_eq!(ranges[1].indexed, ranges[2].indexed);
     assert_eq!(ranges[1].comparison_end, exclusive_date_limit());
     assert_eq!(ranges[2].comparison_end, ranges[2].indexed.1);
+    assert_eq!(ranges[3].indexed, ranges[4].indexed);
 
     for (prefix, raw) in [
         (Gt, previous),
+        (Ge, previous),
         (Eq, previous),
         (Ne, previous),
         (Eb, last),
+        (Gt, last),
         (Ge, last),
     ] {
         let query = FhirDateValue::parse(raw).unwrap();
@@ -1134,12 +1150,21 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
                 create_procedure("performedPeriod", json!({"start": previous, "end": end})).await,
             );
         }
-        let closed_cases: [(SearchPrefix, &str, &[usize]); 3] = [
-            (SearchPrefix::Gt, previous, &[1, 2, 3]),
+        for period in [
+            json!({"start": TERMINAL_PERIOD_START}),
+            json!({"start": TERMINAL_PERIOD_START, "end": previous}),
+        ] {
+            procedure_ids.push(create_procedure("performedPeriod", period).await);
+        }
+        let boundary_cases: [(SearchPrefix, &str, &[usize]); 6] = [
+            (SearchPrefix::Gt, previous, &[1, 2, 3, 5]),
+            (SearchPrefix::Ge, previous, &[0, 1, 2, 3, 4, 5]),
             (SearchPrefix::Eq, previous, &[0, 4]),
-            (SearchPrefix::Eb, last, &[0, 4]),
+            (SearchPrefix::Eb, last, &[0, 4, 6]),
+            (SearchPrefix::Gt, last, &[]),
+            (SearchPrefix::Ge, last, &[1]),
         ];
-        for (prefix, raw, expected) in closed_cases {
+        for (prefix, raw, expected) in boundary_cases {
             let found: std::collections::BTreeSet<_> =
                 date_match_ids(&backend, &ctx, "date", prefix, raw)
                     .await

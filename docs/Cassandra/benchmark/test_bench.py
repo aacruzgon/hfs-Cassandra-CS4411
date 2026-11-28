@@ -1782,6 +1782,13 @@ class ReadmeTests(unittest.TestCase):
         added += [c for c in bench.SUMMARY_FIELDS if c not in ORIGINAL_SUMMARY_FIELDS]
         self.assertEqual([c for c in added if not named(c)], [])
 
+    def test_the_date_search_and_tombstone_sentences(self):
+        readme = (bench.HERE / "README.md").read_text(encoding="utf-8")
+        # coverage.md:147: a two-parameter date search slices the first (ge) and filters the rest (pr76-fixes-reaudit, D1).
+        self.assertFalse("the date search's `lt` and `ge`" in readme, "the README says lt reads date_index")
+        # D2: compactionhistory.txt is its own item, not part of the tombstone clause.
+        self.assertFalse("last five minutes, `compactionhistory.txt`" in readme, "compactionhistory spliced into tombstones")
+
     def test_no_tombstones_from_tablehistograms(self):
         # 5.0.9's tablehistograms prints Read Latency, Write Latency, SSTables, Partition Size and Cell Count only.
         readme = (bench.HERE / "README.md").read_text(encoding="utf-8")

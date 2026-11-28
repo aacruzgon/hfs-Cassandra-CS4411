@@ -80,7 +80,8 @@ SEARCH_OPS = ("token", "date", "uri")
 SNAPSHOT_MARKER = ".hfsbench-snapshot-complete"
 # The index tables every Observation of the dataset writes to (code, effective date, profile),
 # and so the tables the benchmark's searches read: `code=<system>|<code>` from
-# token_system_code_index, `date=ge…&date=lt…` from date_index_by_end and date_index,
+# token_system_code_index, `date=ge…&date=lt…` sliced on its first parameter in date_index_by_end (the lt is a
+# residual, coverage.md:147; date_index is checked since every Observation writes to it),
 # `_profile` from uri_index (coverage.md; validate-76-findings, claim 10).
 RW6_INDEX_TABLES = ("token_code_index", "token_system_code_index", "date_index", "date_index_by_end", "uri_index")
 # The tables nodetool tablehistograms reads after each Cassandra run: those the

@@ -934,7 +934,11 @@ class HostWatch(threading.Thread):
         else:
             seconds = now - last[0]
             foreign_ticks = (busy - last[1]) - (own - last[2])
-            record["foreign_cpu_pct"] = max(0.0, 100.0 * foreign_ticks / os.sysconf("SC_CLK_TCK") / seconds) if seconds > 0 else 0.0
+            raw = 100.0 * foreign_ticks / os.sysconf("SC_CLK_TCK") / seconds if seconds > 0 else 0.0
+            # Below 0 the harness's share exceeded the host's: that interval's foreign load is hidden by
+            # as much. Kept, so a clamp is never silent (validate-76-findings, "other observations").
+            record["foreign_cpu_pct"] = max(0.0, raw)
+            record["foreign_cpu_raw_pct"] = raw
             record["irq_softirq_steal_pct"] = (100.0 * (kernel - last[3]) / os.sysconf("SC_CLK_TCK") / seconds
                                                if seconds > 0 and len(last) > 3 else None)
             if not host_is_quiet(record):
@@ -974,6 +978,7 @@ def host_watch_summary(samples: Sequence[dict]) -> dict:
     peak = max(readings, key=lambda s: s["foreign_cpu_pct"], default=None)
     jobs = sorted({job for s in readings for job in s.get("ci_jobs", [])})
     kernel = [s["irq_softirq_steal_pct"] for s in readings if isinstance(s.get("irq_softirq_steal_pct"), (int, float))]
+    raw = [s["foreign_cpu_raw_pct"] for s in readings if isinstance(s.get("foreign_cpu_raw_pct"), (int, float))]
     return {
         "host_watch_samples": len(readings),
         "host_watch_failed_samples": len(samples) - len(readings),
@@ -983,6 +988,7 @@ def host_watch_summary(samples: Sequence[dict]) -> dict:
         "host_peak_processes": peak["processes_above_5pct"][:8] if peak else [],
         "host_ci_jobs_during": jobs,
         "host_irq_softirq_steal_max_pct": max(kernel) if kernel else None,
+        "host_foreign_cpu_raw_min_pct": min(raw) if raw else None,
     }
 
 
@@ -2915,7 +2921,7 @@ RUN_FIELDS = [
     "cassandra_dropped_messages", "cassandra_pending_after", "cassandra_blocked",
 ] + [
     # Added after the night of 2026-11-28 (validate-76-findings).
-    "collector_errors", "host_irq_softirq_steal_max_pct",
+    "collector_errors", "host_irq_softirq_steal_max_pct", "host_foreign_cpu_raw_min_pct",
 ]
 
 SUMMARY_KEY = [

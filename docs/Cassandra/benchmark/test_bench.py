@@ -1461,6 +1461,23 @@ class LightWatchTests(unittest.TestCase):
         self.assertAlmostEqual(record["irq_softirq_steal_pct"], 40.0)
         self.assertEqual(bench.host_watch_summary([record])["host_irq_softirq_steal_max_pct"], 40.0)
 
+    def test_a_clamped_reading_keeps_its_raw_value(self):
+        # The harness's share above the host's: foreign reads 0, and the raw value says by how much.
+        watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)
+        watch.own, watch.daemons, watch.seen = [self.HARNESS], [], set()
+        stats = iter(["cpu  0 0 0 0 0 0 0 0\n", "cpu  100 0 0 0 0 0 0 0\n"])
+        own = iter([0, 600])  # 6 s of the harness's in 1 s of 1 core: a reaped child landing in its cutime
+        clock = iter([0.0, 1.0])
+        with mock.patch.object(bench.Path, "read_text", side_effect=lambda *a, **k: next(stats)), \
+                mock.patch.object(bench, "proc_ticks", side_effect=lambda pid, children=True: next(own)), \
+                mock.patch.object(bench.os, "listdir", return_value=[]), mock.patch.object(bench.os, "sysconf", return_value=100), \
+                mock.patch.object(bench.time, "monotonic", side_effect=lambda: next(clock)):
+            _, last = watch.linux_reading(None)
+            record, _ = watch.linux_reading(last)
+        self.assertEqual(record["foreign_cpu_pct"], 0.0)
+        self.assertAlmostEqual(record["foreign_cpu_raw_pct"], -500.0)
+        self.assertAlmostEqual(bench.host_watch_summary([record])["host_foreign_cpu_raw_min_pct"], -500.0)
+
     def test_a_daemon_counts_without_its_reaped_children(self):
         watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)
         watch.own, watch.daemons, watch.seen = [self.HARNESS, self.DOCKERD], [self.DOCKERD], set()

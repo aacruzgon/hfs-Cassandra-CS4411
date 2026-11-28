@@ -1442,13 +1442,16 @@ class LightWatchTests(unittest.TestCase):
         child = subprocess.Popen([sys.executable, "-c", "while True: pass"])
         try:
             time.sleep(1.5)
-            record, _ = watch.linux_reading(last)
+            _, now = watch.linux_reading(last)
+            child_ticks = bench.proc_ticks(child.pid, children=False)
         finally:
             child.kill()
             child.wait()
         self.assertIn(child.pid, watch.own)
-        # The child's busy 1.5 s would read about 100 % if it were counted foreign.
-        self.assertLess(record["foreign_cpu_pct"], 60.0)
+        # On the harness's own ticks, which other load on the host can't move; the host's foreign
+        # CPU can (validate-76-findings, claim 12: 12 of 12 failures under a steady 70 % elsewhere).
+        self.assertGreater(child_ticks, 0.5 * os.sysconf("SC_CLK_TCK"))
+        self.assertGreaterEqual(now[2] - last[2], 0.9 * child_ticks)
 
     def test_the_first_reading_is_a_baseline_and_is_not_a_sample(self):
         watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=0.01)

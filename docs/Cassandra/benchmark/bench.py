@@ -1943,6 +1943,16 @@ def disk_record() -> dict:
     return record
 
 
+def binary_sha256(binary) -> str:
+    """The SHA-256 of the binary a command runs: a bare name is found on PATH first, as running it does
+    (pr76-fixes-reaudit, F5). "" when there is no such file."""
+    path = Path(binary)
+    if not path.is_file() and os.sep not in str(binary):
+        found = shutil.which(str(binary))
+        path = Path(found) if found else path
+    return sha256_file(path) if path.is_file() else ""
+
+
 def environment_record(args: argparse.Namespace, backend: Backend) -> dict:
     docker = run_cmd(
         ["docker", "info", "--format", "{{.ServerVersion}}|{{.OperatingSystem}}|{{.NCPU}}|{{.MemTotal}}"],
@@ -1963,7 +1973,7 @@ def environment_record(args: argparse.Namespace, backend: Backend) -> dict:
         "hfs_tree_dirty": bool(git_value("status", "--porcelain", "--", "crates")),
         "hfs_build_profile": profile,
         "hfs_binary": str(args.hfs_bin),
-        "hfs_binary_sha256": sha256_file(Path(args.hfs_bin)) if Path(args.hfs_bin).is_file() else "",
+        "hfs_binary_sha256": binary_sha256(args.hfs_bin),
         "hfs_version": version,
         "k6": k6,
         "machine": machine_record(),

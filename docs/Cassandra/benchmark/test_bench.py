@@ -1803,6 +1803,19 @@ class EnvironmentRecordTests(unittest.TestCase):
         self.assertEqual(self.record("hfs 0.2.10 (git 1a2b3c4d5)", Path("/bin/true"))["hfs_commit"], "1a2b3c4d5")
 
 
+class BinaryHashTests(unittest.TestCase):
+    def test_a_binary_named_on_path_is_hashed(self):
+        # --hfs-bin given as a name found on PATH (pr76-fixes-reaudit, F5).
+        with tempfile.TemporaryDirectory() as root:
+            binary = Path(root) / "hfs-on-path"
+            binary.write_bytes(b"#!/bin/sh\n")
+            binary.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": root}):
+                self.assertEqual(bench.binary_sha256("hfs-on-path"), bench.sha256_file(binary))
+            self.assertEqual(bench.binary_sha256(binary), bench.sha256_file(binary))
+            self.assertEqual(bench.binary_sha256(Path(root) / "missing"), "")
+
+
 class IsolatedModeTests(unittest.TestCase):
     def test_the_tests_run_under_python_isolated_mode(self):
         # -I adds neither the script's directory nor the current one to sys.path (validate-76-findings, claim 13).

@@ -56,7 +56,7 @@ Added on 2026-11-28 (PR #76, follow-up 1 of bench-checkpoint-prep). Every one is
 | `db_cpu_s`, `db_throttled_s`, `db_nr_throttled` | s, s, count | the database container's cgroup `cpu.stat` (`usage_usec`, `throttled_usec`, `nr_throttled`) |
 | `db_io_read_mib`, `db_io_write_mib`, `db_io_read_ops`, `db_io_write_ops` | MiB, MiB, count | its cgroup `io.stat`, summed over devices |
 | `hfs_cpu_s` | s | hfs's user and system CPU time (`/proc/<pid>/stat` on Linux, `ps` on macOS) |
-| `host_ctxt_switches`, `host_steal_s`, `host_iowait_s` | count, s, s | Linux `/proc/stat`, all CPUs together |
+| `host_ctxt_switches`, `host_steal_s`, `host_iowait_s` | count, s, s | Linux `/proc/stat`, all CPUs together. The kernel warns that iowait "will decrease in certain conditions" and "is not reliable" (`Documentation/filesystems/proc.rst`): a window where it went down is written blank, and a positive one is only a rough figure |
 | `host_cpu_mhz_mean` (after) | MHz | the mean of every core's `scaling_cur_freq`, Linux |
 | `cassandra_dropped_messages` | count | `nodetool tpstats`, dropped messages of every type. Its reading before is taken before the warm-up, so it covers the warm-up and the window: `tpstats` just before the window lifted the run's start-up max |
 | `cassandra_pending_after` (after), `cassandra_blocked` | count | `tpstats`: tasks pending over every pool when the window ends; all-time-blocked tasks during it |

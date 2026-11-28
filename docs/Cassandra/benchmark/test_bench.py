@@ -1282,6 +1282,15 @@ class WindowCounterTests(unittest.TestCase):
         self.assertEqual(row["cassandra_blocked"], 0)
         self.assertEqual(bench.window_columns({}), {})
 
+    def test_a_negative_iowait_is_blank(self):
+        before, after = {"host.iowait_s": 10.5, "host.steal_s": 1.0}, {"host.iowait_s": 10.0, "host.steal_s": 1.5}
+        row = bench.window_columns({"before": before, "after": after, "delta": bench.window_delta(before, after)})
+        self.assertNotIn("host_iowait_s", row)
+        self.assertEqual(row["host_steal_s"], 0.5)
+        after["host.iowait_s"] = 12.0
+        row = bench.window_columns({"before": before, "after": after, "delta": bench.window_delta(before, after)})
+        self.assertEqual(row["host_iowait_s"], 1.5)
+
     def test_a_failed_reading_before_leaves_the_cassandra_deltas_blank(self):
         after = {"db.dropped.MUTATION_REQ": 7, "db.pool.MutationStage.pending": 2,
                  "db.pool.MutationStage.all_time_blocked": 3}

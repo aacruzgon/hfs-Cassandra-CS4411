@@ -2214,6 +2214,11 @@ WINDOW_COLUMNS = (
 )
 
 
+# Counters the kernel lets go down: "The value of iowait field in /proc/stat will decrease in
+# certain conditions" (Documentation/filesystems/proc.rst). A negative window is written blank.
+DECREASING_COUNTERS = ("host.iowait_s",)
+
+
 def window_columns(window: dict) -> dict:
     """The runs.csv figures from a window record; Cassandra's dropped messages are summed over types."""
     if not window:
@@ -2223,6 +2228,8 @@ def window_columns(window: dict) -> dict:
     for column, key, scale, kind in WINDOW_COLUMNS:
         source = delta if kind == "delta" else after
         if key in source:
+            if kind == "delta" and key in DECREASING_COUNTERS and source[key] < 0:
+                continue  # Not a measurement: blank (validate-76-findings, claim 9).
             row[column] = source[key] * scale
     if any(key.startswith("db.pool.") for key in after):
         row["cassandra_pending_after"] = sum(v for k, v in after.items() if k.startswith("db.pool.") and k.endswith(".pending"))

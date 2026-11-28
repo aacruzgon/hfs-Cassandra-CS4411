@@ -1955,7 +1955,10 @@ def environment_record(args: argparse.Namespace, backend: Backend) -> dict:
     built = re.search(r"\(git ([0-9a-f]+)\)", version)
     return {
         "recorded_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "hfs_commit": built.group(1) if built else git_value("rev-parse", "HEAD"),
+        # Only the binary knows its commit: without one in its version it is "" (a snapshot is then named
+        # `nocommit`), not the checkout's HEAD, which may not be what was built (pr76-fixes-reaudit, F4).
+        # harness_commit names the checkout.
+        "hfs_commit": built.group(1) if built else "",
         "harness_commit": git_value("rev-parse", "HEAD"),
         "hfs_tree_dirty": bool(git_value("status", "--porcelain", "--", "crates")),
         "hfs_build_profile": profile,

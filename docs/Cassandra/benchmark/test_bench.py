@@ -1784,6 +1784,25 @@ class ReadmeTests(unittest.TestCase):
         self.assertFalse("tombstones per read" in readme, "the README credits tablehistograms with tombstones")
 
 
+class EnvironmentRecordTests(unittest.TestCase):
+    def record(self, version, hfs_bin):
+        args = argparse.Namespace(k6=Path("k6"), build_profile="release", hfs_bin=hfs_bin, hfs_port=8180, max_vus_factor=1, note="")
+        backend = bench.Postgres(cell_args())
+
+        def run(command, check=True, timeout=None, **k):
+            # The harness's checkout answers git with its HEAD.
+            out = version if command[-1] == "--version" else ("deadbeefcafe\n" if command[0] == "git" else "")
+            return subprocess.CompletedProcess(command, 0, out, "")
+
+        with mock.patch.object(bench, "run_cmd", side_effect=run), mock.patch.object(bench, "machine_record", return_value={}):
+            return bench.environment_record(args, backend)
+
+    def test_a_binary_without_a_commit_records_none(self):
+        # Not the checkout's HEAD: in a checkout that named a commit the binary may not be (pr76-fixes-reaudit, F4).
+        self.assertEqual(self.record("hfs 0.2.10", Path("/bin/true"))["hfs_commit"], "")
+        self.assertEqual(self.record("hfs 0.2.10 (git 1a2b3c4d5)", Path("/bin/true"))["hfs_commit"], "1a2b3c4d5")
+
+
 class IsolatedModeTests(unittest.TestCase):
     def test_the_tests_run_under_python_isolated_mode(self):
         # -I adds neither the script's directory nor the current one to sys.path (validate-76-findings, claim 13).

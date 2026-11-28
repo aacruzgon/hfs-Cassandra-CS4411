@@ -765,6 +765,58 @@ thread_local! {
     /// so this never leaks into another test.
     static TEST_MAX_CANDIDATES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
+
+/// Test-only: the type scan's R1 reads queued and not yet finished on this
+/// thread, and, while a test records, how many there were as each index
+/// batch read started. A scan whose one stream crosses batch boundaries
+/// starts the next batch with the last rows' R1 reads still queued; one that
+/// drains at each boundary starts it with none (ADR-anastasiabryz-0005). A
+/// read counts from when `buffered` takes it until its future finishes or is
+/// dropped, not from its first poll, which `buffered` may make after it has
+/// already pulled the next row. Thread-local, as `TEST_MAX_CANDIDATES` is.
+#[cfg(test)]
+mod r1_probe {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
+        static AT_BATCHES: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
+    }
+
+    /// One R1 read, from when it is queued until it is dropped.
+    pub(super) struct Queued(());
+
+    impl Queued {
+        pub(super) fn new() -> Self {
+            IN_FLIGHT.with(|n| n.set(n.get() + 1));
+            Queued(())
+        }
+    }
+
+    impl Drop for Queued {
+        fn drop(&mut self) {
+            IN_FLIGHT.with(|n| n.set(n.get() - 1));
+        }
+    }
+
+    pub(super) fn batch() {
+        let in_flight = IN_FLIGHT.with(Cell::get);
+        AT_BATCHES.with(|at| {
+            if let Some(at) = at.borrow_mut().as_mut() {
+                at.push(in_flight);
+            }
+        });
+    }
+
+    pub(super) fn record() {
+        AT_BATCHES.with(|at| *at.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The R1 reads in flight at each batch read since [`record`], in order.
+    pub(super) fn take() -> Vec<usize> {
+        AT_BATCHES.with(|at| at.borrow_mut().take().unwrap_or_default())
+    }
+}
 /// Rows one index read asks for: a batch size, not the page size
 /// (walkthrough 5.1, step 6).
 const BATCH_ROWS: usize = 100;
@@ -1062,13 +1114,19 @@ impl CassandraBackend {
             });
         // R1, `R1_CONCURRENCY` in flight.
         let read = candidates
-            .map(|row| async move {
-                let row = row?;
-                budget.charge(&row.id)?;
-                let r1 = self
-                    .read_resource_row(tenant_id, resource_type, &row.id)
-                    .await?;
-                Ok::<_, StorageError>((row, r1))
+            .map(|row| {
+                #[cfg(test)]
+                let queued = r1_probe::Queued::new();
+                async move {
+                    #[cfg(test)]
+                    let _queued = queued;
+                    let row = row?;
+                    budget.charge(&row.id)?;
+                    let r1 = self
+                        .read_resource_row(tenant_id, resource_type, &row.id)
+                        .await?;
+                    Ok::<_, StorageError>((row, r1))
+                }
             })
             .buffered(R1_CONCURRENCY);
         // In order: the tag check, which queues what it hides for repair,
@@ -1549,6 +1607,8 @@ impl CassandraBackend {
                         slice
                     }
                 };
+                #[cfg(test)]
+                r1_probe::batch();
                 let rows = self
                     .type_rows(tenant_id, resource_type, &slice, &state.after)
                     .await?;
@@ -2216,13 +2276,23 @@ mod node_tests {
             .into_iter()
             .collect();
 
+        super::r1_probe::record();
         let one = every_page(
             &backend,
             &tenant,
             SearchQuery::new("Patient").with_count(1000),
         )
         .await;
+        let at_batches = super::r1_probe::take();
         assert_eq!(one.len(), 1, "one page");
+        // Three batches (100, 100, 5). Each one after the first starts with
+        // the batch before's last R1 reads still queued: the stream doesn't
+        // drain at the boundary.
+        assert_eq!(at_batches.len(), 3, "three index batches: {at_batches:?}");
+        assert!(
+            at_batches[1..].iter().all(|&pending| pending > 0),
+            "R1 reads queued as each later batch is read: {at_batches:?}"
+        );
         let found: std::collections::BTreeSet<String> = one[0]
             .resources
             .items

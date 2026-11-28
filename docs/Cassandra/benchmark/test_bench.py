@@ -1337,6 +1337,51 @@ class LightWatchTests(unittest.TestCase):
         self.assertEqual(bench.adopt_children([10, 20, 21], parents), [40, 41, 42])
         self.assertEqual(bench.adopt_children([10], {}), [])
 
+    # A BuildKit RUN step is dockerd -> runc -> sh; a PostgreSQL backend is the postmaster's child, and the
+    # postmaster's parent is its containerd-shim, whose parent is pid 1 (validate-76-findings, claim 1).
+    DOCKERD, CONTAINERD, SHIM, POSTMASTER, HARNESS = 3785, 3400, 5000, 5010, 100
+    RUNC, BUILD_SH, LOOP, BACKEND, EXEC = 23365, 23380, 23403, 5020, 5030
+
+    def test_a_docker_build_is_not_adopted_in_the_window(self):
+        own = [self.HARNESS, self.DOCKERD, self.CONTAINERD, self.SHIM, self.POSTMASTER]
+        parents = {self.RUNC: self.DOCKERD, self.BUILD_SH: self.RUNC, self.LOOP: self.BUILD_SH,
+                   self.BACKEND: self.POSTMASTER, self.EXEC: self.SHIM}
+        self.assertEqual(bench.adopt_children(own, parents, [self.DOCKERD, self.CONTAINERD]), [self.BACKEND, self.EXEC])
+
+    def test_a_docker_build_is_foreign_before_a_run(self):
+        processes = {self.DOCKERD: (1, 0.5, "dockerd"), self.CONTAINERD: (1, 0.2, "containerd"),
+                     self.RUNC: (self.DOCKERD, 0.0, "runc"), self.BUILD_SH: (self.RUNC, 0.0, "sh"),
+                     self.LOOP: (self.BUILD_SH, 100.0, "sh -c while"), self.SHIM: (1, 0.1, "containerd-shim-runc-v2"),
+                     self.POSTMASTER: (self.SHIM, 3.0, "postgres"), self.BACKEND: (self.POSTMASTER, 40.0, "postgres: helios")}
+        foreign = bench.foreign_processes(processes, self.HARNESS, [self.DOCKERD, self.CONTAINERD, self.SHIM, self.POSTMASTER],
+                                          [self.DOCKERD, self.CONTAINERD])
+        self.assertEqual([p["pid"] for p in foreign], [self.LOOP])
+
+    def test_a_running_build_is_not_own_at_prepare(self):
+        processes = {self.DOCKERD: (1, "dockerd", 0, 0, ""), self.CONTAINERD: (1, "containerd", 0, 0, ""),
+                     self.RUNC: (self.DOCKERD, "runc", 0, 0, ""), self.LOOP: (self.RUNC, "sh", 0, 0, ""),
+                     self.SHIM: (1, "containerd-shim-runc-v2", 0, 0, ""), self.POSTMASTER: (self.SHIM, "postgres", 0, 999, ""),
+                     self.BACKEND: (self.POSTMASTER, "postgres", 0, 999, ""), 7000: (1, "dockerd", 0, 1000, "")}
+        daemons = bench.docker_daemons(processes)
+        self.assertEqual(daemons, [self.CONTAINERD, self.DOCKERD])  # a rootless dockerd (uid 1000) is not the system's
+        own = bench.own_processes(processes, [self.HARNESS, self.DOCKERD, self.CONTAINERD, self.SHIM], daemons)
+        self.assertEqual(own, sorted([self.HARNESS, self.DOCKERD, self.CONTAINERD, self.SHIM, self.POSTMASTER, self.BACKEND]))
+
+    def test_a_daemon_counts_without_its_reaped_children(self):
+        watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)
+        watch.own, watch.daemons, watch.seen = [self.HARNESS, self.DOCKERD], [self.DOCKERD], set()
+        calls = []
+
+        def ticks(pid, children=True):
+            calls.append((pid, children))
+            return 0
+
+        with mock.patch.object(bench, "proc_ticks", side_effect=ticks), \
+                mock.patch.object(bench.os, "listdir", return_value=[]), \
+                mock.patch.object(bench.Path, "read_text", return_value="cpu  1 0 1 100 0 0 0 0 0 0\n"):
+            watch.linux_reading(None)
+        self.assertEqual(sorted(calls), [(self.HARNESS, True), (self.DOCKERD, False)])
+
     @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux only")
     def test_a_child_started_after_prepare_is_not_foreign(self):
         watch = bench.HostWatch(argparse.Namespace(port=1, container_id=lambda: ""), every_seconds=1)

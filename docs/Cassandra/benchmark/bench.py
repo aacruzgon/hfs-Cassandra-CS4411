@@ -108,6 +108,7 @@ DOCKER_VM_PROCESSES = (
 # A CI runner's job: GitHub's runner starts one Runner.Worker per job. While one
 # runs the host is busy, whatever its CPU at that moment (acruzdebian is a runner).
 CI_JOB_PROCESSES = ("Runner.Worker",)
+DOCKER_DAEMONS = ("dockerd", "containerd")
 # On Linux, CPU is the change in /proc over this many seconds (see cpu_between).
 LINUX_CPU_INTERVAL_SECONDS = 2.0
 # How often the host is read during a measured window (HostWatch).
@@ -572,18 +573,21 @@ def is_docker_vm(command: str) -> bool:
 
 
 def foreign_processes(processes: Dict[int, Tuple[int, float, str]], root_pid: int,
-                      own_roots: Iterable[int] = ()) -> List[dict]:
+                      own_roots: Iterable[int] = (), daemons: Iterable[int] = ()) -> List[dict]:
     """Processes above the reporting threshold, without the harness's own and the Docker VM.
 
     On macOS and Windows the database runs inside the VM, so the VM's process
     is the harness's own load. Other containers are counted from `docker stats`.
+    `daemons` (the system dockerd and containerd) are own, but their children are
+    not adopted through them: a `docker build`'s steps run under dockerd.
     """
     own = {root_pid, *own_roots}
+    daemons = set(daemons)
     grew = True
     while grew:
         grew = False
         for pid, (parent, _, _) in processes.items():
-            if parent in own and pid not in own:
+            if parent in own and parent not in daemons and pid not in own:
                 own.add(pid)
                 grew = True
     return sorted(
@@ -666,6 +670,17 @@ def cpu_between(before: Dict[int, Tuple[int, str, int, int, str]], after: Dict[i
     return result
 
 
+def docker_daemons(processes: Dict[int, Tuple[int, str, int, int, str]]) -> List[int]:
+    """The system Docker's root-owned dockerd and containerd.
+
+    They are the harness's own (they answer its `docker exec` and `docker stats`),
+    but what they start is not: a BuildKit RUN step runs as dockerd -> runc -> sh,
+    while a container's processes run under its containerd-shim, whose parent is
+    pid 1 (validate-76-findings, claim 1, measured on Docker 29.10).
+    """
+    return sorted(pid for pid, (_, comm, _, uid, _) in processes.items() if uid == 0 and comm in DOCKER_DAEMONS)
+
+
 def docker_plumbing(processes: Dict[int, Tuple[int, str, int, int, str]], port: int, container: str) -> List[int]:
     """The system Docker's processes that serve this harness's container, on Linux.
 
@@ -676,7 +691,7 @@ def docker_plumbing(processes: Dict[int, Tuple[int, str, int, int, str]], port: 
     """
     own = []
     for pid, (_, comm, _, uid, cmdline) in processes.items():
-        if uid == 0 and comm in ("dockerd", "containerd"):
+        if uid == 0 and comm in DOCKER_DAEMONS:
             own.append(pid)
         elif uid == 0 and comm == "docker-proxy" and f"-host-port {port}" in cmdline:
             own.append(pid)
@@ -730,7 +745,8 @@ def host_load(backend: "Backend", with_docker: bool = True) -> dict:
         processes = parse_ps(run_cmd(["ps", "-A", "-o", "pid=,ppid=,pcpu=,comm="], check=False).stdout)
         own = []
         ci_jobs = sorted({f"{pid} {command[-80:]}" for pid, (_, _, command) in processes.items() if is_ci_job(command)})
-    foreign = foreign_processes(processes, os.getpid(), own)
+    daemons = docker_daemons(after) if platform.system() == "Linux" else []
+    foreign = foreign_processes(processes, os.getpid(), own, daemons)
     stats = None
     if with_docker:
         stats = run_cmd(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}"], check=False)
@@ -772,35 +788,39 @@ def host_busy_ticks(text: str) -> Optional[int]:
     return None
 
 
-def adopt_children(own: Iterable[int], parents: Dict[int, int]) -> List[int]:
+def adopt_children(own: Iterable[int], parents: Dict[int, int], daemons: Iterable[int] = ()) -> List[int]:
     """The new processes whose parent is the harness's own, or one adopted here.
 
     `parents` maps each process new since the last reading to its parent. A
     process the harness's tree starts inside the window (a PostgreSQL backend
     for a new connection, an autovacuum worker) is the harness's own; the night
-    of 2026-11-28 counted them foreign, up to 125 % on PostgreSQL runs.
+    of 2026-11-28 counted them foreign, up to 125 % on PostgreSQL runs. Nothing
+    is adopted through `daemons` (docker_daemons): a `docker build` stays foreign.
     """
     owned = set(own)
+    daemons = set(daemons)
     adopted: List[int] = []
     grew = True
     while grew:
         grew = False
         for pid, parent in sorted(parents.items()):
-            if parent in owned and pid not in owned:
+            if parent in owned and parent not in daemons and pid not in owned:
                 owned.add(pid)
                 adopted.append(pid)
                 grew = True
     return sorted(adopted)
 
 
-def own_processes(processes: Dict[int, Tuple[int, str, int, int, str]], roots: Iterable[int]) -> List[int]:
-    """The roots and every descendant of them in one reading of /proc."""
+def own_processes(processes: Dict[int, Tuple[int, str, int, int, str]], roots: Iterable[int],
+                  daemons: Iterable[int] = ()) -> List[int]:
+    """The roots and every descendant of them in one reading of /proc, not through `daemons`."""
     own = set(roots)
+    daemons = set(daemons)
     grew = True
     while grew:
         grew = False
         for pid, entry in processes.items():
-            if entry[0] in own and pid not in own:
+            if entry[0] in own and entry[0] not in daemons and pid not in own:
                 own.add(pid)
                 grew = True
     return sorted(own)
@@ -832,6 +852,7 @@ class HostWatch(threading.Thread):
         self.samples: List[dict] = []
         self.linux = platform.system() == "Linux"
         self.own: List[int] = []
+        self.daemons: List[int] = []
         self.seen: set = set()
         self.ci_jobs: Dict[int, str] = {}
 
@@ -848,7 +869,8 @@ class HostWatch(threading.Thread):
             container = ""
         roots = [os.getpid(), *extra_own, *own_database_pid(self.backend),
                  *docker_plumbing(processes, self.backend.port, container)]
-        self.own = own_processes(processes, roots)
+        self.daemons = docker_daemons(processes)
+        self.own = own_processes(processes, roots, self.daemons)
         self.seen = set(processes)
         self.ci_jobs = {pid: entry[4] or entry[1] for pid, entry in processes.items() if is_ci_job(entry[1])}
 
@@ -869,8 +891,10 @@ class HostWatch(threading.Thread):
                 self.ci_jobs[pid] = parsed[1]
         self.seen = current
         # Started by the harness's tree since the last reading: its whole CPU so far is this interval's.
-        self.own = sorted(set(self.own) | set(adopt_children(self.own, parents)))
-        own = sum(t for t in (proc_ticks(pid) for pid in self.own) if t is not None)
+        self.own = sorted(set(self.own) | set(adopt_children(self.own, parents, self.daemons)))
+        # A daemon's reaped children (a finished build) are not the harness's: its own ticks only.
+        daemons = set(self.daemons)
+        own = sum(t for t in (proc_ticks(pid, children=pid not in daemons) for pid in self.own) if t is not None)
         # A job counts while its Runner.Worker runs; one that ended between readings was seen when new.
         jobs = sorted(f"{pid} {command[:80]}" for pid, command in self.ci_jobs.items())
         self.ci_jobs = {pid: command for pid, command in self.ci_jobs.items() if pid in current}

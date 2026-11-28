@@ -2090,6 +2090,79 @@ mod node_tests {
         pages
     }
 
+    /// Step 6's exit criterion: "a search with no parameters pages through
+    /// 1,000 fixtures with no duplicates and no gaps" (#128). The Patients
+    /// are created 16 at a time, so several share a `last_updated`
+    /// millisecond, and a page of 37 never ends on a batch boundary. Every
+    /// page but the last has `next`, no page has `previous`
+    /// (http.html#paging), and the order is `(last_updated DESC, id DESC)`
+    /// throughout.
+    #[tokio::test]
+    async fn an_unfiltered_search_pages_through_1000_fixtures_with_no_duplicates_and_no_gaps() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-1000");
+        let created: Vec<String> = stream::iter(0..1000)
+            .map(|_| async {
+                crate::core::ResourceStorage::create(
+                    &backend,
+                    &tenant,
+                    "Patient",
+                    serde_json::json!({ "resourceType": "Patient" }),
+                    crate::backends::cassandra::test_support::test_fhir_version(),
+                )
+                .await
+                .expect("create")
+                .id()
+                .to_string()
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        let created: std::collections::BTreeSet<String> = created.into_iter().collect();
+        assert_eq!(created.len(), 1000);
+
+        let pages = every_page(
+            &backend,
+            &tenant,
+            SearchQuery::new("Patient").with_count(37),
+        )
+        .await;
+        assert_eq!(pages.len(), 28, "27 pages of 37 and one of 1");
+        for (n, page) in pages.iter().enumerate() {
+            let info = &page.resources.page_info;
+            let last = n + 1 == pages.len();
+            assert_eq!(page.resources.len(), if last { 1 } else { 37 }, "page {n}");
+            assert_eq!(info.next_cursor.is_some(), !last, "page {n}: next");
+            assert!(info.previous_cursor.is_none(), "page {n}: no previous");
+        }
+        let found: Vec<&StoredResource> = pages
+            .iter()
+            .flat_map(|page| &page.resources.items)
+            .collect();
+        let distinct: std::collections::BTreeSet<String> = found
+            .iter()
+            .map(|resource| resource.id().to_string())
+            .collect();
+        assert_eq!(found.len(), 1000, "no duplicate");
+        assert_eq!(distinct, created, "no gap");
+        assert!(
+            found
+                .windows(2)
+                .any(|pair| pair[0].last_modified() == pair[1].last_modified()),
+            "some fixtures share a millisecond, so the cursor's ties are exercised"
+        );
+        assert!(
+            found
+                .windows(2)
+                .all(|pair| (pair[0].last_modified(), pair[0].id())
+                    > (pair[1].last_modified(), pair[1].id())),
+            "strictly newest first: (last_updated DESC, id DESC)"
+        );
+    }
+
     /// More rows than one index read returns (`BATCH_ROWS`): the type scan's
     /// one stream crosses its batch boundaries, on one page and on pages
     /// that end mid-batch, and the count reads to the end

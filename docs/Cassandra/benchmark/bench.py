@@ -2204,11 +2204,14 @@ def window_columns(window: dict) -> dict:
         source = delta if kind == "delta" else after
         if key in source:
             row[column] = source[key] * scale
-    dropped = [value for key, value in delta.items() if key.startswith("db.dropped.")]
-    if dropped or any(key.startswith("db.pool.") for key in after):
-        row["cassandra_dropped_messages"] = sum(dropped)
+    if any(key.startswith("db.pool.") for key in after):
         row["cassandra_pending_after"] = sum(v for k, v in after.items() if k.startswith("db.pool.") and k.endswith(".pending"))
-        row["cassandra_blocked"] = sum(v for k, v in delta.items() if k.startswith("db.pool.") and k.endswith(".all_time_blocked"))
+        # The two deltas need the reading before as well: when it failed (early_db_counters gives {}),
+        # they stay blank, not 0 (validate-76-findings, claim 3).
+        if any(key.startswith(("db.pool.", "db.dropped.")) for key in before):
+            dropped = [value for key, value in delta.items() if key.startswith("db.dropped.")]
+            row["cassandra_dropped_messages"] = sum(dropped)
+            row["cassandra_blocked"] = sum(v for k, v in delta.items() if k.startswith("db.pool.") and k.endswith(".all_time_blocked"))
     return row
 
 

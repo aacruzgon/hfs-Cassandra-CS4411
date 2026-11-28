@@ -1247,6 +1247,15 @@ class WindowCounterTests(unittest.TestCase):
         self.assertEqual(row["cassandra_blocked"], 0)
         self.assertEqual(bench.window_columns({}), {})
 
+    def test_a_failed_reading_before_leaves_the_cassandra_deltas_blank(self):
+        after = {"db.dropped.MUTATION_REQ": 7, "db.pool.MutationStage.pending": 2,
+                 "db.pool.MutationStage.all_time_blocked": 3}
+        before = {"cgroup.usage_usec": 1}  # tpstats before the warm-up failed: no db.* keys
+        row = bench.window_columns({"before": before, "after": after, "delta": bench.window_delta(before, after)})
+        self.assertNotIn("cassandra_dropped_messages", row)
+        self.assertNotIn("cassandra_blocked", row)
+        self.assertEqual(row["cassandra_pending_after"], 2)
+
     def test_postgres_json_is_flattened(self):
         values = {}
         bench.flatten("db", {"db": {"xact_commit": 5, "blks_hit": "12"}, "lock_waits": 0, "wal": None}, values)

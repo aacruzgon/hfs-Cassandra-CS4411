@@ -2659,13 +2659,12 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
                 log(f"{backend.label} {cell_id(dataset.size, op, vus)} run {number}: measure ({args.mode}, rate {rate}, {args.duration} s)")
                 metrics = measure(args, backend, hfs, op, vus, args.mode, rate, args.duration, dataset, run_dir,
                                   early_db=early_db)
-                backend.collect(run_dir)
-                if extra_metrics(args):
-                    backend.extra_collect(run_dir)
+                collector_errors = run_collectors(args, backend, run_dir)
                 environment["container"] = metrics["container"]
                 status = run_status(metrics)
                 ok = ok and status == "ok"
-                record.update(metrics, status=status, timing=timing, no_reset=bool(args.no_reset))
+                record.update(metrics, status=status, timing=timing, no_reset=bool(args.no_reset),
+                              collector_errors="; ".join(collector_errors))
                 record["host_busy"] = busy_overall(record)
                 if record.get("host_busy_during"):
                     log(f"warning: the host was busy during {cell_id(dataset.size, op, vus)} run {number}: "
@@ -2710,6 +2709,25 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
                 hfs.stop()
     (cell_dir / "environment.json").write_text(json.dumps(environment, indent=1, sort_keys=True), encoding="utf-8")
     return ok
+
+
+def run_collectors(args: argparse.Namespace, backend: "Backend", run_dir: Path) -> List[str]:
+    """After the window, the backend's files (`collect`, and `extra_collect` with --extra-metrics on).
+
+    Report-only: a collector that fails or times out leaves its files out, is
+    logged and named in the run's `collector_errors`, and the run, measured
+    already, keeps its status (validate-76-findings, claim 2).
+    """
+    errors: List[str] = []
+    steps = [("collect", backend.collect)] + ([("extra_collect", backend.extra_collect)] if extra_metrics(args) else [])
+    for name, step in steps:
+        try:
+            step(run_dir)
+        except Exception as error:  # Anything but an interrupt: the measurement stands.
+            message = f"{name}: {type(error).__name__}: {str(error)[:200]}"
+            log(f"warning: {message}; the run keeps its status")
+            errors.append(message)
+    return errors
 
 
 def port_holder(port: int) -> Optional[str]:
@@ -2822,6 +2840,9 @@ RUN_FIELDS = [
     "k6_data_sent_bytes", "k6_data_received_bytes",
 ] + [column for column, *_ in WINDOW_COLUMNS] + [
     "cassandra_dropped_messages", "cassandra_pending_after", "cassandra_blocked",
+] + [
+    # Added after the night of 2026-11-28 (validate-76-findings).
+    "collector_errors",
 ]
 
 SUMMARY_KEY = [

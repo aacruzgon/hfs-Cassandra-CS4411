@@ -1424,5 +1424,111 @@ class LightWatchTests(unittest.TestCase):
         self.assertIsNotNone(bench.proc_ticks(os.getpid()))
 
 
+
+def cell_args(**extra):
+    """The options run_cell reads, for a one-run cell with Docker, HFS and k6 faked (validate-76-findings' l1.py)."""
+    args = argparse.Namespace(
+        profile="3g", project="t-cell", db_port=29999, baseline="on", label="t", mode="open", duration=1,
+        warmup=0, reset="reload", runs=1, resume=False, no_reset=False, only_run=None, host_wait_cap=0,
+        hfs_bin=Path("/bin/true"), hfs_port=1, extra_metrics="on", skip_collectors="", max_vus_factor=1,
+        built_snapshots=[],
+    )
+    for key, value in extra.items():
+        setattr(args, key, value)
+    return args
+
+
+class FakeCellHfs:
+    def __init__(self, *a, **k):
+        self.base = "http://127.0.0.1:1"
+        self.process = argparse.Namespace(pid=os.getpid(), poll=lambda: None, returncode=None)
+
+    def stop(self):
+        pass
+
+    def tail(self):
+        return ""
+
+
+class FakePostgres(bench.Postgres):
+    """bench.Postgres with Docker replaced: `fail` makes any command after the window containing it time out."""
+
+    def __init__(self, args, fail=()):
+        super().__init__(args)
+        self.fail, self.measured = tuple(fail), False
+
+    def exec_(self, *arguments, check=True, timeout=600):
+        text = " ".join(arguments)
+        if self.measured and any(word in text for word in self.fail):
+            raise subprocess.TimeoutExpired(list(arguments), timeout)
+        return subprocess.CompletedProcess(list(arguments), 0, "{}" if "json_build_object" in text else "", "")
+
+    def container_id(self):
+        return "c0ffee"
+
+    def reset(self, before_start=None):
+        if before_start:
+            before_start()
+
+    def settle(self, flush):
+        return {}
+
+    def settings(self):
+        return {}
+
+    def verify_loaded(self):
+        return {}
+
+    def stop(self):
+        pass
+
+
+CELL_METRICS = {"container": {"mem_limit_bytes": 1}, "s2xx": 100, "completed": 100, "ok_rps": 10.0, "p50_ms": 1.0,
+                "p95_ms": 2.0, "p99_ms": 3.0, "max_ms": 4.0, "dropped_iterations": 0, "saturated": False, "drop_pct": 0.0,
+                "host_slept_s": 0.0, "measure_wall_s": 1.0}
+
+
+def run_fake_cell(backend, args, root, op="read"):
+    """bench.run_cell once, with HFS, k6 and the load faked; returns (ok, run.json, the number of measurements)."""
+    path = Path(root) / "patient-observation-10.ndjson"
+    path.write_text("{}\n")
+    dataset = argparse.Namespace(size=10, path=path, sha256="ab" * 32, verified=False, check_before_load=lambda: None,
+                                 ids_file=path, search_file=path)
+    measured = []
+
+    def fake_measure(*a, **k):
+        backend.measured = True
+        measured.append(1)
+        return dict(CELL_METRICS)
+
+    with mock.patch.object(bench, "Hfs", FakeCellHfs), mock.patch.object(bench, "measure", side_effect=fake_measure), \
+            mock.patch.object(bench, "load_dataset", return_value={}), mock.patch.object(bench, "warm_up", return_value=None), \
+            mock.patch.object(bench, "log"), \
+            mock.patch.object(bench, "wait_for_quiet_host", return_value={"busy": False, "load_1m": 0.0, "foreign_cpu_pct": 0.0,
+                                                                          "docker_limits_gib": 0.0, "ci_jobs": []}):
+        ok = bench.run_cell(args, backend, dataset, op, 8, 10, Path(root), {"hfs_commit": "x", "hfs_build_profile": "release"})
+    run = json.loads((Path(root) / backend.label / "10" / op / "c8" / "run1" / "run.json").read_text())
+    return ok, run, len(measured)
+
+
+class CollectorTests(unittest.TestCase):
+    """A collector after the window never fails a run that measured fine (validate-76-findings, claim 2)."""
+
+    def test_a_collector_timeout_keeps_the_run_ok(self):
+        for words in (("pg_stat_statements",), ("pg_stat_wal",)):  # collect, then extra_collect
+            with self.subTest(words=words), tempfile.TemporaryDirectory() as root:
+                ok, run, _ = run_fake_cell(FakePostgres(cell_args(), fail=words), cell_args(), root)
+                self.assertTrue(ok)
+                self.assertEqual(run["status"], "ok")
+                self.assertEqual(run["p95_ms"], 2.0)
+                self.assertIn("TimeoutExpired", run["collector_errors"])
+
+    def test_no_failure_leaves_no_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            ok, run, _ = run_fake_cell(FakePostgres(cell_args()), cell_args(), root)
+        self.assertEqual((ok, run["status"], run["collector_errors"]), (True, "ok", ""))
+        self.assertIn("collector_errors", bench.RUN_FIELDS)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

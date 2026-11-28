@@ -1,3 +1,24 @@
+//! Date search (roadmap 6b, #132, Diya).
+//!
+//! A stub of the interface PR (#128, ADR-anastasiabryz-0001): `compile`
+//! refuses every parameter until its issue fills it in. The module turns one
+//! [`SearchParameter`], with all its comma values, into a [`ParamPlan`].
+
+#![allow(dead_code)] // The search engine (#128) calls it. #128 removes this.
+
+use super::{CompileCtx, ParamPlan};
+use crate::backends::cassandra::errors::unsupported;
+use crate::error::StorageResult;
+use crate::types::SearchParameter;
+
+/// Compiles one parameter into its plan.
+pub(crate) fn compile(
+    _param: &SearchParameter,
+    _ctx: &CompileCtx<'_>,
+) -> StorageResult<Box<dyn ParamPlan>> {
+    Err(unsupported("date search (#132)"))
+}
+
 use std::borrow::Cow;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
@@ -209,10 +230,6 @@ impl DateRangePredicate {
 
 type IndexedRange = (DateTime<Utc>, DateTime<Utc>);
 
-/// The public position identifies an emitted resource in the order of its
-/// table. It is separate from the internal position of a physical row.
-type DateResourcePosition<'a> = (DateIndex, DateTime<Utc>, &'a str);
-
 /// Merge slice streams already sorted by their native clustering keys.
 /// Equal heads refer to the same physical row, even if several slices read it.
 fn merge_date_slices<T, K: Ord + Copy>(
@@ -274,18 +291,6 @@ impl DatePlan {
                 })
             })
             .min()
-    }
-
-    fn emits_row(
-        &self,
-        index: DateIndex,
-        row: DateRowPosition<'_>,
-        ranges: &[IndexedRange],
-        after: Option<DateResourcePosition<'_>>,
-    ) -> bool {
-        let (time, id, other_time) = row;
-        after.is_none_or(|cursor| (index, time, id) > cursor)
-            && self.first_match(ranges) == Some((index, time, other_time))
     }
 }
 
@@ -452,26 +457,111 @@ fn date_slice_keeps_the_final_indexed_millisecond() {
     }
 }
 
+#[cfg(test)]
+async fn date_test_backend() -> Option<crate::backends::cassandra::CassandraBackend> {
+    use crate::backends::cassandra::{CassandraBackend, CassandraConfig, test_support};
+
+    let Ok(url) = std::env::var("HFS_TEST_CASSANDRA_URL") else {
+        eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+        return None;
+    };
+    Some(
+        CassandraBackend::connect(CassandraConfig {
+            contact_points: vec![url],
+            ..test_support::test_config()
+        })
+        .await
+        .expect("connect to the Cassandra test node"),
+    )
+}
+
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn date_slices_distinguish_an_instant_from_same_text_datetime() {
+    use cdrs_tokio::types::IntoRustByName;
+    use helios_fhir::FhirVersion;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use crate::backends::cassandra::test_support;
+    use crate::core::ResourceStorage;
+    use crate::tenant::{TenantContext, TenantId, TenantPermissions};
+
+    if test_support::test_fhir_version() != FhirVersion::R4 {
+        return;
+    }
+    let Some(backend) = date_test_backend().await else {
+        return;
+    };
+
+    let tenant = TenantContext::new(
+        TenantId::new(format!("test-date-instant-{}", Uuid::new_v4())),
+        TenantPermissions::full_access(),
+    );
+    let resource = backend
+        .create(
+            &tenant,
+            "DiagnosticReport",
+            json!({
+                "resourceType": "DiagnosticReport",
+                "status": "final",
+                "code": {"text": "date search regression"},
+                "issued": "2020-01-01T10:00:00Z",
+                "effectiveDateTime": "2020-01-01T10:00:00Z",
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("create DiagnosticReport with an instant and a dateTime");
+
+    // FHIR R4 date search treats the instant as a point. The dateTime
+    // control carries a one-second interval because it is written in seconds.
+    for (param, prefix, raw, expected) in [
+        ("issued", SearchPrefix::Eq, "2020-01-01T10:00:00.000Z", true),
+        (
+            "issued",
+            SearchPrefix::Gt,
+            "2020-01-01T10:00:00.500Z",
+            false,
+        ),
+        ("date", SearchPrefix::Eq, "2020-01-01T10:00:00.000Z", false),
+        ("date", SearchPrefix::Gt, "2020-01-01T10:00:00.500Z", true),
+    ] {
+        let value = FhirDateValue::parse(raw).unwrap();
+        let plan = DatePlan::new(&[(prefix, value)]);
+        let partition = [tenant.tenant_id().as_str(), "DiagnosticReport", param];
+        let (slice, predicate) = &plan.slices[0];
+        let rows = slice
+            .read(&backend.session, partition, None, 10)
+            .await
+            .expect("read DiagnosticReport date slice");
+        let matches: Vec<String> = rows
+            .iter()
+            .filter(|row| {
+                let start = row.get_r_by_name("start").unwrap();
+                let end = row.get_r_by_name("end").unwrap();
+                predicate.matches(start, end)
+            })
+            .map(|row| row.get_r_by_name("id").unwrap())
+            .collect();
+        let expected: Vec<_> = expected.then_some(resource.id()).into_iter().collect();
+        assert_eq!(matches, expected, "{param}={prefix:?}{raw}");
+    }
+}
+
 #[tokio::test]
 async fn date_slices_read_written_rows_and_resume_on_both_tables() {
     use cdrs_tokio::types::IntoRustByName;
     use serde_json::json;
     use uuid::Uuid;
 
-    use crate::backends::cassandra::{CassandraBackend, CassandraConfig, test_support};
+    use crate::backends::cassandra::test_support;
     use crate::core::ResourceStorage;
     use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
-    let Ok(url) = std::env::var("HFS_TEST_CASSANDRA_URL") else {
-        eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+    let Some(backend) = date_test_backend().await else {
         return;
     };
-    let backend = CassandraBackend::connect(CassandraConfig {
-        contact_points: vec![url],
-        ..test_support::test_config()
-    })
-    .await
-    .expect("connect to the Cassandra test node");
     let tenant = TenantContext::new(
         TenantId::new(format!("test-date-slice-{}", Uuid::new_v4())),
         TenantPermissions::full_access(),
@@ -762,8 +852,11 @@ fn date_pages_cross_tables_without_repeating_multivalued_resources() {
             let mut pages = Vec::new();
             for _ in 0..4 {
                 let page: Vec<_> = scan()
-                    .filter(|&(table, time, id, other_time, values)| {
-                        plan.emits_row(table, (time, id, other_time), values, cursor)
+                    .filter(|&(table, time, id, _, _)| {
+                        cursor.is_none_or(|position| (table, time, id) > position)
+                    })
+                    .filter(|&(table, time, _, other_time, values)| {
+                        plan.first_match(values) == Some((table, time, other_time))
                     })
                     .take(page_size)
                     .map(|(table, time, id, _, _)| (table, time, id))

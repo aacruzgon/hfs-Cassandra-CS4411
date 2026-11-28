@@ -1304,6 +1304,27 @@ fn date_residual_uses_first_current_match_only_for_the_driver() {
     let plan = DatePlan::new("date", &[(SearchPrefix::Ne, query)]);
     loaded.extracted.drain(..2);
     assert!(!plan.residual(&loaded, None));
+
+    // A matching end and a matching start can share a timestamp. The
+    // start table is visited first, even when the two times are equal.
+    loaded.extracted = vec![
+        extract("date", "2020-03-15", None),
+        extract("date", "2020-03-16", None),
+    ];
+    let plan = DatePlan::new(
+        "date",
+        &[
+            (SearchPrefix::Ge, FhirDateValue::parse("2020-03").unwrap()),
+            (
+                SearchPrefix::Sa,
+                FhirDateValue::parse("2020-03-15").unwrap(),
+            ),
+        ],
+    );
+    let start = key(DateTable::Start, "2020-03-16");
+    let end = key(DateTable::End, "2020-03-16");
+    assert!(plan.residual(&loaded, Some(&start)));
+    assert!(!plan.residual(&loaded, Some(&end)));
 }
 
 #[tokio::test]

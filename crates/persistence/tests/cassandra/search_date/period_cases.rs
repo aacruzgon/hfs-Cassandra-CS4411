@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 use helios_fhir::FhirVersion;
 use helios_persistence::core::{ResourceStorage, SearchProvider};
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
-use helios_persistence::types::{SearchParamType, SearchParameter, SearchQuery, SearchValue};
+use helios_persistence::types::{
+    CursorValue, PageCursor, SearchParamType, SearchParameter, SearchQuery, SearchValue,
+};
 use serde_json::{Value, json};
 
 use crate::seeding::SeedingStorage;
@@ -210,10 +212,7 @@ async fn create<S: ResourceStorage>(
         .expect("seed Period fixture");
 }
 
-async fn seed_periods<S>(backend: &S, tenant: &TenantContext)
-where
-    S: ResourceStorage,
-{
+async fn seed_encounters<S: ResourceStorage>(backend: &S, tenant: &TenantContext) {
     for (id, period, subject) in ENCOUNTERS {
         create(
             backend,
@@ -232,6 +231,10 @@ where
         )
         .await;
     }
+}
+
+async fn seed_periods<S: ResourceStorage>(backend: &S, tenant: &TenantContext) {
+    seed_encounters(backend, tenant).await;
     for (id, period) in PROCEDURES {
         create(
             backend,
@@ -263,6 +266,15 @@ where
     }
 }
 
+fn date_parameter(name: &str, value: &str) -> SearchParameter {
+    SearchParameter {
+        name: name.to_string(),
+        param_type: SearchParamType::Date,
+        values: vec![SearchValue::parse(value)],
+        ..Default::default()
+    }
+}
+
 pub(super) async fn date_period_prefixes<S>(backend: &S, tenant_base: &str)
 where
     S: ResourceStorage + SearchProvider,
@@ -280,12 +292,8 @@ where
         ("ServiceRequest", "occurrence", SERVICE_REQUEST_CASES),
     ] {
         for &(value, expected) in cases {
-            let query = SearchQuery::new(resource_type).with_parameter(SearchParameter {
-                name: param.to_string(),
-                param_type: SearchParamType::Date,
-                values: vec![SearchValue::parse(value)],
-                ..Default::default()
-            });
+            let query =
+                SearchQuery::new(resource_type).with_parameter(date_parameter(param, value));
             let result = backend
                 .search(&tenant, &query)
                 .await
@@ -308,4 +316,83 @@ where
             );
         }
     }
+}
+
+pub(super) async fn date_pages_across_start_and_end_indexes<S: SearchProvider>(
+    backend: &S,
+    tenant_base: &str,
+) {
+    let tenant = TenantContext::new(TenantId::new(tenant_base), TenantPermissions::full_access());
+    seed_encounters(backend, &tenant).await;
+    let mut query = SearchQuery::new("Encounter")
+        .with_parameter(date_parameter("date", "ne2020"))
+        .with_count(1);
+
+    // The open-end Encounter matches both slices. Its first position is in
+    // the start table, so scanning to the end of the other table must not
+    // return it again or leave a next cursor after the last unique match.
+    for (id, next_table) in [
+        ("enc-open-start", Some("start")),
+        ("enc-before", Some("start")),
+        ("enc-open-end", Some("start")),
+        ("enc-straddle", Some("start")),
+        ("enc-after", Some("end")),
+        ("enc-into-2021", None),
+    ] {
+        let page = backend
+            .search(&tenant, &query)
+            .await
+            .unwrap_or_else(|error| panic!("page for {id}: {error}"))
+            .resources;
+        assert_eq!(page.items.len(), 1, "page for {id}");
+        assert_eq!(page.items[0].id(), id);
+        assert_eq!(
+            page.page_info.has_next,
+            next_table.is_some(),
+            "page for {id}"
+        );
+        if let Some(table) = next_table {
+            let next = page.page_info.next_cursor.expect("cursor for another page");
+            let decoded = PageCursor::decode(&next).expect("decode date cursor");
+            assert_eq!(decoded.resource_id(), id);
+            let [
+                CursorValue::String(_),
+                CursorValue::Null,
+                CursorValue::String(actual_table),
+            ] = decoded.sort_values()
+            else {
+                panic!(
+                    "unexpected date cursor fields for {id}: {:?}",
+                    decoded.sort_values()
+                );
+            };
+            assert_eq!(actual_table, table, "cursor table for {id}");
+            query = query.with_cursor(next);
+        } else {
+            assert!(page.page_info.next_cursor.is_none(), "last page for {id}");
+        }
+    }
+}
+
+pub(super) async fn date_applies_repeated_parameter_as_a_secondary_filter<S: SearchProvider>(
+    backend: &S,
+    tenant_base: &str,
+) {
+    let tenant = TenantContext::new(TenantId::new(tenant_base), TenantPermissions::full_access());
+    seed_encounters(backend, &tenant).await;
+
+    // ge drives from the end table. The secondary lt filter is a match
+    // against the loaded start, independent of the driver's end position.
+    // enc-before passes only lt, while enc-after passes only ge.
+    let query = SearchQuery::new("Encounter")
+        .with_parameter(date_parameter("date", "ge2020"))
+        .with_parameter(date_parameter("date", "lt2021"));
+    let page = backend.search(&tenant, &query).await.unwrap().resources;
+    let actual: Vec<_> = page.items.iter().map(|item| item.id()).collect();
+    assert_eq!(
+        actual,
+        ["enc-mixed", "enc-within", "enc-into-2021", "enc-open-end"]
+    );
+    assert!(!page.page_info.has_next);
+    assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 4);
 }

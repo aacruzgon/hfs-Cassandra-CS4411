@@ -518,6 +518,193 @@ async fn step3_crud_through_rest() {
     metadata_through_rest(&rest).await;
 }
 
+/// Step 6, row 6.1: each search Cassandra refuses answers its documented
+/// status and issue code, as a client sees it through a real `hfs`
+/// (`docs/Cassandra/schema/coverage.md`, section 6; #128). Several of these
+/// are refused by REST before the backend runs (a modifier REST validates,
+/// `:in` without a terminology server, `_query`, `Prefer: handling=strict`),
+/// and the rest by the backend's validation, in its order. The served
+/// controls show that a query Cassandra can serve answers 200.
+#[tokio::test]
+async fn step6_search_rejections_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+    let mut hfs = Hfs::start(&contact_point, &unique_tenant("step6-rejections"), false);
+    hfs.wait_until_serving().await;
+    let rest = Rest::new(&hfs);
+    search_rejections_through_rest(&rest).await;
+}
+
+/// The rows of [`step6_search_rejections_through_rest`]: `(row, path,
+/// status, issue)`, where an issue of `-` means a body that is not an
+/// OperationOutcome (a searchset).
+async fn search_rejections_through_rest(rest: &Rest<'_>) {
+    let hfs = rest.hfs;
+    let rows: &[(&str, &str, u16, &str)] = &[
+        // Validation step 1: the shared gates.
+        (
+            "S6.1-invalid-date",
+            "Patient?birthdate=1970-13",
+            400,
+            "invalid",
+        ),
+        ("S6.1-empty-value", "Patient?gender=male,", 400, "invalid"),
+        // Step 2: refused by name, before the type check.
+        ("S6.1-text", "Patient?_text=fever", 501, "not-supported"),
+        (
+            "S6.1-content",
+            "Patient?_content=fever",
+            501,
+            "not-supported",
+        ),
+        (
+            "S6.1-filter",
+            "Patient?_filter=name%20eq%20smith",
+            501,
+            "not-supported",
+        ),
+        // Step 3: a parameter type Cassandra doesn't serve.
+        ("S6.1-string", "Patient?name=smith", 400, "invalid"),
+        (
+            "S6.1-reference",
+            "Observation?subject=Patient/1",
+            400,
+            "invalid",
+        ),
+        (
+            "S6.1-quantity",
+            "Observation?value-quantity=gt5.4",
+            400,
+            "invalid",
+        ),
+        (
+            "S6.1-composite",
+            "Observation?code-value-quantity=8480-6%24gt100",
+            400,
+            "invalid",
+        ),
+        // REST's own composite gate, before the backend (C7).
+        (
+            "S6.1-composite-parts",
+            "Observation?code-value-quantity=8480-6",
+            400,
+            "invalid",
+        ),
+        (
+            "S6.1-number",
+            "RiskAssessment?probability=gt0.8",
+            400,
+            "invalid",
+        ),
+        // Step 4: any modifier.
+        (
+            "S6.1-missing",
+            "Patient?gender:missing=true",
+            400,
+            "invalid",
+        ),
+        ("S6.1-not", "Patient?gender:not=male", 400, "invalid"),
+        ("S6.1-id-not", "Patient?_id:not=abc", 400, "invalid"),
+        (
+            "S6.1-token-text",
+            "Observation?code:text=glucose",
+            400,
+            "invalid",
+        ),
+        (
+            "S6.1-uri-below",
+            "Patient?_profile:below=http://example.org/p",
+            400,
+            "invalid",
+        ),
+        (
+            "S6.1-exact-token",
+            "Patient?gender:exact=female",
+            400,
+            "invalid",
+        ),
+        (
+            "S6.1-in-no-terminology",
+            "Observation?code:in=http://example.org/vs",
+            501,
+            "not-supported",
+        ),
+        // Step 5: includes.
+        (
+            "S6.1-include",
+            "Observation?_include=Observation:patient",
+            501,
+            "not-supported",
+        ),
+        (
+            "S6.1-revinclude",
+            "Patient?_revinclude=Provenance:target",
+            501,
+            "not-supported",
+        ),
+        // Step 6: offsets, and any sort but the native one (C9).
+        ("S6.1-offset", "Patient?_offset=20", 400, "invalid"),
+        ("S6.1-sort", "Patient?_sort=birthdate", 400, "invalid"),
+        (
+            "S6.1-sort-ascending",
+            "Patient?_sort=_lastUpdated",
+            400,
+            "invalid",
+        ),
+        // A `_has` whose terminal Cassandra doesn't serve (C7).
+        (
+            "S6.1-has-unserved",
+            "Patient?_has:Observation:patient:value-quantity=gt5",
+            400,
+            "invalid",
+        ),
+        ("S6.1-query", "Patient?_query=x", 400, "invalid"),
+        // Served: the framework answers these.
+        ("S6.1-served-id", "Patient?_id=absent", 200, "-"),
+        (
+            "S6.1-served-last-updated",
+            "Patient?_lastUpdated=gt2000-01-01",
+            200,
+            "-",
+        ),
+        (
+            "S6.1-served-native-sort",
+            "Patient?_sort=-_lastUpdated",
+            200,
+            "-",
+        ),
+        // An unknown parameter is ignored (search.html#errors) ...
+        ("S6.1-unknown-ignored", "Patient?foo=bar", 200, "-"),
+    ];
+    for (row, path, status, issue) in rows {
+        let answer = rest.get(path).await;
+        spec(row, status, answer.code(), hfs);
+        spec(&format!("{row}-issue"), issue, answer.issue(), hfs);
+    }
+    // ... unless the client asks for strict handling.
+    let strict = rest
+        .send(
+            rest.client
+                .get(rest.url("Patient?foo=bar"))
+                .header("Prefer", "handling=strict"),
+        )
+        .await;
+    spec("S6.1-unknown-strict", 400, strict.code(), hfs);
+    spec("S6.1-unknown-strict-issue", "invalid", strict.issue(), hfs);
+}
+
 /// One printed, then asserted, spec check.
 fn spec(row: &str, expected: impl std::fmt::Display, got: impl std::fmt::Display, hfs: &Hfs) {
     let (expected, got) = (expected.to_string(), got.to_string());

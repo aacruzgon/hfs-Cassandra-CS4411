@@ -1,42 +1,88 @@
 //! Date search (roadmap 6b, #132, Diya).
 //!
-//! A stub of the interface PR (#128, ADR-anastasiabryz-0001): `compile`
-//! refuses every parameter until its issue fills it in. The module turns one
-//! [`SearchParameter`], with all its comma values, into a [`ParamPlan`].
+//! Compiles one date parameter and its comma-separated alternatives into
+//! bounded reads of the start and end indexes. The residual checks current
+//! resource values after the framework validates the index row versions.
 
 #![allow(dead_code)] // The search engine (#128) calls it. #128 removes this.
 
-use super::{CompileCtx, ParamPlan};
-use crate::backends::cassandra::errors::unsupported;
-use crate::error::StorageResult;
-use crate::types::SearchParameter;
-
-/// Compiles one parameter into its plan.
-pub(crate) fn compile(
-    _param: &SearchParameter,
-    _ctx: &CompileCtx<'_>,
-) -> StorageResult<Box<dyn ParamPlan>> {
-    Err(unsupported("date search (#132)"))
-}
-
 use std::borrow::Cow;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
 
-use cdrs_tokio::types::{rows::Row, value::Value};
+use async_trait::async_trait;
+use cdrs_tokio::types::{IntoRustByName, rows::Row, value::Value};
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::stream::{self, BoxStream, StreamExt};
 
+use super::super::errors::{map_driver_error, unsupported};
+use super::super::index_keys::{IndexKey, index_text};
 use super::super::session::{CassandraSession, DriverError, StatementKind};
-
+use super::paging::{DateTable, Order, OrderKey, Position};
+use super::{Candidate, CompileCtx, Drive, FoundRow, LoadedResource, ParamPlan, ReadCtx};
+use crate::error::{SearchError, StorageResult};
 use crate::search::date_value::{
-    FhirDateValue, RangeCondition, RangePredicate, StorageResolution, open_end,
+    FhirDateValue, RangeCondition, RangePredicate, StorageResolution, indexed_range, open_end,
+    parse_stored_date,
 };
-use crate::types::SearchPrefix;
+use crate::search::value_parser::has_empty_value;
+use crate::search::{DateEnd, IndexValue};
+use crate::types::{SearchParamType, SearchParameter, SearchPrefix};
+
+const DATE_BATCH_ROWS: i32 = 100;
+
+/// Compiles one parameter into its plan. The dispatcher validates the
+/// supported query shape before calling this module.
+pub(crate) fn compile(
+    param: &SearchParameter,
+    _ctx: &CompileCtx<'_>,
+) -> StorageResult<Box<dyn ParamPlan>> {
+    if param.param_type != SearchParamType::Date {
+        return Err(unsupported("date search (#132)"));
+    }
+    if param.values.is_empty() || has_empty_value(param) {
+        return Err(SearchError::EmptyValue {
+            param: param.name.clone(),
+        }
+        .into());
+    }
+    let values = param
+        .values
+        .iter()
+        .map(|value| {
+            FhirDateValue::parse(&value.value)
+                .map(|parsed| (value.prefix, parsed))
+                .map_err(|error| SearchError::InvalidDateValue {
+                    param: param.name.clone(),
+                    value: value.value.clone(),
+                    reason: error.to_string(),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Box::new(DatePlan::new(&param.name, &values)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DateIndex {
     Start,
     End,
+}
+
+impl DateIndex {
+    fn table(self) -> DateTable {
+        match self {
+            Self::Start => DateTable::Start,
+            Self::End => DateTable::End,
+        }
+    }
+
+    fn clustering_times(self, start: DateTime<Utc>, end: DateTime<Utc>) -> IndexedRange {
+        match self {
+            Self::Start => (start, end),
+            Self::End => (end, start),
+        }
+    }
 }
 
 type DateBound = Bound<DateTime<Utc>>;
@@ -58,15 +104,27 @@ impl DateSlice {
     }
 }
 
-/// Internal position of the last raw row. Public cursors are handled by
-/// Step 6d and identify the last emitted resource.
-type DateRowPosition<'a> = (DateTime<Utc>, &'a str, DateTime<Utc>);
+/// A public position skips every row of its resource at that timestamp.
+/// An internal position skips only through the last physical row read.
+#[derive(Clone, Copy)]
+enum DateAfter<'a> {
+    Resource(DateTime<Utc>, &'a str),
+    Row(DateTime<Utc>, &'a str, DateTime<Utc>),
+}
+
+impl DateAfter<'_> {
+    fn time(self) -> DateTime<Utc> {
+        match self {
+            Self::Resource(time, _) | Self::Row(time, _, _) => time,
+        }
+    }
+}
 
 impl DateSlice {
     fn statement(
         &self,
         partition: [&str; 3],
-        after: Option<DateRowPosition<'_>>,
+        after: Option<DateAfter<'_>>,
         limit: i32,
     ) -> (String, Vec<Value>) {
         let (table, column, other_column) = match self.index {
@@ -81,16 +139,21 @@ impl DateSlice {
 
         // Cassandra accepts one lower clustering bound. Use the cursor only
         // once it reaches that bound.
-        let cursor = after.filter(|(time, _, _)| match self.lower {
-            Included(bound) => *time >= bound,
-            Excluded(bound) => *time > bound,
+        let cursor = after.filter(|after| match self.lower {
+            Included(bound) => after.time() >= bound,
+            Excluded(bound) => after.time() > bound,
             Unbounded => true,
         });
-        if let Some((time, id, other_time)) = cursor {
-            cql.push_str(&format!(" AND ({column}, id, {other_column}) > (?, ?, ?)"));
-            values.extend([Value::from(time), Value::from(id), Value::from(other_time)]);
-        } else {
-            match self.lower {
+        match cursor {
+            Some(DateAfter::Resource(time, id)) => {
+                cql.push_str(&format!(" AND ({column}, id) > (?, ?)"));
+                values.extend([Value::from(time), Value::from(id)]);
+            }
+            Some(DateAfter::Row(time, id, other_time)) => {
+                cql.push_str(&format!(" AND ({column}, id, {other_column}) > (?, ?, ?)"));
+                values.extend([Value::from(time), Value::from(id), Value::from(other_time)]);
+            }
+            None => match self.lower {
                 Included(time) => {
                     cql.push_str(&format!(" AND {column} >= ?"));
                     values.push(Value::from(time));
@@ -100,7 +163,7 @@ impl DateSlice {
                     values.push(Value::from(time));
                 }
                 Unbounded => {}
-            }
+            },
         }
 
         match self.upper {
@@ -123,7 +186,7 @@ impl DateSlice {
         &self,
         session: &CassandraSession,
         partition: [&str; 3],
-        after: Option<DateRowPosition<'_>>,
+        after: Option<DateAfter<'_>>,
         limit: i32,
     ) -> Result<Vec<Row>, DriverError> {
         let (cql, values) = self.statement(partition, after, limit);
@@ -156,8 +219,8 @@ fn date_slices(value: &FhirDateValue, prefix: SearchPrefix) -> Vec<DateSlice> {
 
     let value = date_query(value);
     let (start, end) = value.range_at(StorageResolution::Millis);
-    // The encoder can clamp a value's end to its start at the final
-    // millisecond. Read rows at that end so matching can restore their width.
+    // The encoder can clip the exclusive end of a range that covers the
+    // final millisecond. Read rows at the sentinel for the residual check.
     let end_after = |bound| {
         if bound == open_end(StorageResolution::Millis) {
             Included(bound)
@@ -217,48 +280,75 @@ impl DateRangePredicate {
     }
 
     fn matches(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
-        // Keep the stored endpoints for slices, cursor positions and repair
-        // keys. Restore one unit of precision only for range comparisons.
-        let end = if start == end && end == open_end(StorageResolution::Millis) {
-            exclusive_date_limit()
-        } else {
-            end
-        };
         self.0.matches(start, end)
+    }
+
+    /// An indexed end at the sentinel may be the real exclusive end or a
+    /// clipped end that includes the last millisecond. Keep a candidate if
+    /// either is a match. Only the extracted value resolves the ambiguity.
+    fn matches_row(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+        if end == open_end(StorageResolution::Millis) {
+            self.matches(start, exclusive_date_limit()) || (start < end && self.matches(start, end))
+        } else {
+            self.matches(start, end)
+        }
     }
 }
 
 type IndexedRange = (DateTime<Utc>, DateTime<Utc>);
 
-/// Merge slice streams already sorted by their native clustering keys.
-/// Equal heads refer to the same physical row, even if several slices read it.
-fn merge_date_slices<T, K: Ord + Copy>(
-    slices: Vec<impl Iterator<Item = T>>,
-    key: impl Fn(&T) -> K,
-) -> impl Iterator<Item = T> {
-    let mut slices: Vec<_> = slices.into_iter().map(Iterator::peekable).collect();
-    std::iter::from_fn(move || {
-        let (first, first_key) = slices
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, slice)| slice.peek().map(|row| (i, key(row))))
-            .min_by_key(|&(_, key)| key)?;
-        let row = slices[first].next();
-        for slice in &mut slices {
-            if slice.peek().is_some_and(|row| key(row) == first_key) {
-                slice.next();
-            }
-        }
-        row
-    })
+struct DateMatchRange {
+    indexed: IndexedRange,
+    comparison_end: DateTime<Utc>,
+}
+
+impl DateMatchRange {
+    fn from_value(value: &IndexValue) -> Option<Self> {
+        let IndexValue::Date {
+            value: raw,
+            end: kind,
+            ..
+        } = value
+        else {
+            return None;
+        };
+        let indexed @ (start, end) = indexed_range(value, StorageResolution::Millis)?;
+        let comparison_end = if end != open_end(StorageResolution::Millis) {
+            end
+        } else if start == end {
+            // A terminal point occupies the last unit of index precision.
+            exclusive_date_limit()
+        } else {
+            let endpoint = match kind {
+                DateEnd::Precision => Some(raw.as_str()),
+                DateEnd::At(explicit) => Some(explicit.as_str()),
+                DateEnd::Point | DateEnd::Open => None,
+            };
+            endpoint.and_then(parse_stored_date).map_or(end, |parsed| {
+                // A closed range can reach the terminal millisecond even
+                // when the stored exclusive end is clipped to its start.
+                // Preserve the writer's minimum width for short Periods.
+                date_query(&parsed)
+                    .range_at(StorageResolution::Millis)
+                    .1
+                    .max(end)
+            })
+        };
+        Some(Self {
+            indexed,
+            comparison_end,
+        })
+    }
 }
 
 struct DatePlan {
+    param: String,
+    partition_param: String,
     slices: Vec<(DateSlice, DateRangePredicate)>,
 }
 
 impl DatePlan {
-    fn new(values: &[(SearchPrefix, FhirDateValue)]) -> Self {
+    fn new(param: &str, values: &[(SearchPrefix, FhirDateValue)]) -> Self {
         let mut slices = Vec::new();
         for (prefix, value) in values {
             let predicate = DateRangePredicate::new(value, *prefix);
@@ -269,28 +359,264 @@ impl DatePlan {
             );
         }
         slices.sort_by_key(|(slice, _)| slice.index);
-        Self { slices }
+        Self {
+            param: param.to_string(),
+            partition_param: index_text(param),
+            slices,
+        }
     }
 
-    /// Recompute the first matching row from the candidate's current values.
-    /// Earlier matches can be recognized even after a page or table change.
-    fn first_match(
+    fn matching_positions(
         &self,
-        ranges: &[IndexedRange],
-    ) -> Option<(DateIndex, DateTime<Utc>, DateTime<Utc>)> {
-        self.slices
-            .iter()
-            .flat_map(|(slice, predicate)| {
-                ranges.iter().filter_map(move |&(start, end)| {
-                    let (time, other_time) = match slice.index {
-                        DateIndex::Start => (start, end),
-                        DateIndex::End => (end, start),
-                    };
-                    ((slice.lower, slice.upper).contains(&time) && predicate.matches(start, end))
-                        .then_some((slice.index, time, other_time))
-                })
+        ranges: impl IntoIterator<Item = DateMatchRange>,
+    ) -> impl Iterator<Item = (DateIndex, DateTime<Utc>)> {
+        ranges.into_iter().flat_map(|range| {
+            let (start, end) = range.indexed;
+            self.slices.iter().filter_map(move |(slice, predicate)| {
+                let (time, _) = slice.index.clustering_times(start, end);
+                ((slice.lower, slice.upper).contains(&time)
+                    && predicate.matches(start, range.comparison_end))
+                .then_some((slice.index, time))
             })
+        })
+    }
+
+    fn candidates<'a>(
+        &'a self,
+        ctx: &'a ReadCtx<'a>,
+        from: &'a Position,
+        batch_size: i32,
+    ) -> BoxStream<'a, StorageResult<Candidate>> {
+        stream::iter([DateIndex::Start, DateIndex::End])
+            .flat_map(move |index| {
+                let after = match from {
+                    Position::After {
+                        table: Some(DateTable::End),
+                        ..
+                    } if index == DateIndex::Start => return stream::empty().boxed(),
+                    Position::After { at, id, table, .. } if *table == Some(index.table()) => {
+                        Some(DateAfter::Resource(*at, id.as_str()))
+                    }
+                    _ => None,
+                };
+                let read = DateRead {
+                    session: ctx.session,
+                    partition: [
+                        ctx.tenant.tenant_id().as_str(),
+                        ctx.resource_type,
+                        self.partition_param.as_str(),
+                    ],
+                    after,
+                    batch_size,
+                };
+                let slices: Vec<_> = self
+                    .slices
+                    .iter()
+                    .filter(|(slice, _)| slice.index == index)
+                    .map(|(slice, predicate)| SliceRead {
+                        slice,
+                        predicate,
+                        rows: VecDeque::new(),
+                        resume: None,
+                        exhausted: false,
+                    })
+                    .collect();
+                stream::try_unfold(slices, move |mut slices| async move {
+                    let candidate = next_candidate(index, &read, &mut slices)
+                        .await
+                        .map_err(|error| map_driver_error(&error, "date search index read"))?;
+                    Ok(candidate.map(|candidate| (candidate, slices)))
+                })
+                .boxed()
+            })
+            .boxed()
+    }
+}
+
+#[async_trait]
+impl ParamPlan for DatePlan {
+    fn param(&self) -> &str {
+        &self.param
+    }
+
+    fn drive(&self) -> Drive {
+        Drive::DateOnly
+    }
+
+    fn order(&self) -> Order {
+        let first = self.slices.first().map(|(slice, _)| slice.index);
+        let last = self.slices.last().map(|(slice, _)| slice.index);
+        match (first, last) {
+            (Some(DateIndex::Start), Some(DateIndex::End)) => Order::DateStartThenEnd,
+            (Some(DateIndex::End), _) => Order::DateEnd,
+            _ => Order::DateStart,
+        }
+    }
+
+    fn stream<'a>(
+        &'a self,
+        ctx: &'a ReadCtx<'a>,
+        from: &'a Position,
+    ) -> BoxStream<'a, StorageResult<Candidate>> {
+        self.candidates(ctx, from, DATE_BATCH_ROWS)
+    }
+
+    async fn contains(
+        &self,
+        _ctx: &ReadCtx<'_>,
+        _last_updated: DateTime<Utc>,
+        _id: &str,
+    ) -> StorageResult<bool> {
+        // The date indexes have no last_updated key. The planner checks
+        // secondary dates through residual after reading the resource.
+        Ok(true)
+    }
+
+    fn residual(&self, loaded: &LoadedResource, at: Option<&OrderKey>) -> bool {
+        let ranges = loaded
+            .extracted
+            .iter()
+            .filter(|value| {
+                value.param_name == self.param
+                    && value.param_type == SearchParamType::Date
+                    && value.composite_group.is_none()
+            })
+            .filter_map(|value| DateMatchRange::from_value(&value.value));
+        let mut positions = self.matching_positions(ranges);
+        match at {
+            Some(key) => positions
+                .min()
+                .is_some_and(|(index, time)| key.table == Some(index.table()) && key.at == time),
+            None => positions.next().is_some(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DateRow {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    id: String,
+    version_id: i32,
+}
+
+impl DateRow {
+    fn decode(row: Row) -> Result<Self, DriverError> {
+        Ok(Self {
+            start: row.get_r_by_name("start")?,
+            end: row.get_r_by_name("end")?,
+            id: row.get_r_by_name("id")?,
+            version_id: row.get_r_by_name("version_id")?,
+        })
+    }
+
+    fn position(&self, index: DateIndex) -> (DateTime<Utc>, &str) {
+        (index.clustering_times(self.start, self.end).0, &self.id)
+    }
+
+    fn index_key(&self, index: DateIndex, param: &str) -> IndexKey {
+        let param = param.to_string();
+        let start = self.start.timestamp_millis();
+        let end = self.end.timestamp_millis();
+        match index {
+            DateIndex::Start => IndexKey::Date { param, start, end },
+            DateIndex::End => IndexKey::DateByEnd { param, end, start },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DateRead<'a> {
+    session: &'a CassandraSession,
+    partition: [&'a str; 3],
+    after: Option<DateAfter<'a>>,
+    batch_size: i32,
+}
+
+struct SliceRead<'a> {
+    slice: &'a DateSlice,
+    predicate: &'a DateRangePredicate,
+    rows: VecDeque<DateRow>,
+    resume: Option<DateRow>,
+    exhausted: bool,
+}
+
+impl SliceRead<'_> {
+    async fn fill(&mut self, read: &DateRead<'_>) -> Result<(), DriverError> {
+        if self.exhausted || !self.rows.is_empty() {
+            return Ok(());
+        }
+        let after = self.resume.as_ref().map_or(read.after, |row| {
+            let (time, other) = self.slice.index.clustering_times(row.start, row.end);
+            Some(DateAfter::Row(time, &row.id, other))
+        });
+        let rows = self
+            .slice
+            .read(read.session, read.partition, after, read.batch_size)
+            .await?;
+        self.exhausted = rows.len() < read.batch_size as usize;
+        self.rows = rows
+            .into_iter()
+            .map(DateRow::decode)
+            .collect::<Result<_, _>>()?;
+        self.resume = self.rows.back().cloned();
+        Ok(())
+    }
+}
+
+/// Merge a table's native streams one logical (timestamp, id) at a time.
+/// The third clustering column can split a single candidate across batches.
+async fn next_candidate(
+    index: DateIndex,
+    read: &DateRead<'_>,
+    slices: &mut [SliceRead<'_>],
+) -> Result<Option<Candidate>, DriverError> {
+    loop {
+        for slice in &mut *slices {
+            slice.fill(read).await?;
+        }
+        let Some((at, id)) = slices
+            .iter()
+            .filter_map(|slice| slice.rows.front().map(|row| row.position(index)))
             .min()
+        else {
+            return Ok(None);
+        };
+        let id = id.to_string();
+        let mut matched = false;
+        let mut observed = HashSet::new();
+        let mut rows = Vec::new();
+        for slice in &mut *slices {
+            while slice
+                .rows
+                .front()
+                .is_some_and(|row| row.position(index) == (at, id.as_str()))
+            {
+                let row = slice.rows.pop_front().expect("front row matches");
+                matched |= slice.predicate.matches_row(row.start, row.end);
+                // At this position the other endpoint completes the key.
+                // Keep different observed tags even for the same key.
+                let (_, other) = index.clustering_times(row.start, row.end);
+                if observed.insert((other, row.version_id)) {
+                    rows.push(FoundRow {
+                        key: row.index_key(index, read.partition[2]),
+                        last_updated: None,
+                        version_id: row.version_id,
+                    });
+                }
+                slice.fill(read).await?;
+            }
+        }
+        if matched {
+            return Ok(Some(Candidate {
+                order: OrderKey {
+                    at,
+                    table: Some(index.table()),
+                },
+                id,
+                rows,
+            }));
+        }
     }
 }
 
@@ -429,8 +755,6 @@ fn final_millisecond_cases() -> impl Iterator<Item = (SearchPrefix, &'static str
 
 #[test]
 fn date_slice_keeps_the_final_indexed_millisecond() {
-    use crate::search::{IndexValue, date_value::indexed_range};
-
     let [previous, last] = FINAL_MILLISECONDS
         .map(|raw| indexed_range(&IndexValue::date(raw), StorageResolution::Millis).unwrap());
     assert_eq!(last.0, last.1);
@@ -439,20 +763,69 @@ fn date_slice_keeps_the_final_indexed_millisecond() {
     for (prefix, raw, expected) in final_millisecond_cases() {
         let value = FhirDateValue::parse(raw).unwrap();
         let predicate = DateRangePredicate::new(&value, prefix);
-        let plan = DatePlan::new(&[(prefix, value)]);
-        let found: Vec<_> = [previous, last]
+        let plan = DatePlan::new("date", &[(prefix, value)]);
+        let found: Vec<_> = FINAL_MILLISECONDS
             .into_iter()
             .enumerate()
-            .filter_map(|(i, range)| plan.first_match(&[range]).map(|_| i))
+            .filter_map(|(i, raw)| {
+                let range = DateMatchRange::from_value(&IndexValue::date(raw)).unwrap();
+                plan.matching_positions([range]).next().map(|_| i)
+            })
             .collect();
         assert_eq!(found, expected, "{prefix:?}{raw}");
 
-        for (i, (start, end)) in [previous, last].into_iter().enumerate() {
-            assert_eq!(
-                predicate.matches(start, end),
-                expected.contains(&i),
-                "residual {prefix:?}{raw} for fixture {i}"
+        for &i in expected {
+            let (start, end) = [previous, last][i];
+            assert!(
+                predicate.matches_row(start, end),
+                "row filter missed {prefix:?}{raw} for fixture {i}"
             );
+        }
+    }
+}
+
+#[test]
+fn date_plan_distinguishes_closed_ranges_with_the_same_terminal_index_key() {
+    use SearchPrefix::*;
+
+    let [previous, last] = FINAL_MILLISECONDS;
+    let fixtures = [
+        IndexValue::date("9999-12-31T23:59:59Z"),
+        IndexValue::date_range(Some(previous), Some(last)).unwrap(),
+        IndexValue::date_range(Some(previous), Some(previous)).unwrap(),
+    ];
+    let ranges = fixtures
+        .each_ref()
+        .map(|value| DateMatchRange::from_value(value).unwrap());
+    assert_eq!(ranges[1].indexed, ranges[2].indexed);
+    assert_eq!(ranges[1].comparison_end, exclusive_date_limit());
+    assert_eq!(ranges[2].comparison_end, ranges[2].indexed.1);
+
+    for (prefix, raw) in [
+        (Gt, previous),
+        (Eq, previous),
+        (Ne, previous),
+        (Eb, last),
+        (Ge, last),
+    ] {
+        let query = FhirDateValue::parse(raw).unwrap();
+        let reference = query.range_predicate(prefix, StorageResolution::Micros);
+        let plan = DatePlan::new("date", &[(prefix, query)]);
+        for fixture in &fixtures {
+            let range = DateMatchRange::from_value(fixture).unwrap();
+            let (start, end) = range.indexed;
+            let (pg_start, pg_end) = indexed_range(fixture, StorageResolution::Micros).unwrap();
+            let expected = reference.matches(pg_start, pg_end);
+            let found = plan.matching_positions([range]).next();
+            assert_eq!(found.is_some(), expected, "{prefix:?}{raw}: {fixture:?}");
+            if let Some((index, at)) = found {
+                assert_eq!(at, index.clustering_times(start, end).0);
+                assert!(plan.slices.iter().any(|(slice, predicate)| {
+                    slice.index == index
+                        && (slice.lower, slice.upper).contains(&at)
+                        && predicate.matches_row(start, end)
+                }));
+            }
         }
     }
 }
@@ -476,13 +849,66 @@ async fn date_test_backend() -> Option<crate::backends::cassandra::CassandraBack
 }
 
 #[cfg(feature = "R4")]
+#[cfg(test)]
+async fn date_match_ids(
+    backend: &crate::backends::cassandra::CassandraBackend,
+    ctx: &ReadCtx<'_>,
+    name: &str,
+    prefix: SearchPrefix,
+    value: &str,
+) -> Vec<String> {
+    use crate::backends::cassandra::test_support::test_extractor;
+    use crate::types::SearchValue;
+    use futures::TryStreamExt;
+
+    let param = SearchParameter {
+        name: name.to_string(),
+        param_type: SearchParamType::Date,
+        values: vec![SearchValue::new(prefix, value)],
+        ..Default::default()
+    };
+    let compile_ctx = CompileCtx {
+        resource_type: ctx.resource_type,
+        definition: None,
+    };
+    let plan = compile(&param, &compile_ctx).unwrap();
+    let position = Position::First(plan.order());
+    let mut candidates = plan.stream(ctx, &position);
+    let mut matched_ids = Vec::new();
+    let extractor = test_extractor();
+    while let Some(candidate) = candidates.try_next().await.unwrap() {
+        let row = backend
+            .read_resource_row(
+                ctx.tenant.tenant_id().as_str(),
+                ctx.resource_type,
+                &candidate.id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            candidate
+                .rows
+                .iter()
+                .any(|found| found.version_id == row.version_id)
+        );
+        let body = serde_json::from_str(row.data.as_deref().unwrap()).unwrap();
+        let extracted = extractor.extract(&body, ctx.resource_type).unwrap();
+        if plan.residual(&LoadedResource { row, extracted }, Some(&candidate.order)) {
+            matched_ids.push(candidate.id);
+        }
+    }
+    matched_ids
+}
+
+#[cfg(feature = "R4")]
 #[tokio::test]
-async fn date_slices_distinguish_an_instant_from_same_text_datetime() {
-    use cdrs_tokio::types::IntoRustByName;
+async fn date_plan_distinguishes_an_instant_from_same_text_datetime() {
     use helios_fhir::FhirVersion;
     use serde_json::json;
     use uuid::Uuid;
 
+    use crate::backends::cassandra::search::CandidateBudget;
     use crate::backends::cassandra::test_support;
     use crate::core::ResourceStorage;
     use crate::tenant::{TenantContext, TenantId, TenantPermissions};
@@ -498,6 +924,12 @@ async fn date_slices_distinguish_an_instant_from_same_text_datetime() {
         TenantId::new(format!("test-date-instant-{}", Uuid::new_v4())),
         TenantPermissions::full_access(),
     );
+    let ctx = ReadCtx {
+        tenant: &tenant,
+        resource_type: "DiagnosticReport",
+        session: &backend.session,
+        budget: &CandidateBudget::new(10),
+    };
     let resource = backend
         .create(
             &tenant,
@@ -527,23 +959,7 @@ async fn date_slices_distinguish_an_instant_from_same_text_datetime() {
         ("date", SearchPrefix::Eq, "2020-01-01T10:00:00.000Z", false),
         ("date", SearchPrefix::Gt, "2020-01-01T10:00:00.500Z", true),
     ] {
-        let value = FhirDateValue::parse(raw).unwrap();
-        let plan = DatePlan::new(&[(prefix, value)]);
-        let partition = [tenant.tenant_id().as_str(), "DiagnosticReport", param];
-        let (slice, predicate) = &plan.slices[0];
-        let rows = slice
-            .read(&backend.session, partition, None, 10)
-            .await
-            .expect("read DiagnosticReport date slice");
-        let matches: Vec<String> = rows
-            .iter()
-            .filter(|row| {
-                let start = row.get_r_by_name("start").unwrap();
-                let end = row.get_r_by_name("end").unwrap();
-                predicate.matches(start, end)
-            })
-            .map(|row| row.get_r_by_name("id").unwrap())
-            .collect();
+        let matches = date_match_ids(&backend, &ctx, param, prefix, raw).await;
         let expected: Vec<_> = expected.then_some(resource.id()).into_iter().collect();
         assert_eq!(matches, expected, "{param}={prefix:?}{raw}");
     }
@@ -609,7 +1025,7 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
             .read(
                 &backend.session,
                 partition,
-                Some((time, &id, other_time)),
+                Some(DateAfter::Row(time, &id, other_time)),
                 10,
             )
             .await
@@ -656,7 +1072,7 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
         .read(
             &backend.session,
             partition,
-            Some((end, "same-id", first_start)),
+            Some(DateAfter::Row(end, "same-id", first_start)),
             1,
         )
         .await
@@ -668,42 +1084,39 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
 
     #[cfg(feature = "R4")]
     if test_support::test_fhir_version() == helios_fhir::FhirVersion::R4 {
-        let mut procedure_ids = Vec::new();
-        for performed in FINAL_MILLISECONDS {
-            let resource = backend
+        use crate::backends::cassandra::search::CandidateBudget;
+
+        let mut ctx = ReadCtx {
+            tenant: &tenant,
+            resource_type: "Procedure",
+            session: &backend.session,
+            budget: &CandidateBudget::new(10),
+        };
+        let create_procedure = async |field: &str, performed: serde_json::Value| {
+            let mut body = json!({
+                "resourceType": "Procedure",
+                "status": "completed",
+                "subject": {"reference": "Patient/date-boundary"},
+            });
+            body[field] = performed;
+            backend
                 .create(
                     &tenant,
                     "Procedure",
-                    json!({
-                        "resourceType": "Procedure",
-                        "status": "completed",
-                        "subject": {"reference": "Patient/date-boundary"},
-                        "performedDateTime": performed,
-                    }),
+                    body,
                     test_support::test_fhir_version(),
                 )
                 .await
-                .expect("create boundary Procedure");
-            procedure_ids.push(resource.id().to_string());
+                .expect("create boundary Procedure")
+                .id()
+                .to_string()
+        };
+        let mut procedure_ids = Vec::new();
+        for performed in FINAL_MILLISECONDS {
+            procedure_ids.push(create_procedure("performedDateTime", json!(performed)).await);
         }
-        let partition = [tenant.tenant_id().as_str(), "Procedure", "date"];
         for (prefix, raw, expected) in final_millisecond_cases() {
-            let plan = DatePlan::new(&[(prefix, FhirDateValue::parse(raw).unwrap())]);
-            let mut found = Vec::new();
-            for (slice, predicate) in plan.slices {
-                for row in slice
-                    .read(&backend.session, partition, None, 10)
-                    .await
-                    .unwrap()
-                {
-                    let start: DateTime<Utc> = row.get_r_by_name("start").unwrap();
-                    let end: DateTime<Utc> = row.get_r_by_name("end").unwrap();
-                    if predicate.matches(start, end) {
-                        let id: String = row.get_r_by_name("id").unwrap();
-                        found.push(id);
-                    }
-                }
-            }
+            let mut found = date_match_ids(&backend, &ctx, "date", prefix, raw).await;
             let mut expected: Vec<_> = expected
                 .iter()
                 .map(|&i| procedure_ids[i].as_str())
@@ -711,6 +1124,32 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
             found.sort_unstable();
             expected.sort_unstable();
             assert_eq!(found, expected, "{prefix:?}{raw}");
+        }
+
+        let [previous, last] = FINAL_MILLISECONDS;
+        procedure_ids
+            .push(create_procedure("performedDateTime", json!("9999-12-31T23:59:59Z")).await);
+        for end in [last, previous] {
+            procedure_ids.push(
+                create_procedure("performedPeriod", json!({"start": previous, "end": end})).await,
+            );
+        }
+        let closed_cases: [(SearchPrefix, &str, &[usize]); 3] = [
+            (SearchPrefix::Gt, previous, &[1, 2, 3]),
+            (SearchPrefix::Eq, previous, &[0, 4]),
+            (SearchPrefix::Eb, last, &[0, 4]),
+        ];
+        for (prefix, raw, expected) in closed_cases {
+            let found: std::collections::BTreeSet<_> =
+                date_match_ids(&backend, &ctx, "date", prefix, raw)
+                    .await
+                    .into_iter()
+                    .collect();
+            assert_eq!(
+                found,
+                expected.iter().map(|&i| procedure_ids[i].clone()).collect(),
+                "{prefix:?}{raw}"
+            );
         }
 
         let mut encounter_ids = Vec::new();
@@ -737,7 +1176,7 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
         }
 
         use SearchPrefix::*;
-        let partition = [tenant.tenant_id().as_str(), "Encounter", "date"];
+        ctx.resource_type = "Encounter";
         let cases: [(SearchPrefix, &[usize]); 9] = [
             (Eq, &[0]),
             (Ne, &[1, 2]),
@@ -750,22 +1189,11 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
             (Ap, &[0, 1, 2]),
         ];
         for (prefix, expected) in cases {
-            let predicate = DateRangePredicate::new(&value, prefix);
-            let mut found = std::collections::BTreeSet::new();
-            for slice in date_slices(&value, prefix) {
-                for row in slice
-                    .read(&backend.session, partition, None, 20)
+            let found: std::collections::BTreeSet<_> =
+                date_match_ids(&backend, &ctx, "date", prefix, "2020-03")
                     .await
-                    .unwrap()
-                {
-                    let start: DateTime<Utc> = row.get_r_by_name("start").unwrap();
-                    let end: DateTime<Utc> = row.get_r_by_name("end").unwrap();
-                    if predicate.matches(start, end) {
-                        let id: String = row.get_r_by_name("id").unwrap();
-                        found.insert(id);
-                    }
-                }
-            }
+                    .into_iter()
+                    .collect();
             assert_eq!(
                 found,
                 expected.iter().map(|&i| encounter_ids[i].clone()).collect(),
@@ -776,107 +1204,255 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
 }
 
 #[test]
-fn date_pages_cross_tables_without_repeating_multivalued_resources() {
-    use DateIndex::{End, Start};
-    use SearchPrefix::*;
+fn date_compile_reports_table_order_and_rejects_invalid_values() {
+    use crate::error::StorageError;
+    use crate::types::SearchValue;
 
-    let value = FhirDateValue::parse("2020-03").unwrap();
-    let at = |raw| {
-        FhirDateValue::parse(raw)
-            .unwrap()
-            .range_at(StorageResolution::Millis)
-            .0
+    let ctx = CompileCtx {
+        resource_type: "Encounter",
+        definition: None,
     };
-    let ranges: [(&str, &[IndexedRange]); 4] = [
-        (
-            "both",
-            &[
-                (at("2020-01-01"), at("2020-01-02")),
-                (at("2020-02-01"), at("2020-02-02")),
-                (at("2020-04-01"), at("2020-04-02")),
-            ],
-        ),
-        ("start", &[(at("2020-02-01"), at("2020-02-02"))]),
-        ("end", &[(at("2020-05-01"), at("2020-05-02"))]),
-        ("inside", &[(at("2020-03-10"), at("2020-03-11"))]),
-    ];
-
-    // The fixture models the rows from both Cassandra tables in native
-    // clustering order. Each page resumes from the last emitted resource.
-    let mut rows = Vec::new();
-    for (id, values) in ranges {
-        for &(start, end) in values {
-            rows.extend([
-                (Start, start, id, end, values),
-                (End, end, id, start, values),
-            ]);
-        }
+    let mut param = SearchParameter {
+        name: "date".to_string(),
+        param_type: SearchParamType::Date,
+        ..Default::default()
+    };
+    for (values, order) in [
+        ("2020-03,lt2020-05-01", Order::DateStart),
+        ("ge2020-03,eb2020-05-01", Order::DateEnd),
+        ("gt2020-03,lt2020-05-01", Order::DateStartThenEnd),
+        ("ne2020-03", Order::DateStartThenEnd),
+    ] {
+        param.values = values.split(',').map(SearchValue::parse).collect();
+        let plan = compile(&param, &ctx).unwrap();
+        assert_eq!(plan.param(), "date");
+        assert_eq!(plan.drive(), Drive::DateOnly);
+        assert_eq!(plan.order(), order, "{values}");
     }
-    rows.sort_by_key(|&(table, time, id, other_time, _)| (table, time, id, other_time));
+    param.values.push(SearchValue::eq("2020-02-30"));
+    assert!(matches!(
+        compile(&param, &ctx),
+        Err(StorageError::Search(SearchError::InvalidDateValue { param, value, .. }))
+            if param == "date" && value == "2020-02-30"
+    ));
+    param.values = vec![SearchValue::eq("  ")];
+    assert!(matches!(
+        compile(&param, &ctx),
+        Err(StorageError::Search(SearchError::EmptyValue { param })) if param == "date"
+    ));
+}
 
-    for query in [
-        vec![(Ne, value.clone())],
+#[test]
+fn date_residual_uses_first_current_match_only_for_the_driver() {
+    use crate::backends::cassandra::{read::ResourceRow, test_support};
+    use crate::search::{ExtractedValue, IndexValue};
+
+    let extract = |param: &str, raw: &str, composite_group| {
+        let mut value =
+            ExtractedValue::new(param, "", SearchParamType::Date, IndexValue::date(raw));
+        value.composite_group = composite_group;
+        value
+    };
+    let mut loaded = LoadedResource {
+        row: ResourceRow {
+            version_id: 2,
+            data: None,
+            last_updated: Utc::now(),
+            created_at: None,
+            deleted_at: None,
+            fhir_version: test_support::test_fhir_version(),
+            stored_fhir_version: None,
+            write_ts: None,
+            write_id: None,
+            index_keys: None,
+        },
+        extracted: vec![
+            extract("date", "2020-04-01", None),
+            extract("date", "2020-02-01", None),
+            extract("date", "2020-03-10", None),
+            extract("date", "2020-01-01", Some(1)),
+            extract("other-date", "2020-01-01", None),
+        ],
+    };
+    let query = FhirDateValue::parse("2020-03").unwrap();
+    let key = |table, raw| OrderKey {
+        table: Some(table),
+        at: FhirDateValue::parse(raw).unwrap().start,
+    };
+    let before = key(DateTable::Start, "2020-02-01");
+    let after = key(DateTable::End, "2020-04-02");
+    for values in [
+        vec![(SearchPrefix::Ne, query.clone())],
         vec![
-            (Gt, value.clone()),
-            (Lt, value.clone()),
-            (Eb, value.clone()),
-            (Lt, FhirDateValue::parse("2020-02-15").unwrap()),
+            (SearchPrefix::Gt, query.clone()),
+            (SearchPrefix::Lt, query.clone()),
+            (SearchPrefix::Eb, query.clone()),
         ],
     ] {
-        let plan = DatePlan::new(&query);
-        assert_eq!(plan.slices.first().unwrap().0.index, Start);
-        assert_eq!(plan.slices.last().unwrap().0.index, End);
-        let key = |&(table, time, id, other_time, _): &(DateIndex, _, _, _, _)| {
-            (table, time, id, other_time)
-        };
-        let scan = || {
-            let streams = plan
-                .slices
-                .iter()
-                .map(|(slice, _)| {
-                    rows.iter().copied().filter(move |&(table, time, _, _, _)| {
-                        table == slice.index && (slice.lower, slice.upper).contains(&time)
-                    })
-                })
-                .collect();
-            merge_date_slices(streams, key)
-        };
+        let plan = DatePlan::new("date", &values);
+        assert!(plan.residual(&loaded, Some(&before)));
+        assert!(!plan.residual(&loaded, Some(&after)));
+        assert!(plan.residual(&loaded, None));
 
-        // The overlapping start slices both supply the canonical row for
-        // "both". Check the merged physical stream before paging resources.
-        let physical_keys: Vec<_> = scan().map(|row| key(&row)).collect();
-        assert!(physical_keys.windows(2).all(|pair| pair[0] < pair[1]));
-
-        for page_size in [1, 2] {
-            let mut cursor = None;
-            let mut pages = Vec::new();
-            for _ in 0..4 {
-                let page: Vec<_> = scan()
-                    .filter(|&(table, time, id, _, _)| {
-                        cursor.is_none_or(|position| (table, time, id) > position)
-                    })
-                    .filter(|&(table, time, _, other_time, values)| {
-                        plan.first_match(values) == Some((table, time, other_time))
-                    })
-                    .take(page_size)
-                    .map(|(table, time, id, _, _)| (table, time, id))
-                    .collect();
-                let Some(&last) = page.last() else { break };
-                cursor = Some(last);
-                pages.push(
-                    page.into_iter()
-                        .map(|(table, _, id)| (table, id))
-                        .collect::<Vec<_>>(),
-                );
-            }
-            let expected = [(Start, "both"), (Start, "start"), (End, "end")];
-            assert_eq!(
-                pages,
-                expected
-                    .chunks(page_size)
-                    .map(<[_]>::to_vec)
-                    .collect::<Vec<_>>()
-            );
-        }
+        // Removing the first match changes the canonical position even
+        // though the same resource still matches in the other table.
+        let before_value = loaded.extracted.remove(1);
+        assert!(!plan.residual(&loaded, Some(&before)));
+        assert!(plan.residual(&loaded, Some(&after)));
+        loaded.extracted.insert(1, before_value);
     }
+    let plan = DatePlan::new("date", &[(SearchPrefix::Ne, query)]);
+    loaded.extracted.drain(..2);
+    assert!(!plan.residual(&loaded, None));
+}
+
+#[tokio::test]
+async fn date_candidate_stream_merges_batches_and_resumes_at_resource_positions() {
+    use crate::backends::cassandra::search::CandidateBudget;
+    use crate::tenant::{TenantContext, TenantId, TenantPermissions};
+    use futures::TryStreamExt;
+    use uuid::Uuid;
+
+    let Some(backend) = date_test_backend().await else {
+        return;
+    };
+    let tenant = TenantContext::new(
+        TenantId::new(format!("test-planted-date-plan-{}", Uuid::new_v4())),
+        TenantPermissions::full_access(),
+    );
+    let budget = CandidateBudget::new(10);
+    let ctx = ReadCtx {
+        tenant: &tenant,
+        resource_type: "Encounter",
+        session: &backend.session,
+        budget: &budget,
+    };
+    let at = |raw| FhirDateValue::parse(raw).unwrap().start;
+    let end = at("2020-03-20");
+    for (index, id, start, version_id) in [
+        (DateIndex::Start, "a-before", "2020-01-01", 1_i32),
+        (DateIndex::Start, "same-id", "2020-02-01", 2),
+        (DateIndex::End, "a-false-positive", "2020-02-01", 1),
+        (DateIndex::End, "same-id", "2020-02-01", 1),
+        (DateIndex::End, "same-id", "2020-03-10", 2),
+        (DateIndex::End, "z-next", "2020-03-11", 1),
+    ] {
+        let table = match index {
+            DateIndex::Start => "date_index",
+            DateIndex::End => "date_index_by_end",
+        };
+        let cql = format!(
+            "INSERT INTO {table} (tenant_id, resource_type, param, start, id, end, version_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)"
+        );
+        backend
+            .session
+            .execute(
+                &cql,
+                vec![
+                    tenant.tenant_id().as_str().into(),
+                    ctx.resource_type.into(),
+                    "date".into(),
+                    at(start).into(),
+                    id.into(),
+                    end.into(),
+                    version_id.into(),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .unwrap();
+    }
+    let plan = DatePlan::new(
+        "date",
+        &[
+            (SearchPrefix::Ge, FhirDateValue::parse("2020-03").unwrap()),
+            (SearchPrefix::Ge, FhirDateValue::parse("2020-03").unwrap()),
+            (SearchPrefix::Lt, FhirDateValue::parse("2020-03").unwrap()),
+        ],
+    );
+    let first = Position::First(plan.order());
+    let candidates: Vec<_> = plan.stream(&ctx, &first).try_collect().await.unwrap();
+    let summary: Vec<_> = candidates
+        .iter()
+        .map(|candidate| (candidate.order.table.unwrap(), candidate.id.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (DateTable::Start, "a-before"),
+            (DateTable::Start, "same-id"),
+            (DateTable::End, "same-id"),
+            (DateTable::End, "z-next"),
+        ]
+    );
+    assert_eq!(
+        candidates[2]
+            .rows
+            .iter()
+            .map(|row| row.version_id)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(candidates[2].rows.iter().all(|row| {
+        row.last_updated.is_none()
+            && matches!(&row.key, IndexKey::DateByEnd { param, end: key_end, .. }
+                if param == "date" && *key_end == end.timestamp_millis())
+    }));
+    let small_batches: Vec<_> = plan
+        .candidates(&ctx, &first, 1)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(small_batches, candidates);
+    for index in 0..candidates.len() {
+        let candidate = &candidates[index];
+        let after = Position::After {
+            order: plan.order(),
+            at: candidate.order.at,
+            id: candidate.id.clone(),
+            table: candidate.order.table,
+        };
+        let resumed: Vec<_> = plan
+            .candidates(&ctx, &after, 1)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(resumed, candidates[index + 1..]);
+    }
+    assert_eq!(budget.used(), 0, "only the framework charges R1 reads");
+
+    // Overlapping reads can observe a rewrite of the same physical key.
+    let (slice, predicate) = &plan.slices[1];
+    let stale = DateRow {
+        start: at("2020-03-10"),
+        end,
+        id: "same-id".to_string(),
+        version_id: 1,
+    };
+    let current = DateRow {
+        version_id: 2,
+        ..stale.clone()
+    };
+    let mut observations = [stale.clone(), current, stale].map(|row| SliceRead {
+        slice,
+        predicate,
+        rows: VecDeque::from([row]),
+        resume: None,
+        exhausted: true,
+    });
+    let read = DateRead {
+        session: ctx.session,
+        partition: [tenant.tenant_id().as_str(), ctx.resource_type, "date"],
+        after: None,
+        batch_size: 1,
+    };
+    let observed = next_candidate(DateIndex::End, &read, &mut observations)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.rows.len(), 2);
+    assert_eq!(observed.rows[0].key, observed.rows[1].key);
+    assert_eq!(observed.rows[0].version_id, 1);
+    assert_eq!(observed.rows[1].version_id, 2);
 }

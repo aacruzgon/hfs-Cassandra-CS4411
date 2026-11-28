@@ -1134,12 +1134,20 @@ class Backend:
             digest.update(sha256_file(path).encode())
         return digest.hexdigest()
 
-    def snapshot_volume(self, dataset: "Dataset", hfs_commit: str) -> str:
+    def snapshot_volume(self, dataset: "Dataset", hfs_commit: str, binary_sha256: str, settings_sha256: str) -> str:
         # The backend is named: `--project` gives both backends one project. So
-        # are the hfs commit that loaded it and the schema it was loaded into: a
-        # snapshot from an older write path is never restored (RW6, ADR-sam-michaels-0006).
-        return (f"{self.project}_snapshot-{self.name}-{dataset.size}-{dataset.sha256[:12]}-{hfs_commit[:12]}"
-                f"-{self.schema_sha256()[:8]}")
+        # are the hfs that loaded it and the schema it was loaded into: a snapshot
+        # from another write path is never restored (RW6, ADR-sam-michaels-0006).
+        # The commit alone doesn't name the write path: a build from an edited
+        # tree, one with no commit in its version, or other HFS settings would
+        # share it (validate-76-findings, claim 4), so the binary's SHA-256 and
+        # the settings' hash (hfs_settings_sha256) are named too.
+        return (f"{self.project}_snapshot-{self.name}-{dataset.size}-{dataset.sha256[:12]}-{hfs_commit[:12] or 'nocommit'}"
+                f"-b{binary_sha256[:12]}-e{settings_sha256[:8]}-{self.schema_sha256()[:8]}")
+
+    def hfs_settings_sha256(self, port: int) -> str:
+        """A hash of every setting the harness gives hfs for this backend (hfs_environment)."""
+        return hashlib.sha256(json.dumps(hfs_environment(port, self.hfs_env()), sort_keys=True).encode()).hexdigest()
 
     def snapshot_provenance(self, volume: str) -> Optional[dict]:
         """What the snapshot's marker says about how it was built, or None for an older marker."""
@@ -1901,6 +1909,7 @@ def environment_record(args: argparse.Namespace, backend: Backend) -> dict:
         "hfs_tree_dirty": bool(git_value("status", "--porcelain", "--", "crates")),
         "hfs_build_profile": profile,
         "hfs_binary": str(args.hfs_bin),
+        "hfs_binary_sha256": sha256_file(Path(args.hfs_bin)) if Path(args.hfs_bin).is_file() else "",
         "hfs_version": version,
         "k6": k6,
         "machine": machine_record(),
@@ -2523,6 +2532,7 @@ def build_snapshot(args: argparse.Namespace, backend: Backend, dataset: "Dataset
     provenance = {
         "volume": volume, "built_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "built_by_label": args.label or "", "built_by_backend": backend.label, "hfs_commit": hfs_commit_of(args),
+        "hfs_binary_sha256": getattr(args, "hfs_binary_sha256", ""), "hfs_settings_sha256": backend.hfs_settings_sha256(args.hfs_port),
         "schema_sha256": backend.schema_sha256(), "dataset_sha256": dataset.sha256, "fresh_keyspace": True,
         "checks": checks,
     }
@@ -2596,7 +2606,8 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
 
         started = time.monotonic()
         if args.reset == "snapshot":
-            volume = backend.snapshot_volume(dataset, environment["hfs_commit"])
+            volume = backend.snapshot_volume(dataset, environment["hfs_commit"], environment.get("hfs_binary_sha256", ""),
+                                             backend.hfs_settings_sha256(args.hfs_port))
             if not backend.has_snapshot(volume):
                 timing["snapshot_build"] = build_snapshot(args, backend, dataset, volume, run_dir)
                 args.built_snapshots.append(volume)
@@ -2803,6 +2814,7 @@ def run_plan(args: argparse.Namespace) -> Tuple[Path, bool]:
     }
     environment = environment_record(args, backend)
     args.hfs_commit = environment["hfs_commit"]
+    args.hfs_binary_sha256 = environment["hfs_binary_sha256"]
     if f"v{K6_VERSION}" not in environment["k6"]:
         raise Failure(f"k6 is not the pinned v{K6_VERSION}: {environment['k6']}; see fetch-k6")
     environment_path = out_root / f"environment-{backend.label}.json"

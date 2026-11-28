@@ -342,8 +342,8 @@ class SnapshotNameTests(unittest.TestCase):
     def test_two_backends_in_one_project_get_two_names(self):
         args = argparse.Namespace(project="mine", db_port=None, profile="3g", baseline="on")
         dataset = argparse.Namespace(size=10000, sha256="a" * 64)
-        self.assertNotEqual(bench.Postgres(args).snapshot_volume(dataset, "b" * 40),
-                            bench.Cassandra(args).snapshot_volume(dataset, "b" * 40))
+        self.assertNotEqual(bench.Postgres(args).snapshot_volume(dataset, "b" * 40, "c" * 64, "d" * 64),
+                            bench.Cassandra(args).snapshot_volume(dataset, "b" * 40, "c" * 64, "d" * 64))
 
 
 class PortTests(unittest.TestCase):
@@ -1063,11 +1063,26 @@ class WritePathSettingsTests(unittest.TestCase):
     def test_a_snapshot_is_named_for_its_schema_and_commit(self):
         backend = self.cassandra()
         dataset = argparse.Namespace(size=10000, sha256="a" * 64)
-        name = backend.snapshot_volume(dataset, "1a2b3c4d5")
+        name = backend.snapshot_volume(dataset, "1a2b3c4d5", "c" * 64, "d" * 64)
         self.assertIn("-1a2b3c4d5-", name)
         self.assertTrue(name.endswith(backend.schema_sha256()[:8]))
         with mock.patch.object(bench.Cassandra, "schema_sha256", return_value="f" * 64):
-            self.assertNotEqual(backend.snapshot_volume(dataset, "1a2b3c4d5"), name)
+            self.assertNotEqual(backend.snapshot_volume(dataset, "1a2b3c4d5", "c" * 64, "d" * 64), name)
+
+    def test_a_snapshot_is_named_for_the_binary_and_the_settings(self):
+        # One commit is not one write path: an edited tree's build, or other HFS settings (validate-76-findings, claim 4).
+        backend = self.cassandra()
+        dataset = argparse.Namespace(size=10000, sha256="a" * 64)
+        settings = backend.hfs_settings_sha256(8180)
+        name = backend.snapshot_volume(dataset, "1a2b3c4d5", "c" * 64, settings)
+        self.assertNotEqual(backend.snapshot_volume(dataset, "1a2b3c4d5", "e" * 64, settings), name)
+        with mock.patch.object(bench.Cassandra, "hfs_env", return_value={"HFS_CASSANDRA_SWEEPER_ENABLED": "false"}):
+            self.assertNotEqual(backend.hfs_settings_sha256(8180), settings)
+        self.assertEqual(backend.hfs_settings_sha256(8180), settings)
+        # A binary with no commit in its version can't share a name with another binary.
+        self.assertNotEqual(backend.snapshot_volume(dataset, "", "c" * 64, settings),
+                            backend.snapshot_volume(dataset, "", "e" * 64, settings))
+        self.assertIn("-nocommit-", backend.snapshot_volume(dataset, "", "c" * 64, settings))
 
     def test_max_vus_is_the_concurrency_unless_a_factor_is_chosen(self):
         self.assertEqual(bench.max_vus(argparse.Namespace(), 8), 8)

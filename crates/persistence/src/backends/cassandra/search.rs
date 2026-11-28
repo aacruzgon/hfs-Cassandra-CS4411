@@ -2688,6 +2688,159 @@ mod node_tests {
         );
     }
 
+    /// A FHIR version this build has besides the one the tests write. Only a
+    /// build of two versions has one: with R4 alone, every R1 row decodes to
+    /// R4 and the R1 check can never drop a resource.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    fn other_fhir_version() -> helios_fhir::FhirVersion {
+        let written = crate::backends::cassandra::test_support::test_fhir_version();
+        *helios_fhir::FhirVersion::enabled_versions()
+            .iter()
+            .find(|version| **version != written)
+            .expect("R4 and R5 are both enabled")
+    }
+
+    /// A `resources_by_type` row with no `fhir_version` passes the type
+    /// scan's row filter, so only the R1 check drops its resource when the
+    /// query names another version (G34). With the resource's own version,
+    /// it is found. Planted, so the tenant is `test-planted-` (#127). Needs
+    /// two FHIR versions in the build: CI's all-versions job runs it.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[tokio::test]
+    async fn the_type_scan_drops_another_version_at_r1_when_the_row_has_none() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-planted-search-version-r1");
+        let ids = create_patients(&backend, &tenant, 2).await;
+        let rows = backend
+            .session
+            .rows(
+                "SELECT last_updated, id FROM resources_by_type \
+                 WHERE tenant_id = ? AND resource_type = ?",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                ],
+                StatementKind::Read,
+            )
+            .await
+            .expect("read the type rows");
+        let at: DateTime<Utc> = rows
+            .iter()
+            .find(|row| IntoRustByName::<String>::get_r_by_name(*row, "id").unwrap() == ids[0])
+            .expect("the first Patient's row")
+            .get_r_by_name("last_updated")
+            .unwrap();
+        backend
+            .session
+            .execute(
+                "UPDATE resources_by_type SET fhir_version = null \
+                 WHERE tenant_id = ? AND resource_type = ? AND last_updated = ? AND id = ?",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                    Value::from(at),
+                    Value::from(ids[0].as_str()),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .expect("plant");
+        let page_ids = |page: &SearchResult| -> std::collections::BTreeSet<String> {
+            page.resources
+                .items
+                .iter()
+                .map(|resource| resource.id().to_string())
+                .collect()
+        };
+        let other = other_fhir_version();
+        let written = crate::backends::cassandra::test_support::test_fhir_version();
+
+        let page = backend
+            .search(
+                &tenant,
+                &SearchQuery::new("Patient")
+                    .with_fhir_version(other)
+                    .with_count(10),
+            )
+            .await
+            .expect("search");
+        assert!(
+            page_ids(&page).is_empty(),
+            "{other:?}: R1 says {written:?}, so the row with no version is dropped"
+        );
+        // A `_lastUpdated` count runs the same scan to the end.
+        let since = last_updated(&[&["gt2000-01-01".to_string()]]).with_fhir_version(other);
+        assert_eq!(backend.search_count(&tenant, &since).await.unwrap(), 0);
+
+        let page = backend
+            .search(
+                &tenant,
+                &SearchQuery::new("Patient")
+                    .with_fhir_version(written)
+                    .with_count(10),
+            )
+            .await
+            .expect("search");
+        assert_eq!(
+            page_ids(&page),
+            ids.iter().cloned().collect(),
+            "{written:?}: the row with no version passes and R1 agrees"
+        );
+    }
+
+    /// `_id` reads no index row, so the R1 check is its only FHIR version
+    /// check (G34): another version finds nothing, the resource's own finds
+    /// it, in the page and in the count. Needs two FHIR versions in the
+    /// build: CI's all-versions job runs it.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[tokio::test]
+    async fn an_id_search_drops_another_version_at_r1() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-id-version");
+        let ids = create_patients(&backend, &tenant, 2).await;
+        let by_id = SearchQuery::new("Patient")
+            .with_parameter(crate::types::SearchParameter {
+                name: "_id".to_string(),
+                param_type: SearchParamType::Token,
+                values: ids
+                    .iter()
+                    .map(|id| crate::types::SearchValue::parse(id))
+                    .collect(),
+                ..Default::default()
+            })
+            .with_count(10);
+        let other = other_fhir_version();
+        let written = crate::backends::cassandra::test_support::test_fhir_version();
+
+        let query = by_id.clone().with_fhir_version(other);
+        let page = backend.search(&tenant, &query).await.expect("search");
+        assert!(
+            page.resources.items.is_empty(),
+            "{other:?}: R1 says {written:?}"
+        );
+        assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 0);
+
+        let query = by_id.with_fhir_version(written);
+        let page = backend.search(&tenant, &query).await.expect("search");
+        let mut found: Vec<String> = page
+            .resources
+            .items
+            .iter()
+            .map(|resource| resource.id().to_string())
+            .collect();
+        found.sort();
+        let mut expected = ids.clone();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 2);
+    }
+
     /// Observations of three kinds: members of `Patient/p1` through
     /// `subject`, through `performer` or through a versioned reference, and
     /// non-members (another patient, no reference). Oldest first.

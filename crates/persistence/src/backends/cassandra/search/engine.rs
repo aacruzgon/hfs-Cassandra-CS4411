@@ -563,6 +563,66 @@ mod node_tests {
         );
     }
 
+    /// A plan's index rows carry no FHIR version, so the R1 check is the
+    /// engine's only one (G34): with another version named, no candidate is
+    /// kept or counted; with the resources' own, every one is. Needs two FHIR
+    /// versions in the build (with R4 alone every R1 row decodes to R4): CI's
+    /// all-versions job runs it.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[tokio::test]
+    async fn a_plan_drops_another_version_at_r1() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-engine-version");
+        let made = create_patients(&backend, &tenant, 3).await;
+        let written = test_fhir_version();
+        let other = *helios_fhir::FhirVersion::enabled_versions()
+            .iter()
+            .find(|version| **version != written)
+            .expect("R4 and R5 are both enabled");
+
+        let query = SearchQuery::new("Patient")
+            .with_fhir_version(other)
+            .with_count(10);
+        let page = backend
+            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .await
+            .expect("plan search");
+        assert!(
+            page.resources.items.is_empty(),
+            "{other:?}: R1 says {written:?}"
+        );
+        assert_eq!(
+            backend
+                .plan_count(&tenant, &query, &TypeRowsPlan, &Checks::none())
+                .await
+                .unwrap(),
+            0
+        );
+
+        let query = SearchQuery::new("Patient")
+            .with_fhir_version(written)
+            .with_count(10);
+        let page = backend
+            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .await
+            .expect("plan search");
+        let mut found = ids(std::slice::from_ref(&page));
+        found.sort();
+        let mut expected: Vec<String> = made.into_iter().map(|(_, id)| id).collect();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(
+            backend
+                .plan_count(&tenant, &query, &TypeRowsPlan, &Checks::none())
+                .await
+                .unwrap(),
+            3
+        );
+    }
+
     /// A resource the plan streams at two order keys is kept once on a page
     /// (bundle.html#bundle-unique: "A given version of a resource SHALL only
     /// appear once in each Bundle"), and a kept candidate's leftover stale

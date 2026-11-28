@@ -1197,8 +1197,12 @@ class Backend:
                 f"-b{binary_sha256[:12]}-e{settings_sha256[:8]}-{self.schema_sha256()[:8]}")
 
     def hfs_settings_sha256(self, port: int) -> str:
-        """A hash of every setting the harness gives hfs for this backend (hfs_environment)."""
-        return hashlib.sha256(json.dumps(hfs_environment(port, self.hfs_env()), sort_keys=True).encode()).hexdigest()
+        """A hash of the settings the harness gives hfs for this backend (hfs_environment), less where it
+        listens and the checkout's path: those don't change what hfs writes, and a checkout elsewhere
+        would only rebuild the same snapshot (pr76-fixes-reaudit, N3)."""
+        settings = {key: value for key, value in hfs_environment(port, self.hfs_env()).items()
+                    if key not in ("HFS_SERVER_PORT", "HFS_BASE_URL", "HFS_DATA_DIR")}
+        return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
     def snapshot_provenance(self, volume: str) -> Optional[dict]:
         """What the snapshot's marker says about how it was built, or None for an older marker."""

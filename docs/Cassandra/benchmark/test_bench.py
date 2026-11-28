@@ -1099,6 +1099,10 @@ class WritePathSettingsTests(unittest.TestCase):
         with mock.patch.object(bench.Cassandra, "hfs_env", return_value={"HFS_CASSANDRA_SWEEPER_ENABLED": "false"}):
             self.assertNotEqual(backend.hfs_settings_sha256(8180), settings)
         self.assertEqual(backend.hfs_settings_sha256(8180), settings)
+        # Where hfs listens, and the checkout's path, are not the write path (pr76-fixes-reaudit, N3).
+        self.assertEqual(backend.hfs_settings_sha256(28180), settings)
+        with mock.patch.object(bench, "REPO", Path("/elsewhere/checkout")):
+            self.assertEqual(backend.hfs_settings_sha256(8180), settings)
         # A binary with no commit in its version can't share a name with another binary.
         self.assertNotEqual(backend.snapshot_volume(dataset, "", "c" * 64, settings),
                             backend.snapshot_volume(dataset, "", "e" * 64, settings))

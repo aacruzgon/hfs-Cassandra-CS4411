@@ -1523,7 +1523,11 @@ class LightWatchTests(unittest.TestCase):
         child = subprocess.Popen([sys.executable, "-c", "while True: pass"])
         try:
             time.sleep(1.5)
-            _, now = watch.linux_reading(last)
+            # On a host that reads busy (any CI runner, where Runner.Worker makes every reading busy) the
+            # reading names the busy processes, a 2 s scan the child keeps running through, so its ticks
+            # read after would exceed what the reading saw (pr76-fixes-reaudit, F-TEST). The scan is stubbed.
+            with mock.patch.object(bench, "host_load", return_value={"processes_above_5pct": []}):
+                _, now = watch.linux_reading(last)
             child_ticks = bench.proc_ticks(child.pid, children=False)
         finally:
             child.kill()

@@ -1621,6 +1621,25 @@ class MetricsScrapeTests(unittest.TestCase):
             self.assertTrue(path.read_text().startswith("# HELP up"))
 
 
+class ResumeSettingsTests(unittest.TestCase):
+    """--resume refuses a recorded run whose settings differ (validate-76-findings, claim 8)."""
+
+    def test_resume_with_other_settings_is_refused_and_named(self):
+        for change, value, named in (("max_vus_factor", 4, "max_vus"), ("duration", 120, "duration_s"),
+                                     ("warmup", 60, "warmup_s"), ("profile", "5g", "profile")):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
+                run_fake_cell(FakePostgres(cell_args()), cell_args(), root)
+                resumed = cell_args(resume=True, **{change: value})
+                with self.assertRaisesRegex(bench.Failure, named):
+                    run_fake_cell(FakePostgres(resumed), resumed, root)
+
+    def test_resume_with_the_same_settings_skips_the_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            run_fake_cell(FakePostgres(cell_args()), cell_args(), root)
+            _, run, measured = run_fake_cell(FakePostgres(cell_args(resume=True)), cell_args(resume=True), root)
+        self.assertEqual((run["status"], measured), ("ok", 0))
+
+
 class IsolatedModeTests(unittest.TestCase):
     def test_the_tests_run_under_python_isolated_mode(self):
         # -I adds neither the script's directory nor the current one to sys.path (validate-76-findings, claim 13).

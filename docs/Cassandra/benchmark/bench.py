@@ -2555,6 +2555,10 @@ def check_restored(hfs: Hfs, dataset: "Dataset") -> None:
         raise Failure(f"the restored database answered {status} for {first}")
 
 
+# What a recorded run must match for --resume to count it: the measurement's own settings.
+RESUME_KEYS = ("duration_s", "warmup_s", "target_rate", "mode", "profile", "max_vus")
+
+
 def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: str, vus: int,
              rate: int, out_root: Path, environment: dict) -> bool:
     """Run every run of one (size, operation, concurrency). Returns False if any failed."""
@@ -2574,7 +2578,16 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
         if not args.resume or not path.is_file():
             return False
         recorded = json.loads(path.read_text(encoding="utf-8"))
-        return recorded.get("status") in ("ok", "not_implemented", "refused") and recorded.get("dataset_sha256") == dataset.sha256
+        done = recorded.get("status") in ("ok", "not_implemented", "refused") and recorded.get("dataset_sha256") == dataset.sha256
+        if done:
+            # A run recorded with other settings is not this plan's: refuse rather than skip it, and
+            # rather than mix two settings in one cell (validate-76-findings, claim 8).
+            differs = [f"{key} {recorded[key]!r} recorded, {base_record[key]!r} now" for key in RESUME_KEYS
+                       if key in recorded and recorded[key] != base_record[key]]
+            if differs:
+                raise Failure(f"--resume: {path} was recorded with other settings ({'; '.join(differs)}); "
+                              "resume with the original options, or write to another --out")
+        return done
 
     def cell_refused() -> bool:
         # Recorded by whichever run probed first: an interleaved night may reach run 2 first.

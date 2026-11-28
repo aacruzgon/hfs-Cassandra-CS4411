@@ -70,7 +70,7 @@ use crate::error::{BackendError, SearchError, StorageError, StorageResult};
 use crate::search::{ExtractedValue, SearchParameterDefinition, SearchParameterRegistry};
 use crate::tenant::TenantContext;
 use crate::types::{
-    IncludeType, Page, PageInfo, PaginationCapability, ResultModeCapability,
+    ContainedMode, IncludeType, Page, PageInfo, PaginationCapability, ResultModeCapability,
     SearchParamFullCapability, SearchParamType, SearchQuery, SortDirection, SpecialSearchParam,
     StoredResource, SummaryMode,
 };
@@ -345,10 +345,15 @@ fn special_params() -> Vec<SpecialSearchParam> {
 ///    `validate_date_values` (400 `InvalidDateValue`),
 ///    `validate_value_presence` (400 `EmptyValue`) and
 ///    `reject_unsupported_metadata_modifier` (400 `UnsupportedModifier`);
-/// 2. `_text` and `_content` (501 `TextSearchNotAvailable`) and `_filter`
-///    (501 `UnsupportedCapability`), by name and before the type check,
-///    which would otherwise answer 400 for R4's string-typed `_text` and
-///    `_content` (C10, C11);
+/// 2. `_text` and `_content` (501 `TextSearchNotAvailable`), `_filter`, and
+///    `_contained=true|both` (501 `UnsupportedCapability`), by name and
+///    before the type check, which would otherwise answer 400 for R4's
+///    string-typed `_text` and `_content` (C10, C11). `_contained` gets the
+///    501 and issue `not-supported` that REST gives first for a backend
+///    without `supports_contained_search` (`rest/src/handlers/search.rs`,
+///    and the compartment handler's `validate_out_of_band`). `_containedType`
+///    only says what a contained match returns, so without `_contained` it
+///    changes nothing and is not refused;
 /// 3. a parameter type other than token, date and URI (400
 ///    `UnsupportedParameterType`);
 /// 4. any modifier (400 `UnsupportedModifier`);
@@ -369,6 +374,9 @@ pub(super) fn validate(query: &SearchQuery) -> StorageResult<()> {
             "_filter" => return Err(unsupported("_filter")),
             _ => {}
         }
+    }
+    if query.contained != ContainedMode::Off {
+        return Err(unsupported("_contained"));
     }
 
     if let Some(param) = query
@@ -1817,6 +1825,29 @@ mod validation_tests {
         ));
     }
 
+    /// `_contained=true|both` is 501 `UnsupportedCapability` by name, the
+    /// status and issue REST gives a backend without contained search, and
+    /// before the type check; `false`, the default, and `_containedType`
+    /// alone are served (search.html#contained).
+    #[test]
+    fn contained_true_or_both_is_501_unsupported_capability_before_the_type_check() {
+        for mode in [ContainedMode::On, ContainedMode::Both] {
+            let mut contained = query(vec![param("name", SearchParamType::String, "smith")]);
+            contained.contained = mode;
+            assert!(
+                matches!(
+                    refusal(&contained),
+                    StorageError::Backend(BackendError::UnsupportedCapability { ref capability, .. })
+                        if capability == "_contained"
+                ),
+                "{mode:?}"
+            );
+        }
+        let mut container_only = query(vec![gender()]);
+        container_only.contained_return = crate::types::ContainedReturn::Contained;
+        validate(&container_only).unwrap();
+    }
+
     #[test]
     fn every_other_parameter_type_is_400() {
         for (name, param_type, value) in [
@@ -2137,6 +2168,35 @@ mod node_tests {
                 BackendError::UnsupportedCapability { .. }
             ))
         ));
+    }
+
+    /// `_contained=true|both` is refused when the backend is called
+    /// directly, for search and count. Without the check an unfiltered
+    /// query answers as if `_contained` were absent, from top-level
+    /// resources only, with no contained resource ever matched.
+    #[tokio::test]
+    async fn search_and_search_count_refuse_contained() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-validation-contained");
+        create_patients(&backend, &tenant, 1).await;
+        for mode in [ContainedMode::On, ContainedMode::Both] {
+            let mut query = SearchQuery::new("Patient");
+            query.contained = mode;
+            let refused = |result: &StorageResult<_>| {
+                matches!(
+                    result,
+                    Err(StorageError::Backend(BackendError::UnsupportedCapability { capability, .. }))
+                        if capability == "_contained"
+                )
+            };
+            let search = backend.search(&tenant, &query).await.map(|_| ());
+            assert!(refused(&search), "search, {mode:?}: {search:?}");
+            let count = backend.search_count(&tenant, &query).await.map(|_| ());
+            assert!(refused(&count), "search_count, {mode:?}: {count:?}");
+        }
     }
 
     fn fresh_tenant(label: &str) -> TenantContext {

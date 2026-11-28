@@ -25,6 +25,7 @@ import csv
 import fcntl
 import gzip
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -2212,11 +2213,16 @@ def window_columns(window: dict) -> dict:
 
 
 def scrape_metrics(hfs: "Hfs", path: Path) -> None:
-    """hfs's Prometheus /metrics (helios-observability), saved as served; nothing if it isn't."""
+    """hfs's Prometheus /metrics (helios-observability), saved as served; nothing if it isn't.
+
+    A truncated or malformed answer (http.client's IncompleteRead, BadStatusLine,
+    LineTooLong) is an HTTPException, not an OSError, and must not end the run
+    (validate-76-findings, claim 5).
+    """
     try:
         with urllib.request.urlopen(f"{hfs.base}/metrics", timeout=10) as response:
             path.write_bytes(response.read())
-    except (urllib.error.URLError, OSError) as error:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
         path.write_text(f"# not scraped: {error}\n", encoding="utf-8")
 
 

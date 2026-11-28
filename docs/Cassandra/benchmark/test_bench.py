@@ -1511,6 +1511,44 @@ def run_fake_cell(backend, args, root, op="read"):
     return ok, run, len(measured)
 
 
+class MetricsScrapeTests(unittest.TestCase):
+    """A /metrics answer that breaks off is written as not scraped, not raised (validate-76-findings, claim 5)."""
+
+    def serve(self, short_by):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"# HELP up 1\nup 1\n" * 100
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:len(body) - short_by])
+                self.wfile.flush()
+                self.close_connection = True
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.handle_request, daemon=True).start()
+        self.addCleanup(server.server_close)
+        return argparse.Namespace(base=f"http://127.0.0.1:{server.server_address[1]}")
+
+    def test_a_truncated_answer_is_not_scraped(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "metrics.txt"
+            bench.scrape_metrics(self.serve(short_by=1000), path)
+            self.assertTrue(path.read_text().startswith("# not scraped"))
+
+    def test_a_full_answer_is_kept(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "metrics.txt"
+            bench.scrape_metrics(self.serve(short_by=0), path)
+            self.assertTrue(path.read_text().startswith("# HELP up"))
+
+
 class CollectorTests(unittest.TestCase):
     """A collector after the window never fails a run that measured fine (validate-76-findings, claim 2)."""
 

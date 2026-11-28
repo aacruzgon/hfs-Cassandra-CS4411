@@ -623,6 +623,53 @@ mod node_tests {
         );
     }
 
+    /// `_lastUpdated` beside a module plan is applied on R1 only: the plan
+    /// streams its own table, unsliced, so a candidate outside the slice
+    /// passes the tag check and must be dropped there (5.8). The fake plan
+    /// yields all five Patients; `gt` the third keeps the two newest, on the
+    /// page and in the count.
+    #[tokio::test]
+    async fn a_plan_drops_a_candidate_outside_last_updated_at_r1() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-engine-last-updated");
+        let mut made = Vec::new();
+        for _ in 0..5 {
+            made.extend(create_patients(&backend, &tenant, 1).await);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let after = made[2]
+            .0
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let query = SearchQuery::new("Patient")
+            .with_parameter(crate::types::SearchParameter {
+                name: "_lastUpdated".to_string(),
+                param_type: crate::types::SearchParamType::Date,
+                values: vec![crate::types::SearchValue::parse(&format!("gt{after}"))],
+                ..Default::default()
+            })
+            .with_count(10);
+
+        let page = backend
+            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .await
+            .expect("plan search");
+        assert_eq!(
+            ids(std::slice::from_ref(&page)),
+            [made[4].1.clone(), made[3].1.clone()],
+            "only the two Patients after the third"
+        );
+        assert_eq!(
+            backend
+                .plan_count(&tenant, &query, &TypeRowsPlan, &Checks::none())
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
     /// A resource the plan streams at two order keys is kept once on a page
     /// (bundle.html#bundle-unique: "A given version of a resource SHALL only
     /// appear once in each Bundle"), and a kept candidate's leftover stale

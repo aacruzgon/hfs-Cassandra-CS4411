@@ -1071,6 +1071,24 @@ class WritePathSettingsTests(unittest.TestCase):
         with mock.patch.object(bench.Cassandra, "schema_sha256", return_value="f" * 64):
             self.assertNotEqual(backend.snapshot_volume(dataset, "1a2b3c4d5", "c" * 64, "d" * 64), name)
 
+    def test_rw6_checks_the_tables_the_searches_read(self):
+        # code=<system>|<code> reads token_system_code_index; date=ge… reads date_index_by_end (validate-76-findings, claim 10).
+        backend = self.cassandra()
+
+        def cqlsh(*arguments, check=True, timeout=600):
+            empty = "token_system_code_index" in arguments[-1]
+            return subprocess.CompletedProcess(arguments, 0, "(0 rows)" if empty else " id\n x\n(1 rows)", "")
+
+        with mock.patch.object(backend, "exec_", side_effect=cqlsh):
+            with self.assertRaisesRegex(bench.Failure, "token_system_code_index"):
+                backend.verify_loaded()
+        for table in ("token_system_code_index", "date_index_by_end"):
+            self.assertIn(table, bench.RW6_INDEX_TABLES)
+            self.assertIn(table, bench.HISTOGRAM_TABLES)
+        schema = (bench.REPO / "docs" / "Cassandra" / "schema" / "schema.cql").read_text(encoding="utf-8")
+        for table in bench.RW6_INDEX_TABLES + bench.HISTOGRAM_TABLES:
+            self.assertIn(f"CREATE TABLE IF NOT EXISTS {table} (", schema)
+
     def test_a_snapshot_is_named_for_the_binary_and_the_settings(self):
         # One commit is not one write path: an edited tree's build, or other HFS settings (validate-76-findings, claim 4).
         backend = self.cassandra()

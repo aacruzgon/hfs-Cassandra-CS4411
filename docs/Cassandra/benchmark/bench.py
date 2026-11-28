@@ -717,19 +717,32 @@ def own_database_pid(backend: "Backend") -> List[int]:
     return [int(pid)] if pid.isdigit() and int(pid) > 0 else []
 
 
-def host_load(backend: "Backend", with_docker: bool = True) -> dict:
+def host_load(backend: "Backend", with_docker: bool = True, count: bool = True) -> dict:
     """The host's load, as the kernel sees it, without the harness's own processes.
 
     On Linux, CPU is measured over LINUX_CPU_INTERVAL_SECONDS from /proc; on
     macOS `ps` already gives recent CPU. A CI runner's job (Runner.Worker) makes
     the host busy whatever its CPU, since it can start a build at any moment.
+    On Linux, foreign_cpu_pct is counted as the window's readings count it (a
+    HostWatch reading: /proc/stat's busy CPU less the harness's own over the
+    interval), so a process that starts or ends inside the 2 s counts too
+    (pr76-fixes-reaudit, F1); the per-process figures only name the busy ones.
+    `count=False` names only: the window's own busy readings use it.
     """
     load_1m, load_5m, load_15m = os.getloadavg()
     ci_jobs: List[str] = []
+    reading: Optional[dict] = None
     if platform.system() == "Linux":
+        watch = None
+        if count:
+            watch = HostWatch(backend)
+            watch.prepare()
+            _, last = watch.linux_reading(None, name=False)
         before = read_proc(cmdlines=())
         time.sleep(LINUX_CPU_INTERVAL_SECONDS)
         light = read_proc(cmdlines=())
+        if watch is not None:
+            reading, _ = watch.linux_reading(last, name=False)
         ticks = os.sysconf("SC_CLK_TCK")
         busy = cpu_between(before, light, LINUX_CPU_INTERVAL_SECONDS, ticks)
         # Command lines only where they matter: docker's and the CI's processes, and those above the threshold.
@@ -753,11 +766,11 @@ def host_load(backend: "Backend", with_docker: bool = True) -> dict:
     daemons = docker_daemons(after) if platform.system() == "Linux" else []
     foreign = foreign_processes(processes, os.getpid(), own, daemons)
     foreign_cpu = sum(item["cpu_pct"] for item in foreign)
-    if platform.system() == "Linux":
-        # Every foreign process, as the readings in the window count (host CPU less the harness's):
-        # 70 processes at 4 % each are 280 %, not 0 (validate-76-findings, claim 7). The list still
-        # names only those at 5 % or more. macOS keeps the threshold: `ps` there is the only reading.
-        foreign_cpu = sum(item["cpu_pct"] for item in foreign_processes(processes, os.getpid(), own, daemons, threshold=0.0))
+    if reading is not None:
+        # As the readings in the window count: 70 processes at 4 % each are 280 %, not 0 (validate-76-findings,
+        # claim 7), and short-lived ones count too (F1). The list names only those at 5 % or more.
+        # macOS keeps the threshold: `ps` there is the only reading.
+        foreign_cpu = reading["foreign_cpu_pct"]
     stats = None
     if with_docker:
         stats = run_cmd(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}"], check=False)
@@ -909,7 +922,7 @@ class HostWatch(threading.Thread):
         self.seen = set(processes)
         self.ci_jobs = {pid: entry[4] or entry[1] for pid, entry in processes.items() if is_ci_job(entry[1])}
 
-    def linux_reading(self, last: Optional[Tuple[float, int, int, int]]) -> Tuple[dict, Tuple[float, int, int, int]]:
+    def linux_reading(self, last: Optional[Tuple[float, int, int, int]], name: bool = True) -> Tuple[dict, Tuple[float, int, int, int]]:
         now = time.monotonic()
         stat = Path("/proc/stat").read_text(encoding="utf-8")
         busy = host_busy_ticks(stat) or 0
@@ -949,9 +962,9 @@ class HostWatch(threading.Thread):
             record["foreign_cpu_raw_pct"] = raw
             record["irq_softirq_steal_pct"] = (100.0 * (kernel - last[3]) / os.sysconf("SC_CLK_TCK") / seconds
                                                if seconds > 0 and len(last) > 3 else None)
-            if not host_is_quiet(record):
+            if name and not host_is_quiet(record):
                 # Busy already: name what is busy, as the reading before a run does.
-                record["processes_above_5pct"] = host_load(self.backend, with_docker=False)["processes_above_5pct"]
+                record["processes_above_5pct"] = host_load(self.backend, with_docker=False, count=False)["processes_above_5pct"]
         return record, (now, busy, own, kernel)
 
     def run(self) -> None:

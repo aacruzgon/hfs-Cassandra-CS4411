@@ -1423,17 +1423,27 @@ class LightWatchTests(unittest.TestCase):
         own = bench.own_processes(processes, [self.HARNESS, self.DOCKERD, self.CONTAINERD, self.SHIM], daemons)
         self.assertEqual(own, sorted([self.HARNESS, self.DOCKERD, self.CONTAINERD, self.SHIM, self.POSTMASTER, self.BACKEND]))
 
-    def linux_host_load(self, processes_at):
-        """host_load on a faked Linux: `processes_at` is a list of CPU percentages over the 2 s reading."""
-        ticks = 100
-        before = {1000 + i: (1, "worker", 0, 1000, "") for i in range(len(processes_at))}
-        after = {pid: (1, "worker", round(pct / 100 * ticks * bench.LINUX_CPU_INTERVAL_SECONDS), 1000, "")
+    def linux_host_load(self, processes_at, short_lived_pct=0.0):
+        """host_load on a faked Linux over its 2 s reading: `processes_at` are the CPU percentages of processes
+        alive at both ends of it; `short_lived_pct` is CPU of processes that started and ended inside it,
+        which only /proc/stat sees."""
+        ticks, seconds = 100, bench.LINUX_CPU_INTERVAL_SECONDS
+        # Parent 999999, not 1: under `docker run` the test may itself be pid 1 (pr76-fixes-reaudit, N1).
+        before = {1000 + i: (999999, "worker", 0, 1000, "") for i in range(len(processes_at))}
+        after = {pid: (999999, "worker", round(pct / 100 * ticks * seconds), 1000, "")
                  for pid, pct in zip(before, processes_at)}
-        readings = iter([before, after])
+        readings = iter([before, before, after])  # prepare's, then the reading's two
+        host = round((sum(processes_at) + short_lived_pct) / 100 * ticks * seconds)
+        stats = iter(["cpu  0 0 0 0 0 0 0 0\n", f"cpu  {host} 0 0 0 0 0 0 0\n"])
+        clock = iter([0.0, float(seconds)])
         backend = argparse.Namespace(port=1, container_id=lambda: "", project="t")
         with mock.patch.object(bench.platform, "system", return_value="Linux"), \
                 mock.patch.object(bench, "read_proc", side_effect=lambda **k: next(readings)), \
                 mock.patch.object(bench.time, "sleep"), mock.patch.object(bench.os, "sysconf", return_value=ticks), \
+                mock.patch.object(bench.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(bench.Path, "read_text", side_effect=lambda *a, **k: next(stats)), \
+                mock.patch.object(bench.os, "listdir", return_value=[]), \
+                mock.patch.object(bench, "proc_ticks", return_value=0), \
                 mock.patch.object(bench, "own_database_pid", return_value=[]), \
                 mock.patch.object(bench, "read_cmdline", return_value="worker"):
             return bench.host_load(backend, with_docker=False)
@@ -1447,6 +1457,12 @@ class LightWatchTests(unittest.TestCase):
         control = self.linux_host_load([4.5] * 10 + [50.0])
         self.assertAlmostEqual(control["foreign_cpu_pct"], 95.0)
         self.assertEqual([p["cpu_pct"] for p in control["processes_above_5pct"]], [50.0])
+
+    def test_short_lived_processes_count_before_a_run(self):
+        # 400 % from processes born and gone inside the 2 s: no process list shows them, /proc/stat does (F1).
+        record = self.linux_host_load([], short_lived_pct=400.0)
+        self.assertAlmostEqual(record["foreign_cpu_pct"], 400.0)
+        self.assertFalse(bench.host_is_quiet(record))
 
     def test_softirq_is_foreign_and_steal_is_not(self):
         watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=1)

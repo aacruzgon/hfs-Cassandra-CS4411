@@ -1649,6 +1649,38 @@ class ResumeSettingsTests(unittest.TestCase):
         self.assertEqual((run["status"], measured), ("ok", 0))
 
 
+class ReadmeTests(unittest.TestCase):
+    """Every column the harness writes is named in the README (validate-76-findings, claims 6 and 11)."""
+
+    def test_every_added_column_is_documented(self):
+        import re
+        readme = (bench.HERE / "README.md").read_text(encoding="utf-8")
+        names = set(re.findall(r"`([a-z0-9_<>]+)`", readme))
+        patterns = [re.compile(name.replace("<phase>", "[a-z]+").replace("<metric>", "[a-z0-9_]+")) for name in names if "<" in name]
+
+        def forms(column):
+            # The README's own shorthands: a 2xx-only twin (`_ok`), "`_p50_ms` and `_p99_ms`" of k6's phases,
+            # "`s2xx_p50_ms`… and the same for `s409`…", and `<metric>_mean`, `_min`, `_max` and `_cv_pct`.
+            yield column
+            yield column.replace("_ok", "")
+            for form in (column, column.replace("_ok", "")):
+                yield re.sub(r"_p99_ms$", "_p50_ms", form)
+                yield re.sub(r"_(min|max|cv_pct)$", "_mean", form)
+                yield re.sub(r"^s(409|412|4xx_other|5xx_other)_", "s2xx_", form)
+
+        def named(column):
+            return any(form in names or any(pattern.fullmatch(form) for pattern in patterns) for form in forms(column))
+
+        added = [c for c in bench.RUN_FIELDS if c not in ORIGINAL_RUN_FIELDS]
+        added += [c for c in bench.SUMMARY_FIELDS if c not in ORIGINAL_SUMMARY_FIELDS]
+        self.assertEqual([c for c in added if not named(c)], [])
+
+    def test_no_tombstones_from_tablehistograms(self):
+        # 5.0.9's tablehistograms prints Read Latency, Write Latency, SSTables, Partition Size and Cell Count only.
+        readme = (bench.HERE / "README.md").read_text(encoding="utf-8")
+        self.assertFalse("tombstones per read" in readme, "the README credits tablehistograms with tombstones")
+
+
 class IsolatedModeTests(unittest.TestCase):
     def test_the_tests_run_under_python_isolated_mode(self):
         # -I adds neither the script's directory nor the current one to sys.path (validate-76-findings, claim 13).

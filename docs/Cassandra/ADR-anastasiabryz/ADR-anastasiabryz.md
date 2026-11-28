@@ -49,3 +49,4 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 | [0005](2026-11-27/0005-reads-in-flight-per-search.md) | 2026-11-27 | A search keeps up to 32 reads in flight, for its R1 reads and for its AND checks, fed from one stream across batches and slices; amends 0002 | accepted |
 | [0006](2026-11-28/0006-cursor-is-a-keyset-not-the-paging-state.md) | 2026-11-28 | A search cursor is a keyset, the last resource's `(last_updated, id)`, never the driver's paging state | accepted |
 | [0007](2026-11-28/0007-readctx-batch-size-and-undecodable-rows.md) | 2026-11-28 | `ReadCtx` gives every plan one batch size and a place for undecodable index rows; a date plan beside another parameter is a residual only | accepted |
+| [0008](2026-11-28/0008-paging-run-is-a-dispatch-only-ci-job.md) | 2026-11-28 | The 100,000-resource paging run is a report-only CI job started by hand, not a step of a required check; corrects 0001's test count | accepted |

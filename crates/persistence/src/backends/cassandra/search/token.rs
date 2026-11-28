@@ -4,8 +4,6 @@
 //! refuses every parameter until its issue fills it in. The module turns one
 //! [`SearchParameter`], with all its comma values, into a [`ParamPlan`].
 
-#![allow(dead_code)] // The search engine (#128) calls it. #128 removes this.
-
 use super::{CompileCtx, ParamPlan};
 use crate::backends::cassandra::errors::unsupported;
 use crate::error::StorageResult;

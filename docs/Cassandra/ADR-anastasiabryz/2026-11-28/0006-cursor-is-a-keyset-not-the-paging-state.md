@@ -1,4 +1,4 @@
-# ADR-anastasiabryz-0006: A search cursor is a keyset, the last resource's `(last_updated, id)`, never the driver's paging state
+# ADR-anastasiabryz-0006: A search cursor is a keyset, the last resource's order key and id, never the driver's paging state
 
 - **Date:** 2026-11-28
 - **Status:** accepted

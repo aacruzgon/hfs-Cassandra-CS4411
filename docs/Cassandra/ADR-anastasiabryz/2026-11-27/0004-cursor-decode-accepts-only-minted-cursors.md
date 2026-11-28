@@ -1,4 +1,4 @@
-# ADR-anastasiabryz-0004: `paging::decode` accepts only a cursor `mint` could have made: forward, with a `null` bucket slot and the instant written exactly as `mint` writes it
+# ADR-anastasiabryz-0004: `paging::decode` accepts only the positions `mint` writes: forward, with a `null` bucket slot and the instant written exactly as `mint` writes it
 
 - **Date:** 2026-11-27
 - **Status:** accepted
@@ -8,7 +8,7 @@
         - **A `Previous` cursor.** `PageCursor` has a `Previous` direction (`crates/persistence/src/types/pagination.rs:155`-`:160`, `PageCursor::previous` at `:175`), and `PageCursor::decode` (`:206`) accepts it. Cassandra pages forward only. #129: "Refusing it, or recording that it's ignored, is Anna's call."
         - **What the reserved bucket slot holds.** Bucketing is not in effect: the design measures partition growth first and buckets only on a trigger, and reserves the slot "so that bucketing can be added without breaking clients" (`cassandra-discussion.md:212`).
         - **How strictly the instant is read.** RFC 3339 has many spellings of one instant (an offset, more or fewer fraction digits).
-- **Decision:** `decode` accepts only what `mint` writes, and everything else is `InvalidCursor`:
+- **Decision:** `decode` accepts only the positions `mint` writes: it checks the shape, the bucket slot, the instant's spelling, the table and the direction, and anything else there is `InvalidCursor`. It does not check the `PageCursor` format version, unknown JSON fields, or the id beyond being non-empty, since none of them changes the read (Alan's review of #142, 2026-11-28):
     - **direction `Next` only.** A `Previous` cursor is refused, not read as `Next`;
     - **the bucket slot is `null`,** always written so by `mint`, and any other value is refused;
     - **the instant must be written exactly as `mint` writes it,** RFC 3339 with three fraction digits and `Z` (`2026-11-26T10:00:00.123Z`), checked by formatting the parsed instant again and comparing;
@@ -19,7 +19,7 @@
     - **Accept any value in the bucket slot and ignore it.** Lost because it would let a cursor that names a bucket be read as if it named none. Once bucketing exists, a cursor's bucket decides which partition to read, so accepting junk now would make it a real value later. Refusing it now keeps every accepted cursor meaningful, and when bucketing comes, `null` can still mean "before bucketing".
     - **Accept any RFC 3339 instant.** Lost because the cursor is opaque and only `mint` makes one. A second spelling of the same instant serves no client and widens what has to be tested. A sub-millisecond instant would also set a bound between two stored values, while no row can be stored there.
 - **Consequences:**
-    - Easier: a cursor that `decode` accepts is exactly one `mint` produced, so the unit tests list every refused shape (`paging.rs`, `a_malformed_cursor_is_invalid`, `a_cursor_of_another_order_or_table_is_invalid`, `a_previous_cursor_is_invalid`).
+    - Easier: a cursor that `decode` accepts names a position `mint` could have written, so the unit tests list every refused shape (`paging.rs`, `a_malformed_cursor_is_invalid`, `a_cursor_of_another_order_or_table_is_invalid`, `a_previous_cursor_is_invalid`).
     - Harder: a client that edits a cursor gets 400 rather than a best-effort page; that is the intended reading of "opaque".
     - To revisit when bucketing is added: `decode` then accepts a bucket value in the slot, and keeps `null` for the cursors minted before it.
     - The 9 tests copied from `tests/search/pagination_tests.rs` into `tests/cassandra/search_paging.rs` are `#[ignore]`d until `search()` answers (the framework's unfiltered search, #128, row 6.2; `test_pagination_with_filter` also needs #132). Each `#[ignore]` goes in the commit that makes its test pass. That is the testing plan for this step, not a separate decision.

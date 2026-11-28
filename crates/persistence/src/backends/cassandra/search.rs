@@ -481,6 +481,7 @@ impl SearchProvider for CassandraBackend {
         // read. REST turns `_summary=count` into `_total=accurate`.
         let count_only = query.count == Some(0) || query.summary == Some(SummaryMode::Count);
         let mut result = if count_only {
+            self.check_cursor(tenant, query, &plan)?;
             SearchResult::new(Page::new(Vec::new(), PageInfo::end()))
         } else {
             match &plan {
@@ -763,6 +764,58 @@ thread_local! {
     /// A test's cap. A `#[tokio::test]` runs its future on its own thread,
     /// so this never leaks into another test.
     static TEST_MAX_CANDIDATES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: the type scan's R1 reads queued and not yet finished on this
+/// thread, and, while a test records, how many there were as each index
+/// batch read started. A scan whose one stream crosses batch boundaries
+/// starts the next batch with the last rows' R1 reads still queued; one that
+/// drains at each boundary starts it with none (ADR-anastasiabryz-0005). A
+/// read counts from when `buffered` takes it until its future finishes or is
+/// dropped, not from its first poll, which `buffered` may make after it has
+/// already pulled the next row. Thread-local, as `TEST_MAX_CANDIDATES` is.
+#[cfg(test)]
+mod r1_probe {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
+        static AT_BATCHES: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
+    }
+
+    /// One R1 read, from when it is queued until it is dropped.
+    pub(super) struct Queued(());
+
+    impl Queued {
+        pub(super) fn new() -> Self {
+            IN_FLIGHT.with(|n| n.set(n.get() + 1));
+            Queued(())
+        }
+    }
+
+    impl Drop for Queued {
+        fn drop(&mut self) {
+            IN_FLIGHT.with(|n| n.set(n.get() - 1));
+        }
+    }
+
+    pub(super) fn batch() {
+        let in_flight = IN_FLIGHT.with(Cell::get);
+        AT_BATCHES.with(|at| {
+            if let Some(at) = at.borrow_mut().as_mut() {
+                at.push(in_flight);
+            }
+        });
+    }
+
+    pub(super) fn record() {
+        AT_BATCHES.with(|at| *at.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The R1 reads in flight at each batch read since [`record`], in order.
+    pub(super) fn take() -> Vec<usize> {
+        AT_BATCHES.with(|at| at.borrow_mut().take().unwrap_or_default())
+    }
 }
 /// Rows one index read asks for: a batch size, not the page size
 /// (walkthrough 5.1, step 6).
@@ -1061,13 +1114,19 @@ impl CassandraBackend {
             });
         // R1, `R1_CONCURRENCY` in flight.
         let read = candidates
-            .map(|row| async move {
-                let row = row?;
-                budget.charge(&row.id)?;
-                let r1 = self
-                    .read_resource_row(tenant_id, resource_type, &row.id)
-                    .await?;
-                Ok::<_, StorageError>((row, r1))
+            .map(|row| {
+                #[cfg(test)]
+                let queued = r1_probe::Queued::new();
+                async move {
+                    #[cfg(test)]
+                    let _queued = queued;
+                    let row = row?;
+                    budget.charge(&row.id)?;
+                    let r1 = self
+                        .read_resource_row(tenant_id, resource_type, &row.id)
+                        .await?;
+                    Ok::<_, StorageError>((row, r1))
+                }
             })
             .buffered(R1_CONCURRENCY);
         // In order: the tag check, which queues what it hides for repair,
@@ -1232,6 +1291,34 @@ impl CassandraBackend {
 }
 
 impl CassandraBackend {
+    /// `_count=0` and `_summary=count` read no page, but the cursor they carry
+    /// is decoded all the same, against the order the page would be read in,
+    /// so a cursor `mint` did not make is 400 `InvalidCursor` here as on any
+    /// page (`coverage.md` section 5, "malformed cursor"; #129). A cursor that
+    /// decodes changes nothing: the total counts the whole search.
+    fn check_cursor(
+        &self,
+        tenant: &TenantContext,
+        query: &SearchQuery,
+        plan: &Plan,
+    ) -> StorageResult<()> {
+        if query.cursor.is_none() {
+            return Ok(());
+        }
+        let order = match plan {
+            Plan::Unfiltered | Plan::TypeScan | Plan::Ids(_) => Order::Default,
+            Plan::Modules => {
+                let compiled = self.compile_modules(tenant, query)?;
+                match choose_driver(query, &compiled) {
+                    Driver::Plan(index) => compiled[index].plan.order(),
+                    Driver::Ids | Driver::TypeScan => Order::Default,
+                }
+            }
+        };
+        paging::decode(query.cursor.as_deref(), order)?;
+        Ok(())
+    }
+
     /// Each token, URI and date parameter of `query`, in query order,
     /// compiled by its module (ADR-anastasiabryz-0001) with its registered
     /// definition: the type's own, or a common parameter's under
@@ -1446,14 +1533,17 @@ impl CassandraBackend {
     /// `search_count` with no filters and `query.fhir_version` set: the rows
     /// of `(tenant, resource_type)` whose `fhir_version` is `version`, read
     /// from `resources_by_type` alone, with no point reads (walkthrough 5.9,
-    /// G34). Like `count`, it has no tag check.
+    /// G34). Like `count`, it has no tag check. It counts each page's
+    /// matches as it reads them and keeps no row, so a type of any size is
+    /// counted in the memory of one page.
     async fn count_type_version(
         &self,
         tenant: &TenantContext,
         resource_type: &str,
         version: &str,
     ) -> StorageResult<u64> {
-        let rows = self
+        let matches = std::sync::atomic::AtomicU64::new(0);
+        let kept = self
             .session
             .rows_paged_keeping(
                 SELECT_TYPE_VERSIONS,
@@ -1464,15 +1554,19 @@ impl CassandraBackend {
                 StatementKind::Read,
                 VERSION_SCAN_PAGE,
                 |row| {
-                    IntoRustByName::<String>::get_by_name(row, "fhir_version")
+                    let stored = IntoRustByName::<String>::get_by_name(row, "fhir_version")
                         .ok()
-                        .flatten()
-                        .is_some_and(|stored| stored == version)
+                        .flatten();
+                    if stored.is_some_and(|stored| stored == version) {
+                        matches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    false
                 },
             )
             .await
             .map_err(|error| StorageError::Backend(map_driver_error(&error, "count")))?;
-        Ok(rows.len() as u64)
+        debug_assert!(kept.is_empty());
+        Ok(matches.into_inner())
     }
 
     /// Every `resources_by_type` row of `slices`, in order, strictly after
@@ -1513,6 +1607,8 @@ impl CassandraBackend {
                         slice
                     }
                 };
+                #[cfg(test)]
+                r1_probe::batch();
                 let rows = self
                     .type_rows(tenant_id, resource_type, &slice, &state.after)
                     .await?;
@@ -2180,13 +2276,23 @@ mod node_tests {
             .into_iter()
             .collect();
 
+        super::r1_probe::record();
         let one = every_page(
             &backend,
             &tenant,
             SearchQuery::new("Patient").with_count(1000),
         )
         .await;
+        let at_batches = super::r1_probe::take();
         assert_eq!(one.len(), 1, "one page");
+        // Three batches (100, 100, 5). Each one after the first starts with
+        // the batch before's last R1 reads still queued: the stream doesn't
+        // drain at the boundary.
+        assert_eq!(at_batches.len(), 3, "three index batches: {at_batches:?}");
+        assert!(
+            at_batches[1..].iter().all(|&pending| pending > 0),
+            "R1 reads queued as each later batch is read: {at_batches:?}"
+        );
         let found: std::collections::BTreeSet<String> = one[0]
             .resources
             .items
@@ -2339,6 +2445,79 @@ mod node_tests {
                 .await,
             Err(StorageError::Search(SearchError::InvalidCursor { .. }))
         ));
+    }
+
+    /// `_count=0` and `_summary=count` read no page, yet a malformed cursor
+    /// is still 400 `InvalidCursor`, on each plan the count can take: the
+    /// unfiltered search, a `_lastUpdated` scan and `_id`. A cursor a page
+    /// minted is accepted, and the total still counts the whole search.
+    #[tokio::test]
+    async fn a_count_only_search_still_refuses_a_malformed_cursor() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-count-cursor");
+        create_patients(&backend, &tenant, 3).await;
+        let param =
+            |name: &str, param_type: SearchParamType, value: &str| crate::types::SearchParameter {
+                name: name.to_string(),
+                param_type,
+                values: vec![crate::types::SearchValue::parse(value)],
+                ..Default::default()
+            };
+        let plans = [
+            ("unfiltered", SearchQuery::new("Patient")),
+            (
+                "_lastUpdated",
+                SearchQuery::new("Patient").with_parameter(param(
+                    "_lastUpdated",
+                    SearchParamType::Date,
+                    "gt2000-01-01",
+                )),
+            ),
+            (
+                "_id",
+                SearchQuery::new("Patient").with_parameter(param(
+                    "_id",
+                    SearchParamType::Token,
+                    "absent",
+                )),
+            ),
+        ];
+        for (plan, base) in plans {
+            let count_zero = base.clone().with_count(0);
+            let mut summary_count = base.clone();
+            summary_count.summary = Some(SummaryMode::Count);
+            for (mode, mut query) in [("_count=0", count_zero), ("_summary=count", summary_count)] {
+                query.cursor = Some("garbage".to_string());
+                let result = backend.search(&tenant, &query).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(StorageError::Search(SearchError::InvalidCursor { .. }))
+                    ),
+                    "{plan}, {mode}: 400 InvalidCursor, not {result:?}"
+                );
+            }
+        }
+
+        // A cursor a page minted decodes, and the total ignores it.
+        let first = backend
+            .search(&tenant, &SearchQuery::new("Patient").with_count(1))
+            .await
+            .unwrap();
+        let cursor = first.resources.page_info.next_cursor.clone().expect("next");
+        let query = SearchQuery::new("Patient")
+            .with_count(0)
+            .with_cursor(cursor);
+        let result = backend.search(&tenant, &query).await.unwrap();
+        assert!(result.resources.is_empty());
+        assert_eq!(
+            result.total,
+            Some(3),
+            "the whole search, not after the cursor"
+        );
     }
 
     /// Plants a `resources_by_type` row with no `resources` row behind it.

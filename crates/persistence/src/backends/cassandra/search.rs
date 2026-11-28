@@ -481,6 +481,7 @@ impl SearchProvider for CassandraBackend {
         // read. REST turns `_summary=count` into `_total=accurate`.
         let count_only = query.count == Some(0) || query.summary == Some(SummaryMode::Count);
         let mut result = if count_only {
+            self.check_cursor(tenant, query, &plan)?;
             SearchResult::new(Page::new(Vec::new(), PageInfo::end()))
         } else {
             match &plan {
@@ -1232,6 +1233,34 @@ impl CassandraBackend {
 }
 
 impl CassandraBackend {
+    /// `_count=0` and `_summary=count` read no page, but the cursor they carry
+    /// is decoded all the same, against the order the page would be read in,
+    /// so a cursor `mint` did not make is 400 `InvalidCursor` here as on any
+    /// page (`coverage.md` section 5, "malformed cursor"; #129). A cursor that
+    /// decodes changes nothing: the total counts the whole search.
+    fn check_cursor(
+        &self,
+        tenant: &TenantContext,
+        query: &SearchQuery,
+        plan: &Plan,
+    ) -> StorageResult<()> {
+        if query.cursor.is_none() {
+            return Ok(());
+        }
+        let order = match plan {
+            Plan::Unfiltered | Plan::TypeScan | Plan::Ids(_) => Order::Default,
+            Plan::Modules => {
+                let compiled = self.compile_modules(tenant, query)?;
+                match choose_driver(query, &compiled) {
+                    Driver::Plan(index) => compiled[index].plan.order(),
+                    Driver::Ids | Driver::TypeScan => Order::Default,
+                }
+            }
+        };
+        paging::decode(query.cursor.as_deref(), order)?;
+        Ok(())
+    }
+
     /// Each token, URI and date parameter of `query`, in query order,
     /// compiled by its module (ADR-anastasiabryz-0001) with its registered
     /// definition: the type's own, or a common parameter's under
@@ -2339,6 +2368,79 @@ mod node_tests {
                 .await,
             Err(StorageError::Search(SearchError::InvalidCursor { .. }))
         ));
+    }
+
+    /// `_count=0` and `_summary=count` read no page, yet a malformed cursor
+    /// is still 400 `InvalidCursor`, on each plan the count can take: the
+    /// unfiltered search, a `_lastUpdated` scan and `_id`. A cursor a page
+    /// minted is accepted, and the total still counts the whole search.
+    #[tokio::test]
+    async fn a_count_only_search_still_refuses_a_malformed_cursor() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-count-cursor");
+        create_patients(&backend, &tenant, 3).await;
+        let param =
+            |name: &str, param_type: SearchParamType, value: &str| crate::types::SearchParameter {
+                name: name.to_string(),
+                param_type,
+                values: vec![crate::types::SearchValue::parse(value)],
+                ..Default::default()
+            };
+        let plans = [
+            ("unfiltered", SearchQuery::new("Patient")),
+            (
+                "_lastUpdated",
+                SearchQuery::new("Patient").with_parameter(param(
+                    "_lastUpdated",
+                    SearchParamType::Date,
+                    "gt2000-01-01",
+                )),
+            ),
+            (
+                "_id",
+                SearchQuery::new("Patient").with_parameter(param(
+                    "_id",
+                    SearchParamType::Token,
+                    "absent",
+                )),
+            ),
+        ];
+        for (plan, base) in plans {
+            let count_zero = base.clone().with_count(0);
+            let mut summary_count = base.clone();
+            summary_count.summary = Some(SummaryMode::Count);
+            for (mode, mut query) in [("_count=0", count_zero), ("_summary=count", summary_count)] {
+                query.cursor = Some("garbage".to_string());
+                let result = backend.search(&tenant, &query).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(StorageError::Search(SearchError::InvalidCursor { .. }))
+                    ),
+                    "{plan}, {mode}: 400 InvalidCursor, not {result:?}"
+                );
+            }
+        }
+
+        // A cursor a page minted decodes, and the total ignores it.
+        let first = backend
+            .search(&tenant, &SearchQuery::new("Patient").with_count(1))
+            .await
+            .unwrap();
+        let cursor = first.resources.page_info.next_cursor.clone().expect("next");
+        let query = SearchQuery::new("Patient")
+            .with_count(0)
+            .with_cursor(cursor);
+        let result = backend.search(&tenant, &query).await.unwrap();
+        assert!(result.resources.is_empty());
+        assert_eq!(
+            result.total,
+            Some(3),
+            "the whole search, not after the cursor"
+        );
     }
 
     /// Plants a `resources_by_type` row with no `resources` row behind it.

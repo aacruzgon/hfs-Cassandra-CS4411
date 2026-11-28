@@ -551,7 +551,7 @@ async fn step6_search_rejections_through_rest() {
 
 /// The rows of [`step6_search_rejections_through_rest`]: `(row, path,
 /// status, issue)`, where an issue of `-` means a body that is not an
-/// OperationOutcome (a searchset).
+/// OperationOutcome; every 200 is also checked to be a searchset Bundle.
 async fn search_rejections_through_rest(rest: &Rest<'_>) {
     let hfs = rest.hfs;
     let rows: &[(&str, &str, u16, &str)] = &[
@@ -699,20 +699,40 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
         let answer = rest.get(path).await;
         spec(row, status, answer.code(), hfs);
         spec(&format!("{row}-issue"), issue, answer.issue(), hfs);
+        if *status == 200 {
+            spec(
+                &format!("{row}-searchset"),
+                "Bundle searchset",
+                searchset(&answer),
+                hfs,
+            );
+        }
     }
 
     // An unknown parameter is ignored (search.html#errors), and the self
-    // link reports the search without it, since a client reads that link to
-    // learn which parameters were applied ...
-    let ignored = rest.get("Patient?foo=bar").await;
+    // link reports the search without it but with the parameters applied,
+    // since a client reads that link to learn which were applied ...
+    let ignored = rest.get("Patient?_id=absent&foo=bar").await;
     spec("S6.1-unknown-ignored", 200, ignored.code(), hfs);
     spec("S6.1-unknown-ignored-issue", "-", ignored.issue(), hfs);
+    spec(
+        "S6.1-unknown-ignored-searchset",
+        "Bundle searchset",
+        searchset(&ignored),
+        hfs,
+    );
     let self_link = ignored.body["link"]
         .as_array()
         .and_then(|links| links.iter().find(|link| link["relation"] == "self"))
         .and_then(|link| link["url"].as_str())
         .unwrap_or("-")
         .to_owned();
+    spec(
+        "S6.1-unknown-ignored-self-link-keeps-id",
+        true,
+        self_link.contains("_id=absent"),
+        hfs,
+    );
     spec(
         "S6.1-unknown-ignored-self-link-has-foo",
         false,
@@ -730,9 +750,10 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     spec("S6.1-unknown-strict", 400, strict.code(), hfs);
     spec("S6.1-unknown-strict-issue", "invalid", strict.issue(), hfs);
     // `Prefer: handling=lenient` does not turn a refused parameter type into
-    // an ignored one. Refusing it is our stricter choice (roadmap Step 6,
-    // "Spec"), which search.html#errors allows: "Servers SHOULD honor the
-    // client's request, but are not required to do so."
+    // an ignored one. Refusing unsupported parameter types is the stricter
+    // choice the roadmap records (Step 6, "Spec"); still refusing them under
+    // `handling=lenient` is our reading of search.html#errors: "Servers
+    // SHOULD honor the client's request, but are not required to do so."
     let lenient = rest
         .send(
             rest.client
@@ -747,7 +768,7 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     // a partial page (`coverage.md`, "candidate cap exceeded"; G27). The cap is
     // 100,000 distinct candidates point-read (ADR-anastasiabryz-0002), and
     // every `_id` value is one point read, so 100,001 absent ids exceed it.
-    // They go as a `POST _search` form body (about 0.8 MB), which no URL holds.
+    // They go as a `POST _search` form body (about 0.69 MB), which no URL holds.
     let over_cap = (0..100_001)
         .map(|i| format!("x{i}"))
         .collect::<Vec<_>>()
@@ -777,6 +798,16 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
             .unwrap_or("-"),
         hfs,
     );
+}
+
+/// A body's `resourceType` and `type`, as `"Bundle searchset"` for a search
+/// result, so a 200 that is not a searchset fails its row.
+fn searchset(answer: &Answer) -> String {
+    format!(
+        "{} {}",
+        answer.body["resourceType"].as_str().unwrap_or("-"),
+        answer.body["type"].as_str().unwrap_or("-")
+    )
 }
 
 /// One printed, then asserted, spec check.

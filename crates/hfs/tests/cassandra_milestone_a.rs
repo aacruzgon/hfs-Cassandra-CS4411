@@ -749,11 +749,15 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
         .await;
     spec("S6.1-unknown-strict", 400, strict.code(), hfs);
     spec("S6.1-unknown-strict-issue", "invalid", strict.issue(), hfs);
-    // `Prefer: handling=lenient` does not turn a refused parameter type into
-    // an ignored one. Refusing unsupported parameter types is the stricter
-    // choice the roadmap records (Step 6, "Spec"); still refusing them under
-    // `handling=lenient` is our reading of search.html#errors: "Servers
-    // SHOULD honor the client's request, but are not required to do so."
+    // `Prefer: handling=lenient` still answers 400 for a parameter type
+    // Cassandra doesn't serve. That's today's upstream REST behaviour:
+    // lenient is handled as no header (`crates/rest/src/middleware/prefer.rs:85`
+    // checks only `strict`), and only unknown names are ignored.
+    // search.html#errors says servers SHOULD ignore an unsupported parameter
+    // under lenient, so this departs from a SHOULD (`coverage.md` section 6;
+    // ADR-anastasiabryz-0009). HeliosSoftware/hfs#2594, open, would make this
+    // a 200 that drops `name` from the query and the self link and reports
+    // it; this row then changes with it.
     let lenient = rest
         .send(
             rest.client

@@ -1,5 +1,6 @@
 -- Helios Cassandra backend: table definitions.
--- Signed off by Alan (ADR-aacruzgon-0028); four sign-offs pending, recorded
+-- Signed off by Alan (ADR-aacruzgon-0028) and Anastasia (ADR-anastasiabryz-0010);
+-- three sign-offs pending, recorded
 -- against 67f9e0532 (roadmap item 1.4). A change to a table, key, column type or table option needs new
 -- sign-offs; comment changes since cite their ADR.
 --

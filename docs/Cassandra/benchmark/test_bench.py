@@ -13,6 +13,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -1328,6 +1329,32 @@ class LightWatchTests(unittest.TestCase):
                      12: (11, "worker", 0, 0, ""), 20: (1, "containerd-shim", 0, 0, ""), 21: (20, "java", 0, 0, ""),
                      30: (1, "cargo", 0, 0, "")}
         self.assertEqual(bench.own_processes(processes, [10, 20]), [10, 11, 12, 20, 21])
+
+    def test_children_started_in_the_window_are_adopted(self):
+        # PostgreSQL's postmaster (21) forks a backend (40) for a new connection, which forks nothing;
+        # 41 is a grandchild listed before its parent 42; 50 is a foreign build.
+        parents = {40: 21, 42: 40, 41: 42, 50: 30}
+        self.assertEqual(bench.adopt_children([10, 20, 21], parents), [40, 41, 42])
+        self.assertEqual(bench.adopt_children([10], {}), [])
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux only")
+    def test_a_child_started_after_prepare_is_not_foreign(self):
+        watch = bench.HostWatch(argparse.Namespace(port=1, container_id=lambda: ""), every_seconds=1)
+        with mock.patch.object(bench, "own_database_pid", return_value=[]), \
+                mock.patch.object(bench, "docker_plumbing", return_value=[]):
+            watch.prepare()
+        _, last = watch.linux_reading(None)
+        # Alive at the reading: a child already reaped would count through this process's cutime anyway.
+        child = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+        try:
+            time.sleep(1.5)
+            record, _ = watch.linux_reading(last)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertIn(child.pid, watch.own)
+        # The child's busy 1.5 s would read about 100 % if it were counted foreign.
+        self.assertLess(record["foreign_cpu_pct"], 60.0)
 
     def test_the_first_reading_is_a_baseline_and_is_not_a_sample(self):
         watch = bench.HostWatch(argparse.Namespace(port=1), every_seconds=0.01)

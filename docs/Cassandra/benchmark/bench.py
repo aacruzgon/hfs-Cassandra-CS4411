@@ -772,6 +772,27 @@ def host_busy_ticks(text: str) -> Optional[int]:
     return None
 
 
+def adopt_children(own: Iterable[int], parents: Dict[int, int]) -> List[int]:
+    """The new processes whose parent is the harness's own, or one adopted here.
+
+    `parents` maps each process new since the last reading to its parent. A
+    process the harness's tree starts inside the window (a PostgreSQL backend
+    for a new connection, an autovacuum worker) is the harness's own; the night
+    of 2026-11-28 counted them foreign, up to 125 % on PostgreSQL runs.
+    """
+    owned = set(own)
+    adopted: List[int] = []
+    grew = True
+    while grew:
+        grew = False
+        for pid, parent in sorted(parents.items()):
+            if parent in owned and pid not in owned:
+                owned.add(pid)
+                adopted.append(pid)
+                grew = True
+    return sorted(adopted)
+
+
 def own_processes(processes: Dict[int, Tuple[int, str, int, int, str]], roots: Iterable[int]) -> List[int]:
     """The roots and every descendant of them in one reading of /proc."""
     own = set(roots)
@@ -794,9 +815,10 @@ class HostWatch(threading.Thread):
     On Linux it does nothing heavy inside the window. prepare() reads /proc once,
     before k6 starts, to find the harness's own processes (its tree, the database
     container's, and the system Docker's plumbing for it). Each reading then takes
-    /proc/stat, those processes' ticks, and the comm of any process that is new
-    since the last reading: foreign CPU is the host's non-idle CPU less the
-    harness's own, and a new Runner.Worker is a CI job. Only a reading that finds
+    /proc/stat, those processes' ticks, and the stat of any process that is new
+    since the last reading: one whose parent is the harness's own becomes its own
+    too (PostgreSQL forks a backend per connection), foreign CPU is the host's
+    non-idle CPU less the harness's own, and a new Runner.Worker is a CI job. Only a reading that finds
     the host busy scans every process, to name them. The first version scanned
     every process every 10 s and lifted the run's tail (bench-checkpoint-prep's
     overhead control). On macOS each reading is host_load (ps).
@@ -833,16 +855,22 @@ class HostWatch(threading.Thread):
     def linux_reading(self, last: Optional[Tuple[float, int, int]]) -> Tuple[dict, Tuple[float, int, int]]:
         now = time.monotonic()
         busy = host_busy_ticks(Path("/proc/stat").read_text(encoding="utf-8")) or 0
-        own = sum(t for t in (proc_ticks(pid) for pid in self.own) if t is not None)
         current = set(int(name) for name in os.listdir("/proc") if name.isdigit())
+        parents: Dict[int, int] = {}
         for pid in current - self.seen:
             try:
-                comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+                parsed = parse_proc_stat(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace"))
             except OSError:
                 continue
-            if is_ci_job(comm):
-                self.ci_jobs[pid] = comm
+            if parsed is None:
+                continue
+            parents[pid] = parsed[0]
+            if is_ci_job(parsed[1]):
+                self.ci_jobs[pid] = parsed[1]
         self.seen = current
+        # Started by the harness's tree since the last reading: its whole CPU so far is this interval's.
+        self.own = sorted(set(self.own) | set(adopt_children(self.own, parents)))
+        own = sum(t for t in (proc_ticks(pid) for pid in self.own) if t is not None)
         # A job counts while its Runner.Worker runs; one that ended between readings was seen when new.
         jobs = sorted(f"{pid} {command[:80]}" for pid, command in self.ci_jobs.items())
         self.ci_jobs = {pid: command for pid, command in self.ci_jobs.items() if pid in current}

@@ -937,6 +937,37 @@ jobs:
           grep -Eq '^test result: ok\. 1 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log") \
             || { echo "::error title=Step 3 REST test::step3_crud_through_rest did not run exactly once"; exit 1; }
 
+      # Roadmap Step 6, row 6.1 through REST (#128, #145): every search
+      # Cassandra refuses answers its documented status and OperationOutcome
+      # issue code through the real hfs binary on this node, with the served
+      # controls, the unknown-parameter and Prefer cases, and the 422 over the
+      # candidate cap. In the Milestone A binary built above, so no new build.
+      # It writes nothing, so the post-suite check is unaffected. Before the
+      # readiness test, which stays last (ADR-aacruzgon-0042). It prints one
+      # [spec row=… expected=… got=…] line per check. It must run exactly
+      # once: --exact on a name that matches nothing would pass with 0 tests,
+      # so a missing test fails the step. Like the Step 3 REST step, it runs
+      # when the round trip passed, so its failure does not hide the reports.
+      - name: Step 6 search rejections through hfs against this node
+        id: step6-rest
+        if: ${{ !cancelled() && steps.round-trip.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/ci-report/logs"
+          log="$RUNNER_TEMP/ci-report/logs/step6-rest.log"
+          if ! grep -q 'fn step6_search_rejections_through_rest' crates/hfs/tests/cassandra_milestone_a.rs; then
+            echo "::error title=Step 6 REST test::step6_search_rejections_through_rest is not in crates/hfs/tests/cassandra_milestone_a.rs"
+            exit 1
+          fi
+          HFS_TEST_CASSANDRA_URL="127.0.0.1:$CASSANDRA_HOST_PORT" \
+            cargo test -p helios-hfs --no-default-features --features R4,cassandra \
+              --test cassandra_milestone_a -- --exact step6_search_rejections_through_rest \
+              --show-output 2>&1 \
+            | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log") \
+            || { echo "::error title=Step 6 REST test::step6_search_rejections_through_rest did not run exactly once"; exit 1; }
+
       # Roadmap item 2.6: three boots of hfs with the conformance seed, each on
       # a fresh tenant, then a warm boot, against this node. Report only: a
       # seed over the provisional 10 s budget (roadmap section 7) is a
@@ -1182,6 +1213,9 @@ jobs:
           python3 .github/scripts/ci-report.py tests tests-step3 "Tests: Step 3 CRUD through hfs" "$logs/step3-rest.log"
           python3 .github/scripts/ci-report.py spec spec \
             "HL7 rows observed through hfs on Cassandra (Step 3)" "$logs/step3-rest.log"
+          python3 .github/scripts/ci-report.py tests tests-step6 "Tests: Step 6 search rejections through hfs" "$logs/step6-rest.log"
+          python3 .github/scripts/ci-report.py spec spec-step6 \
+            "HL7 rows observed through hfs on Cassandra (Step 6 rejections)" "$logs/step6-rest.log"
           python3 .github/scripts/ci-report.py cas cas "CAS outcome counters" \
             "$logs/persistence-tests.log" "$logs/persistence-lib-tests.log" "$logs/latency-backend.log" \
             "$logs/step3-rest.log"

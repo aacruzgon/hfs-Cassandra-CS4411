@@ -476,7 +476,6 @@ impl fmt::Display for RepairStats {
     }
 }
 
-#[allow(dead_code)] // Called by repair.rs, which Step 6's search calls (RV6).
 impl RepairCounters {
     pub(crate) fn queued(&self, resources: u64) {
         self.queued.fetch_add(resources, Ordering::Relaxed);

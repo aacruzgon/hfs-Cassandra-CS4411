@@ -106,12 +106,15 @@
 //!   they are, never through `index_text` again. Send a row the search
 //!   cannot decode, or one [`StaleIndexRow::new`] refuses, to
 //!   [`RepairContext::skip_undecodable`].
-//! - Remove both `allow(dead_code)`s when the search calls this module: the
-//!   inner attribute below, and the one on `impl RepairCounters` in
-//!   `stats.rs`.
+//! - The search calls this module, so the `allow(dead_code)` on
+//!   `impl RepairCounters` in `stats.rs` is gone. Remove the inner attribute
+//!   below once `StaleIndexRow::key` and `version_id`, `Admitted.rows`,
+//!   `repair_index` and the test-only `run_is_send` are used.
 
-#![allow(dead_code)] // Step 6's search calls it; until then only its tests do (RV6). Step 6 removes this.
+#![allow(dead_code)] // Until `StaleIndexRow::key` and `version_id`, `Admitted.rows`, `repair_index` and `run_is_send` are used (RV6).
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::time::Duration;
 
@@ -316,13 +319,20 @@ impl RepairPlan {
         row: &'a ResourceRow,
         type_rows_at: &[DateTime<Utc>],
     ) -> IndexDelta<'a> {
+        use std::collections::HashSet;
+
         let mut previous: Vec<IndexRow<'a>> = self
             .previous
             .iter()
             .map(|(key, last_updated)| (key, *last_updated))
             .collect();
+        let mut type_rows: HashSet<DateTime<Utc>> = previous
+            .iter()
+            .filter(|(key, _)| matches!(key, IndexKey::ResourcesByType))
+            .map(|(_, at)| *at)
+            .collect();
         for at in type_rows_at {
-            if !previous.contains(&(&RESOURCES_BY_TYPE, *at)) {
+            if type_rows.insert(*at) {
                 previous.push((&RESOURCES_BY_TYPE, *at));
             }
         }
@@ -395,13 +405,16 @@ fn decode_current(row: &ResourceRow) -> Result<Vec<IndexKey>, SkipReason> {
 }
 
 fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) -> RepairPlan {
+    use std::collections::HashSet;
+
     let full = current.len() <= MAX_FULL_REPAIR_KEYS;
     let next = if full {
         current
     } else {
+        let below_keys: HashSet<&IndexKey> = below.iter().map(|s| &s.key).collect();
         current
             .into_iter()
-            .filter(|key| below.iter().any(|s| s.key == *key))
+            .filter(|key| below_keys.contains(key))
             .collect()
     };
     let mut previous: Vec<(IndexKey, DateTime<Utc>)> = below
@@ -419,10 +432,14 @@ fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) 
     // `index_delta` upserts only (IW7). A partial plan writes no type row it
     // did not find, so it leaves the type rows as they are.
     if full {
+        let mut type_rows: HashSet<DateTime<Utc>> = previous
+            .iter()
+            .filter(|(key, _)| matches!(key, IndexKey::ResourcesByType))
+            .map(|(_, at)| *at)
+            .collect();
         for at in below.iter().filter_map(|s| s.last_updated) {
-            let type_row = (IndexKey::ResourcesByType, at);
-            if !previous.contains(&type_row) {
-                previous.push(type_row);
+            if type_rows.insert(at) {
+                previous.push((IndexKey::ResourcesByType, at));
             }
         }
     }
@@ -436,7 +453,7 @@ fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) 
     // `last_updated` already names its version's type row.
     let (reads_from, type_row_versions) = if full {
         let reads_from = r1_version.saturating_sub(MAX_TYPE_ROW_VERSIONS).max(1);
-        let named: Vec<i32> = below
+        let named: HashSet<i32> = below
             .iter()
             .filter(|s| s.last_updated.is_some())
             .map(|s| s.version_id)
@@ -499,6 +516,8 @@ pub(crate) struct RepairContext {
     tenant_id: String,
     /// One entry per (resource_type, id), in first-queued order.
     queued: Vec<QueuedRepair>,
+    /// Each queued (resource_type, id)'s position in `queued`, so `queue` finds it without a scan.
+    positions: HashMap<(String, String), usize>,
     undecodable_rows: u64,
 }
 
@@ -525,6 +544,7 @@ impl RepairContext {
         Self {
             tenant_id: tenant_id.to_string(),
             queued: Vec::new(),
+            positions: HashMap::new(),
             undecodable_rows: 0,
         }
     }
@@ -538,23 +558,26 @@ impl RepairContext {
         stale: Vec<StaleIndexRow>,
     ) {
         match self
-            .queued
-            .iter_mut()
-            .find(|q| q.resource_type == resource_type && q.id == id)
+            .positions
+            .entry((resource_type.to_string(), id.to_string()))
         {
-            Some(queued) => {
+            Entry::Occupied(at) => {
+                let queued = &mut self.queued[*at.get()];
                 for s in stale {
                     if !queued.stale.contains(&s) {
                         queued.stale.push(s);
                     }
                 }
             }
-            None => self.queued.push(QueuedRepair {
-                resource_type: resource_type.to_string(),
-                id: id.to_string(),
-                row,
-                stale,
-            }),
+            Entry::Vacant(at) => {
+                at.insert(self.queued.len());
+                self.queued.push(QueuedRepair {
+                    resource_type: resource_type.to_string(),
+                    id: id.to_string(),
+                    row,
+                    stale,
+                });
+            }
         }
     }
 
@@ -1442,6 +1465,55 @@ mod tests {
         assert_eq!(context.queued[0].row.as_ref().unwrap().version_id, 2);
         assert_eq!(context.queued[0].stale, vec![s1, s3]);
         assert_eq!(context.undecodable_rows, 1);
+    }
+
+    #[test]
+    fn queue_finds_each_resource_again_across_interleaved_calls() {
+        let rbt = IndexKey::ResourcesByType;
+        let (s1, s2, s3, s4) = (
+            s(rbt.clone(), Some(lu(1)), 1),
+            s(token("t", "a"), Some(lu(1)), 1),
+            s(token("t", "b"), Some(lu(1)), 1),
+            s(token("t", "c"), Some(lu(1)), 1),
+        );
+        let mut context = RepairContext::new("test-repair-queue-interleaved");
+        context.queue(
+            "Patient",
+            "a",
+            Some(r1(2, lu(2), &[])),
+            vec![s1.clone(), s2.clone()],
+        );
+        context.queue("Patient", "b", Some(r1(5, lu(5), &[])), vec![s1.clone()]);
+        context.queue("Observation", "a", None, vec![s3.clone()]);
+        context.queue(
+            "Patient",
+            "a",
+            Some(r1(3, lu(3), &[])),
+            vec![s3.clone(), s2.clone(), s4.clone()],
+        );
+        context.queue("Patient", "b", None, vec![s2.clone(), s1.clone()]);
+        context.queue("Patient", "a", None, vec![s1.clone(), s4.clone()]);
+        let entries: Vec<(&str, &str)> = context
+            .queued
+            .iter()
+            .map(|q| (q.resource_type.as_str(), q.id.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            [("Patient", "a"), ("Patient", "b"), ("Observation", "a")]
+        );
+        let versions: Vec<Option<i32>> = context
+            .queued
+            .iter()
+            .map(|q| q.row.as_ref().map(|row| row.version_id))
+            .collect();
+        assert_eq!(versions, [Some(2), Some(5), None]);
+        assert_eq!(
+            context.queued[0].stale,
+            vec![s1.clone(), s2.clone(), s3.clone(), s4]
+        );
+        assert_eq!(context.queued[1].stale, vec![s1, s2]);
+        assert_eq!(context.queued[2].stale, vec![s3]);
     }
 
     const PLANT_X5: &str = "INSERT INTO date_index (tenant_id, resource_type, param, start, id, end, version_id) VALUES (?, ?, ?, ?, ?, ?, ?) USING TIMESTAMP ?";

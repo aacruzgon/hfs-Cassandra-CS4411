@@ -21,8 +21,6 @@
 //!
 //! [`PageCursor`]: crate::types::PageCursor
 
-#![allow(dead_code)] // The search engine (#128) calls it; until then only its tests and search.rs's types do. #128 removes this.
-
 use cdrs_tokio::types::value::Value;
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -115,6 +113,7 @@ pub(crate) enum Position {
 
 impl Position {
     /// The order this position is in.
+    #[allow(dead_code)] // Only a paging test reads it; the plans have their own `order()`.
     pub(crate) fn order(&self) -> Order {
         match self {
             Position::First(order) | Position::After { order, .. } => *order,

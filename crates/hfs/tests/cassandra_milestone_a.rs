@@ -28,11 +28,25 @@
 //! their gate checked (ADR-aacruzgon-0056). It needs every Step 3 method:
 //! roadmap Step 3's write path, `create_or_update` and the versioned reads.
 //!
+//! # Step 6's rejections through REST
+//!
+//! `step6_search_rejections_through_rest` (roadmap Step 6, row 6.1; #128,
+//! #145) sends each search Cassandra refuses through the same `hfs`, and
+//! checks its status, its OperationOutcome issue code and a fragment of its
+//! `details.text`. Alongside those, it checks the served controls (200
+//! searchsets), an unknown parameter with and without
+//! `Prefer: handling=strict`, `handling=lenient` (which follows today's REST:
+//! ADR-anastasiabryz-0009), a cursor the backend did not mint, and the 422
+//! over the candidate cap. It prints one `[spec row=… expected=… got=…]`
+//! line per check, as the Step 3 test does, and writes nothing a later test
+//! reads.
+//!
 //! # Where the node comes from
 //!
-//! - The round trip and the Step 3 test use `HFS_TEST_CASSANDRA_URL` (one
-//!   `host:port`, the schema already applied; ADR-aacruzgon-0020) when it is
-//!   set, and otherwise a container of its own.
+//! - The round trip, the Step 3 test and the Step 6 test use
+//!   `HFS_TEST_CASSANDRA_URL` (one `host:port`, the schema already applied;
+//!   ADR-aacruzgon-0020) when it is set, and otherwise a container of its
+//!   own.
 //! - The readiness test stops the node, so it uses a container of its own,
 //!   never the `HFS_TEST_CASSANDRA_URL` node, unless
 //!   `HFS_TEST_CASSANDRA_STOPPABLE_CONTAINER` opts in: that names the container
@@ -82,6 +96,9 @@
 //!
 //! and the Step 3 test alone with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --features cassandra --test cassandra_milestone_a -- --exact step3_crud_through_rest --show-output`
+//!
+//! and the Step 6 test alone with:
+//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_search_rejections_through_rest --show-output`
 //!
 //! and the boot-time report with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 HFS_TEST_BOOT_REPORT=target/boot-report cargo test -p helios-hfs --features cassandra --test cassandra_milestone_a -- --exact boot_time_report`
@@ -518,16 +535,428 @@ async fn step3_crud_through_rest() {
     metadata_through_rest(&rest).await;
 }
 
-/// One printed, then asserted, spec check.
+/// Step 6, row 6.1: each search Cassandra refuses answers its documented
+/// status and issue code, as a client sees it through a real `hfs`
+/// (`docs/Cassandra/schema/coverage.md`, section 6; #128). Several of these
+/// are refused by REST before the backend runs: an invalid date and an empty
+/// value (`InvalidParameter`, from the shared gates REST runs first, which
+/// the backend's step 1 repeats when called directly), a composite value
+/// with the wrong number of parts (`S6.1-composite-parts`, REST's composite
+/// gate), `:exact` on a token (REST's `validate_modifier`), `:in` without a
+/// terminology server, `_query` and `Prefer: handling=strict`. The rest are
+/// refused by the backend's validation, in its order. The served
+/// controls show that a query Cassandra can serve answers 200. Past
+/// validation, a cursor the backend did not mint is 400 (#129), and a search
+/// over the candidate cap is 422 (G27).
+#[tokio::test]
+async fn step6_search_rejections_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+    let mut hfs = Hfs::start(&contact_point, &unique_tenant("step6-rejections"), false);
+    hfs.wait_until_serving().await;
+    let rest = Rest::new(&hfs);
+    search_rejections_through_rest(&rest).await;
+}
+
+/// The rows of [`step6_search_rejections_through_rest`]: `(row, path,
+/// status, issue, details)`, where an issue of `-` means a body that is not an
+/// OperationOutcome; every 200 is also checked to be a searchset Bundle.
+/// `details` is a fragment `issue[0].details.text` must contain, so a 400
+/// comes from the refusal the row names and not from another one.
+async fn search_rejections_through_rest(rest: &Rest<'_>) {
+    let hfs = rest.hfs;
+    let rows: &[(&str, &str, u16, &str, &str)] = &[
+        // REST's shared gates, before the backend: `InvalidParameter`
+        // (`coverage.md` :203, :204). The backend's step 1 would refuse them
+        // the same way if called directly.
+        (
+            "S6.1-invalid-date",
+            "Patient?birthdate=1970-13",
+            400,
+            "invalid",
+            "'1970-13' is not a valid FHIR date",
+        ),
+        (
+            "S6.1-empty-value",
+            "Patient?gender=male,",
+            400,
+            "invalid",
+            "has an empty alternative",
+        ),
+        // Step 2: refused by name, before the type check.
+        (
+            "S6.1-text",
+            "Patient?_text=fever",
+            501,
+            "not-supported",
+            "full-text search not available",
+        ),
+        (
+            "S6.1-content",
+            "Patient?_content=fever",
+            501,
+            "not-supported",
+            "full-text search not available",
+        ),
+        (
+            "S6.1-filter",
+            "Patient?_filter=name%20eq%20smith",
+            501,
+            "not-supported",
+            "Feature '_filter'",
+        ),
+        // Step 3: a parameter type Cassandra doesn't serve.
+        (
+            "S6.1-string",
+            "Patient?name=smith",
+            400,
+            "invalid",
+            "unsupported search parameter type: string",
+        ),
+        (
+            "S6.1-reference",
+            "Observation?subject=Patient/1",
+            400,
+            "invalid",
+            "unsupported search parameter type: reference",
+        ),
+        (
+            "S6.1-quantity",
+            "Observation?value-quantity=gt5.4",
+            400,
+            "invalid",
+            "unsupported search parameter type: quantity",
+        ),
+        (
+            "S6.1-composite",
+            "Observation?code-value-quantity=8480-6%24gt100",
+            400,
+            "invalid",
+            "unsupported search parameter type: composite",
+        ),
+        // REST's own composite gate, before the backend (C7).
+        (
+            "S6.1-composite-parts",
+            "Observation?code-value-quantity=8480-6",
+            400,
+            "invalid",
+            "invalid composite search parameter",
+        ),
+        (
+            "S6.1-number",
+            "RiskAssessment?probability=gt0.8",
+            400,
+            "invalid",
+            "unsupported search parameter type: number",
+        ),
+        // Step 4: any modifier. `:exact` on a token is refused earlier, by
+        // REST's `validate_modifier` (`coverage.md` :179), and `:in` by REST
+        // when there is no terminology server.
+        (
+            "S6.1-missing",
+            "Patient?gender:missing=true",
+            400,
+            "invalid",
+            "unsupported modifier 'missing'",
+        ),
+        (
+            "S6.1-not",
+            "Patient?gender:not=male",
+            400,
+            "invalid",
+            "unsupported modifier 'not'",
+        ),
+        (
+            "S6.1-id-not",
+            "Patient?_id:not=abc",
+            400,
+            "invalid",
+            "unsupported modifier 'not'",
+        ),
+        (
+            "S6.1-token-text",
+            "Observation?code:text=glucose",
+            400,
+            "invalid",
+            "unsupported modifier 'text'",
+        ),
+        (
+            "S6.1-uri-below",
+            "Patient?_profile:below=http://example.org/p",
+            400,
+            "invalid",
+            "unsupported modifier 'below'",
+        ),
+        (
+            "S6.1-exact-token",
+            "Patient?gender:exact=female",
+            400,
+            "invalid",
+            "search modifier ':exact' is not supported",
+        ),
+        (
+            "S6.1-in-no-terminology",
+            "Observation?code:in=http://example.org/vs",
+            501,
+            "not-supported",
+            "requires a configured terminology server",
+        ),
+        // Step 5: includes.
+        (
+            "S6.1-include",
+            "Observation?_include=Observation:patient",
+            501,
+            "not-supported",
+            "_include not supported",
+        ),
+        (
+            "S6.1-revinclude",
+            "Patient?_revinclude=Provenance:target",
+            501,
+            "not-supported",
+            "_revinclude not supported",
+        ),
+        // Step 6: offsets, and any sort but the native one (C9).
+        (
+            "S6.1-offset",
+            "Patient?_offset=20",
+            400,
+            "invalid",
+            "_offset is not supported",
+        ),
+        (
+            "S6.1-sort",
+            "Patient?_sort=birthdate",
+            400,
+            "invalid",
+            "_sort is not supported",
+        ),
+        (
+            "S6.1-sort-ascending",
+            "Patient?_sort=_lastUpdated",
+            400,
+            "invalid",
+            "_sort is not supported",
+        ),
+        // A `_has` whose terminal Cassandra doesn't serve (C7).
+        (
+            "S6.1-has-unserved",
+            "Patient?_has:Observation:patient:value-quantity=gt5",
+            400,
+            "invalid",
+            "unsupported search parameter type: quantity",
+        ),
+        (
+            "S6.1-query",
+            "Patient?_query=x",
+            400,
+            "invalid",
+            "search parameter '_query' is not supported",
+        ),
+        // Served: the framework answers these.
+        ("S6.1-served-id", "Patient?_id=absent", 200, "-", "-"),
+        (
+            "S6.1-served-last-updated",
+            "Patient?_lastUpdated=gt2000-01-01",
+            200,
+            "-",
+            "-",
+        ),
+        (
+            "S6.1-served-native-sort",
+            "Patient?_sort=-_lastUpdated",
+            200,
+            "-",
+            "-",
+        ),
+        // A cursor the backend did not mint (#129, `InvalidCursor`).
+        (
+            "S6.1-invalid-cursor",
+            "Patient?_cursor=not-a-cursor",
+            400,
+            "invalid",
+            "invalid pagination cursor",
+        ),
+    ];
+    for (row, path, status, issue, details) in rows {
+        let answer = rest.get(path).await;
+        spec(row, status, answer.code(), hfs);
+        spec(&format!("{row}-issue"), issue, answer.issue(), hfs);
+        if *details != "-" {
+            spec(
+                &format!("{row}-details"),
+                details,
+                answer.details_containing(details),
+                hfs,
+            );
+        }
+        if *status == 200 {
+            spec(
+                &format!("{row}-searchset"),
+                "Bundle searchset",
+                searchset(&answer),
+                hfs,
+            );
+        }
+    }
+
+    // An unknown parameter is ignored (search.html#errors), and the self
+    // link reports the search without it but with the parameters applied,
+    // since a client reads that link to learn which were applied ...
+    let ignored = rest.get("Patient?_id=absent&foo=bar").await;
+    spec("S6.1-unknown-ignored", 200, ignored.code(), hfs);
+    spec("S6.1-unknown-ignored-issue", "-", ignored.issue(), hfs);
+    spec(
+        "S6.1-unknown-ignored-searchset",
+        "Bundle searchset",
+        searchset(&ignored),
+        hfs,
+    );
+    let self_link = ignored.body["link"]
+        .as_array()
+        .and_then(|links| links.iter().find(|link| link["relation"] == "self"))
+        .and_then(|link| link["url"].as_str())
+        .unwrap_or("-")
+        .to_owned();
+    spec(
+        "S6.1-unknown-ignored-self-link-keeps-id",
+        true,
+        self_link.contains("_id=absent"),
+        hfs,
+    );
+    spec(
+        "S6.1-unknown-ignored-self-link-has-foo",
+        false,
+        self_link == "-" || self_link.contains("foo"),
+        hfs,
+    );
+    // ... unless the client asks for strict handling.
+    let strict = rest
+        .send(
+            rest.client
+                .get(rest.url("Patient?foo=bar"))
+                .header("Prefer", "handling=strict"),
+        )
+        .await;
+    spec("S6.1-unknown-strict", 400, strict.code(), hfs);
+    spec("S6.1-unknown-strict-issue", "invalid", strict.issue(), hfs);
+    // `Prefer: handling=lenient` still answers 400 for a parameter type
+    // Cassandra doesn't serve. That's today's upstream REST behaviour:
+    // lenient is handled as no header (`crates/rest/src/middleware/prefer.rs:85`
+    // checks only `strict`), and only unknown names are ignored.
+    // search.html#errors says servers SHOULD ignore an unsupported parameter
+    // under lenient, so this departs from a SHOULD (`coverage.md` section 6;
+    // ADR-anastasiabryz-0009). HeliosSoftware/hfs#2594, open, would make this
+    // a 200 that drops `name` from the query and the self link and reports
+    // it, under lenient only (ADR-aacruzgon-0106). This row changes once both
+    // #2594 and Cassandra's `serves_search_param` override (Step 7 phase 4)
+    // are in, since Cassandra keeps the hook's default `true` until then.
+    let lenient = rest
+        .send(
+            rest.client
+                .get(rest.url("Patient?name=smith"))
+                .header("Prefer", "handling=lenient"),
+        )
+        .await;
+    spec("S6.1-lenient-string", 400, lenient.code(), hfs);
+    spec("S6.1-lenient-string-issue", "invalid", lenient.issue(), hfs);
+    spec(
+        "S6.1-lenient-string-details",
+        "unsupported search parameter type: string",
+        lenient.details_containing("unsupported search parameter type: string"),
+        hfs,
+    );
+
+    // Over the candidate cap: 422 `TooManyResults`, issue `processing`, never
+    // a partial page (`coverage.md`, "candidate cap exceeded"; G27). The cap is
+    // 100,000 distinct candidates point-read (ADR-anastasiabryz-0002), and
+    // every distinct `_id` value counts against it, so 100,001 absent ids
+    // exceed it. Since #143's `a8272fb49`, an `_id` list over the cap is
+    // refused before any read, so this row pins that early refusal, with the
+    // budget's message. The budget itself is tested at backend level
+    // (`past_the_cap_a_search_or_count_is_too_many_results`, `search.rs`).
+    // They go as a `POST _search` form body (about 0.69 MB), which no URL holds.
+    let over_cap = (0..100_001)
+        .map(|i| format!("x{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let too_many = rest
+        .send(
+            rest.client
+                .post(rest.url("Patient/_search"))
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(format!("_id={over_cap}")),
+        )
+        .await;
+    spec("S6.1-over-the-cap", 422, too_many.code(), hfs);
+    spec(
+        "S6.1-over-the-cap-issue",
+        "processing",
+        too_many.issue(),
+        hfs,
+    );
+    // REST puts the message in `issue[0].details.text`; it names the cap, so
+    // the 422 is the cap's and not another refusal's.
+    spec(
+        "S6.1-over-the-cap-details",
+        "Search returned 100001 results, maximum is 100000",
+        too_many.body["issue"][0]["details"]["text"]
+            .as_str()
+            .unwrap_or("-"),
+        hfs,
+    );
+}
+
+/// A body's `resourceType` and `type`, as `"Bundle searchset"` for a search
+/// result, so a 200 that is not a searchset fails its row.
+fn searchset(answer: &Answer) -> String {
+    format!(
+        "{} {}",
+        answer.body["resourceType"].as_str().unwrap_or("-"),
+        answer.body["type"].as_str().unwrap_or("-")
+    )
+}
+
+/// One printed, then asserted, spec check. The line is read back by
+/// `.github/scripts/ci-report.py`'s `PAIR` regex, which takes a bare value
+/// only up to whitespace, `"` or `]`, so `spec_value` quotes the values that
+/// need it.
 fn spec(row: &str, expected: impl std::fmt::Display, got: impl std::fmt::Display, hfs: &Hfs) {
     let (expected, got) = (expected.to_string(), got.to_string());
-    println!("[spec row={row} expected={expected} got={got}]");
+    println!(
+        "[spec row={row} expected={} got={}]",
+        spec_value(&expected),
+        spec_value(&got)
+    );
     assert_eq!(
         got,
         expected,
         "spec row {row}; hfs output:\n{}",
         hfs.output()
     );
+}
+
+/// A `[spec …]` value as `ci-report.py` reads it whole: JSON-quoted when it
+/// is empty or holds whitespace or `]`, bare otherwise. A bare `"` is left
+/// alone, so a weak ETag stays `W/"1"`, as the parser's own test pins it.
+fn spec_value(value: &str) -> String {
+    if value.is_empty() || value.contains(|c: char| c.is_whitespace() || c == ']') {
+        serde_json::Value::from(value).to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 /// A response's status, headers and body, read once.
@@ -563,6 +992,19 @@ impl Answer {
             .get(&name)
             .map(|v| v.to_str().expect("an ASCII header").to_owned())
             .unwrap_or_else(|| "-".to_owned())
+    }
+
+    /// `fragment` when the first issue's `details.text` contains it, and
+    /// otherwise the whole text (or `-`), so a mismatch prints what came back.
+    fn details_containing(&self, fragment: &str) -> String {
+        let text = self.body["issue"][0]["details"]["text"]
+            .as_str()
+            .unwrap_or("-");
+        if text.contains(fragment) {
+            fragment.to_owned()
+        } else {
+            text.to_owned()
+        }
     }
 
     /// The first issue's `code` of an OperationOutcome body, or `-`.

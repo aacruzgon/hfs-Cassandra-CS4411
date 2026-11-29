@@ -60,6 +60,35 @@ mod create_read;
 #[path = "cassandra/search_date.rs"]
 mod search_date;
 
+/// 6d (#129): upstream's `tests/search/pagination_tests.rs` as an adapted
+/// copy, and its parity test.
+#[path = "cassandra/search_paging.rs"]
+mod search_paging;
+
+/// Step 6 (#128): `total_mode_suite.rs`, the shared suite, and its wrapper
+/// in `search_suites.rs` (the exit criterion). The suite calls
+/// `FhirVersion::default()`, which needs R4.
+#[cfg(feature = "R4")]
+#[path = "search/total_mode_suite.rs"]
+mod total_mode_suite;
+
+#[path = "cassandra/search_suites.rs"]
+mod search_suites;
+
+/// Step 6 (#128): the token and URI cases of `empty_value_suite.rs` as a
+/// copy, with date cases of our own, and its parity test.
+#[path = "cassandra/search_empty_values.rs"]
+mod search_empty_values;
+
+/// Step 6, row 6.4 (#128): `large_id_set_suite.rs` up to its `:not` block,
+/// as a copy, and its parity test.
+#[path = "cassandra/search_large_id_set.rs"]
+mod search_large_id_set;
+
+/// Step 6 (#128): `coverage.md` section 5's rows C2, C7 and C11.
+#[path = "cassandra/search_coverage_rows.rs"]
+mod search_coverage_rows;
+
 /// Roadmap row 6.5: grouped tenant counts and live-resource discovery.
 #[path = "cassandra/tenant_discovery.rs"]
 mod tenant_discovery;

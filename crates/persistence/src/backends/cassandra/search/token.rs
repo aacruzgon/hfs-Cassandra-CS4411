@@ -19,8 +19,16 @@
 //! The shared parser has already split the comma list and unescaped `\,`
 //! and `\\` (`split_unescaped_commas`), leaving `\|` and `\$` for the
 //! backend. A value is split on its first `|` not written `\|`, and `\|` and
-//! `\$` are unescaped in both halves. No other backslash is touched, so
-//! nothing the shared parser unescaped is unescaped twice.
+//! `\$` are unescaped in both halves. No other backslash is touched.
+//!
+//! **Known limitation** (ADR-anastasiabryz-0013): #escaping says `\` "also
+//! must be used to prepend itself", but the shared parser has already turned
+//! `\\` into `\`. So a raw `\\|` or `\\$` reaches `split_value` as `\|` or
+//! `\$` and is read as an escaped `|` or `$`: raw `sys\\|code` is the code
+//! `sys|code`, not system `sys\` and code `code`. The information is gone by
+//! then, so the fix belongs upstream, in `split_unescaped_commas`; the shared
+//! quantity parser has the same ambiguity (`numeric_value.rs`,
+//! `split_unescaped`).
 //!
 //! **System, code and parameter go through [`index_text`] once**, as the
 //! write path maps fresh extractions (ADR-aacruzgon-0079), so a value over
@@ -124,7 +132,9 @@ impl TokenForm {
 /// Splits `value` on its first `|` not written `\|`, into the system (`None`
 /// with no such `|`) and the code, unescaping `\|` and `\$` in both
 /// (search.html#escaping). Every other backslash stays as written: the
-/// shared parser has already unescaped `\\` and `\,`. A later unescaped `|`
+/// shared parser has already unescaped `\\` and `\,`. That also means a raw
+/// `\\|` or `\\$` arrives here as `\|` or `\$` and is read as an escaped `|`
+/// or `$`, the known limitation in the module doc. A later unescaped `|`
 /// stays in the code.
 fn split_value(value: &str) -> (Option<String>, String) {
     let mut system = None;
@@ -419,6 +429,15 @@ impl ParamPlan for TokenPlan {
         .boxed()
     }
 
+    /// Point-reads each partition at `last_updated = ? AND id = ?` and is true
+    /// at the first row with a version tag; a row without one is recorded as
+    /// undecodable. It checks only that a tag is there, not that it is R1's.
+    /// That is enough because the framework passes R1's `last_updated`
+    /// (`search.rs:1481`), and a resource's `last_updated` strictly increases
+    /// per version (ADR-aacruzgon-0016; `backend.rs:73`, `:106-107`), so a
+    /// row there was written by R1's version and carries its tag, unless it
+    /// was planted or is corrupt. Comparing the tag with R1's `version_id` would
+    /// need #128's `ParamPlan::contains` to take it.
     async fn contains(
         &self,
         ctx: &ReadCtx<'_>,
@@ -797,8 +816,7 @@ mod tests {
     }
 
     /// The shared parser already turned `\\` into `\` and `\,` into `,`: a
-    /// backslash before anything but `|` or `$` stays, so nothing is
-    /// unescaped twice.
+    /// backslash before anything but `|` or `$` stays as written.
     #[test]
     fn other_backslashes_stay_as_written() {
         for value in [r"a\b", r"a\,b", r"a\\b", "a\\"] {
@@ -815,6 +833,43 @@ mod tests {
                 code: "a\\".into()
             }
         );
+    }
+
+    /// Known limitation (ADR-anastasiabryz-0013). The raw value goes through
+    /// the shared parser first, as a query does. It turns `\\` into `\`, so a
+    /// raw `\\|` or `\\$` reads as an escaped `|` or `$`. #escaping says raw
+    /// `sys\\|code` is system `sys\` and code `code`, and raw `a\\$b` is the
+    /// code `a\$b`. This pins today's answer until `split_unescaped_commas`
+    /// keeps `\\` for the backend; the other four cases come out right.
+    #[test]
+    fn a_doubled_backslash_before_a_pipe_reads_as_an_escaped_pipe() {
+        let parse = |raw: &str| {
+            let values = crate::search::value_parser::split_unescaped_commas(raw);
+            assert_eq!(values.len(), 1, "{raw:?}");
+            TokenForm::parse(&values[0])
+        };
+        assert_eq!(
+            parse(r"sys\\|code"),
+            TokenForm::Code {
+                code: "sys|code".into()
+            }
+        );
+        assert_eq!(parse(r"a\\$b"), TokenForm::Code { code: "a$b".into() });
+        assert_eq!(
+            parse(r"a\\\|b"),
+            TokenForm::Code {
+                code: r"a\|b".into()
+            }
+        );
+        assert_eq!(parse(r"x\\"), TokenForm::Code { code: r"x\".into() });
+        assert_eq!(
+            parse(r"s\|x|c"),
+            TokenForm::SystemCode {
+                system: "s|x".into(),
+                code: "c".into()
+            }
+        );
+        assert_eq!(parse(r"a\$b"), TokenForm::Code { code: "a$b".into() });
     }
 
     // ── partitions (the prototype's) ───────────────────────────────────
@@ -1809,5 +1864,96 @@ mod node_tests {
             .await
             .unwrap();
         assert_eq!(ids(&page), set(&[&long_patient]));
+    }
+
+    /// The merge collapses rows on `(last_updated, id)`, not on `id` alone. A
+    /// stale v1 row of a resource, planted back at v1's `last_updated`, is
+    /// its own candidate after the live v2 one, so the tag check drops it
+    /// and repair gets its own key, and isn't folded into v2's candidate
+    /// under v2's `last_updated` (ADR-anastasiabryz-0014).
+    #[tokio::test]
+    async fn a_stale_row_of_the_same_resource_is_its_own_candidate() {
+        let Some(backend) = backend().await else {
+            return;
+        };
+        let tenant = tenant("test-planted-token-stale-same-id");
+        let tid = tenant.tenant_id().as_str().to_string();
+        let v1 = backend
+            .create(
+                &tenant,
+                "Observation",
+                observation(&[(Some(LOINC), "n4-1")]),
+                test_fhir_version(),
+            )
+            .await
+            .unwrap();
+        let id = v1.id().to_string();
+        let r1v1 = backend
+            .read_resource_row(&tid, "Observation", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut body = observation(&[(Some(LOINC), "n4-1")]);
+        body["id"] = json!(id);
+        body["status"] = json!("amended");
+        backend.update(&tenant, &v1, body).await.unwrap();
+        let r1v2 = backend
+            .read_resource_row(&tid, "Observation", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r1v2.last_updated > r1v1.last_updated);
+        backend
+            .session
+            .execute(
+                "INSERT INTO token_code_index (tenant_id, resource_type, param, code, \
+                 last_updated, id, system, version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    tid.as_str().into(),
+                    "Observation".into(),
+                    "code".into(),
+                    "n4-1".into(),
+                    r1v1.last_updated.into(),
+                    id.as_str().into(),
+                    LOINC.into(),
+                    r1v1.version_id.into(),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .unwrap();
+        let budget = CandidateBudget::new(100);
+        let undecodable = Undecodable::default();
+        let first = Position::First(paging::Order::Default);
+        for batch_rows in [100, 1] {
+            let ctx = read_ctx(
+                &backend,
+                &tenant,
+                "Observation",
+                &budget,
+                &undecodable,
+                batch_rows,
+            );
+            let candidates = collect(plan("code", &["n4-1"]).as_ref(), &ctx, &first).await;
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(|c| (c.order.at, c.id.clone()))
+                    .collect::<Vec<_>>(),
+                [
+                    (r1v2.last_updated, id.clone()),
+                    (r1v1.last_updated, id.clone())
+                ],
+                "batch {batch_rows}: one candidate per (last_updated, id)"
+            );
+            for (candidate, tag) in candidates.iter().zip([r1v2.version_id, r1v1.version_id]) {
+                assert!(!candidate.rows.is_empty(), "{candidate:?}");
+                for row in &candidate.rows {
+                    assert_eq!(row.last_updated, Some(candidate.order.at), "{candidate:?}");
+                    assert_eq!(row.version_id, tag, "{candidate:?}");
+                }
+            }
+        }
     }
 }

@@ -47,3 +47,5 @@
     - **A correction to ADR-anastasiabryz-0001**, which this log keeps append-only. Its line 24 says the interface PR has "one compile-only unit test". It has six: the trait check, the driver ranks, the budget and the stubs in `search.rs`, and two cursor tests in `paging.rs`. Alan pointed this out on #133 (2026-11-28, 18:05 UTC).
 - **AI involvement:** Claude Code (Claude Opus 5.5) built and ran the load and paging scripts and drafted this entry; nothing was measured on a CI runner. Reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
 - **Links:** #129 (its exit criterion and ADR topics); #128; `development-roadmap.md:9`, `:519`; `docs/Cassandra/datasets/` (`ndjson_to_batches.py`, `SHA256SUMS`); release `benchmark-datasets-2026-11-09`; ADR-anastasiabryz-0001 (corrected), 0004, 0006; Alan's comment on #133 (2026-11-28); walkthrough G21; `.github/workflows/benchmark-datasets.yml` (the model).
+
+*Update (2026-11-29): the script moved to .github/scripts/cassandra-paging-100k/paging_100k.py at Alan's request (7251896723).*

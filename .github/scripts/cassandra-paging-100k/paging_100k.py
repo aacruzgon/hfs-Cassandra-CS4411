@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Load a dataset into hfs on Cassandra, then page through it by `next` links.
 
-    python3 docs/Cassandra/runs/paging_100k.py \
+    python3 .github/scripts/cassandra-paging-100k/paging_100k.py \
         --base http://127.0.0.1:8080 \
         --dataset patient-observation-100000.ndjson \
         --batches /tmp/batches \
@@ -12,11 +12,14 @@
 This is the paging half of #129's exit criterion: "paging through all 100,000
 benchmark resources, with no writes during the run, yields exactly 100,000
 distinct ids" (`docs/Cassandra/development-roadmap.md`, 6d). ADR-
-anastasiabryz-0008 makes it a report-only CI job started by hand.
+anastasiabryz-0008 makes it a report-only CI job started by hand,
+`.github/workflows/cassandra-paging-100k.yml`, and the script lives with that
+job, as the other report-only jobs' scripts do (`.github/scripts/<job>/`).
 
 The run has four steps:
 
-1. Load. It posts each batch Bundle that `ndjson_to_batches.py` wrote to
+1. Load. It posts each batch Bundle that
+   `docs/Cassandra/datasets/ndjson_to_batches.py` wrote to
    `POST /`, and checks every `entry[].response.status` (a batch answers 200
    even when entries fail).
 2. Check that nothing is left to write. It counts `pending_index_writes`

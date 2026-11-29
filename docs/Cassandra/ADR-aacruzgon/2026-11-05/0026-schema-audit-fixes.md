@@ -1,7 +1,7 @@
 # ADR-aacruzgon-0026: Schema audit fixes: compartment and FHIR-version residuals, a 2 KiB limit on indexed values, `write_id` on version rows, and intersected `_id` parameters
 
 - **Date:** 2026-11-05
-- **Status:** accepted; G35's refusal is replaced by hashing in ADR-aacruzgon-0079; the compartment rule's attribution superseded by [ADR-aacruzgon-0105](../2026-11-28/0105-2501-fixed-upstream-and-compartment-rule.md) (it is MongoDB's rule; SQLite also matches absolute URLs)
+- **Status:** accepted; G35's refusal is replaced by hashing in ADR-aacruzgon-0079; the compartment rule's attribution superseded by [ADR-aacruzgon-0105](../2026-11-28/0105-2501-fixed-upstream-and-compartment-rule.md) (it is MongoDB's rule; SQLite also matches absolute URLs); the compartment cap narrowed by [ADR-aacruzgon-0108](../2026-11-29/0108-total-past-cap-serves-page.md) (a `_total` count past it serves the page without `Bundle.total`)
 - **Context:**
     - **Why an audit.** Before the team records its sign-off on the schema (roadmap row 1.4), Alan asked for an independent review of `schema.cql`, the walkthrough, the coverage table and the design, against the code at `main` after the upstream sync (PR #28) and PR #32. A defect found now costs an edit; after Step 2 it costs a data migration.
     - **What the audit found that needed a decision.** Five gaps, each with workable alternatives:

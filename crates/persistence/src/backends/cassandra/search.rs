@@ -119,10 +119,15 @@ pub(crate) struct LoadedResource {
 /// fixed order (walkthrough 5.8, ADR-aacruzgon-0027), most specific first.
 /// The planner takes the lowest across the whole query; ties go by query
 /// order.
-#[allow(dead_code)] // The modules' plans (#130, #131) return the token and URI ranks.
+// Outside tests only `DateOnly` is built. The token and URI plans (#130,
+// #131) will return `SystemCode`, `IdentityUri`, `Shared` and `SystemOnly`.
+// `Id` and `LastUpdated` stay unbuilt: they record C5's order, and the
+// planner serves `_id` and `_lastUpdated` itself (`planner::choose`).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Drive {
-    /// The framework's own `_id` plan (walkthrough 5.4).
+    /// `_id`'s place in C5's order (walkthrough 5.4). No plan returns it:
+    /// the planner drives `_id` itself (`Driver::Ids`).
     Id,
     /// Token `system|code` and `|code`.
     SystemCode,
@@ -132,8 +137,9 @@ pub(crate) enum Drive {
     Shared,
     /// Token `system|`.
     SystemOnly,
-    /// The framework's `_lastUpdated` plan (5.5): drives only when nothing
-    /// above is present.
+    /// `_lastUpdated`'s place in C5's order (5.5): it drives only when
+    /// nothing above is present. No plan returns it: the planner scans by
+    /// type for it itself (`Driver::TypeScan`).
     LastUpdated,
     /// Date: drives only when every parameter is a date (G20); otherwise it
     /// is a residual.
@@ -472,11 +478,13 @@ fn pagination() -> Vec<PaginationCapability> {
 impl SearchProvider for CassandraBackend {
     /// From the declared [`BackendCapability::BasicSearch`], as S3 answers
     /// (#514): one declaration, which `/metadata` reads. Cassandra does not
-    /// declare it while `search` refuses everything, so `/metadata` lists no
-    /// `search-type`, `searchParam`, `searchInclude` or `searchRevInclude`.
-    /// Step 6's last commit declares it, which turns this `true`, and
-    /// overrides `serves_search_param` with [`SUPPORTED_PARAM_TYPES`]
-    /// (roadmap Step 7, row 7.2).
+    /// declare it until Step 6's last commit (Step 7's phase 4,
+    /// ADR-aacruzgon-0085, 0104), though `search` already serves `_id`,
+    /// `_lastUpdated`, the unfiltered search and date. Until then `/metadata`
+    /// lists no `search-type`, `searchParam`, `searchInclude` or
+    /// `searchRevInclude`. That commit turns this `true`, and overrides
+    /// `serves_search_param` with [`SUPPORTED_PARAM_TYPES`] (roadmap Step 7,
+    /// row 7.2).
     ///
     /// [`BackendCapability::BasicSearch`]: crate::core::BackendCapability::BasicSearch
     fn supports_search(&self) -> bool {

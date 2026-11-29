@@ -14,9 +14,8 @@
 //! No test here gates on `BasicSearch`, `DateSearch` or `CursorPagination`,
 //! which Step 6's last commit declares (ADR-aacruzgon-0104).
 //!
-//! **Not compiled in CI yet:** `tests/cassandra_tests.rs` (Sara's file) has no
-//! `#[path] mod` line for this file or for the suites it calls, which has been
-//! asked of her, so CI neither builds nor runs it until then.
+//! `tests/cassandra_tests.rs` includes this file and `total_mode_suite.rs` by
+//! `#[path]`, so CI's `Cassandra schema (single node)` job runs them.
 
 #![cfg(feature = "R4")]
 

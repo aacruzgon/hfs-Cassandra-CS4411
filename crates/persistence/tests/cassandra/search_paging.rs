@@ -27,12 +27,11 @@
 //!   only inside `if let Some(total)`, and Cassandra leaves `total` unset
 //!   unless `_total` asks for one, as search.html#total allows, so it
 //!   passes whatever the count. Totals are tested by the framework's own
-//!   tests, and will be by the copy of `total_mode_suite.rs` that Step 6's
-//!   exit criterion asks for.
+//!   tests, and by `total_mode_suite.rs` through `search_suites.rs` (Step 6's
+//!   exit criterion).
 //!
-//! **Not compiled in CI yet:** `tests/cassandra_tests.rs` (Sara's file) has
-//! no `#[path] mod` line for this file, which has been asked of her, so CI
-//! neither builds nor runs it until then.
+//! `tests/cassandra_tests.rs` includes this file by `#[path]`, so CI's
+//! `Cassandra schema (single node)` job runs it.
 //!
 //! [`parity`] reads `tests/search/pagination_tests.rs` when it runs, so an
 //! upstream sync that adds, renames or removes a test there, or changes the

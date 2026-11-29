@@ -28,8 +28,8 @@
 //! The HTTP status of each, as a client sees it, is pinned through REST in
 //! `cassandra_milestone_a.rs` (Alan's file; #133, 2026-11-27).
 //!
-//! **Not compiled in CI yet:** `tests/cassandra_tests.rs` (Sara's file) has no
-//! `#[path] mod` line for this file, which has been asked of her.
+//! `tests/cassandra_tests.rs` includes this file by `#[path]`, so CI's
+//! `Cassandra schema (single node)` job runs it.
 
 use std::collections::BTreeSet;
 

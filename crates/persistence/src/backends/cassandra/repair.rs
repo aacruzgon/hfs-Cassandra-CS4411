@@ -106,9 +106,10 @@
 //!   they are, never through `index_text` again. Send a row the search
 //!   cannot decode, or one [`StaleIndexRow::new`] refuses, to
 //!   [`RepairContext::skip_undecodable`].
-//! - Remove both `allow(dead_code)`s when the search calls this module: the
-//!   inner attribute below, and the one on `impl RepairCounters` in
-//!   `stats.rs`.
+//! - The search calls this module, so the `allow(dead_code)` on
+//!   `impl RepairCounters` in `stats.rs` is gone. Remove the inner attribute
+//!   below once `StaleIndexRow::key` and `version_id`, `Admitted.rows`,
+//!   `repair_index` and the test-only `run_is_send` are used.
 
 #![allow(dead_code)] // Step 6's search calls it; until then only its tests do (RV6). Step 6 removes this.
 

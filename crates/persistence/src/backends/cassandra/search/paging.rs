@@ -30,7 +30,6 @@ use crate::error::{BackendError, SearchError, StorageResult};
 use crate::types::{CursorDirection, CursorValue, PageCursor};
 
 /// The order a search's candidates stream in, which the plan decides.
-#[allow(dead_code)] // 6b's date plans (#132) return the date orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Order {
     /// `(last_updated DESC, id DESC)`, on every table but the two date tables

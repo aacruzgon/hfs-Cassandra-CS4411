@@ -12,7 +12,7 @@
     - `index_text` is applied once, to the parsed parts (`TokenPartition::new`, `:201`), as the write path stores them (`C/index_keys.rs:447-487`).
 - **Alternatives considered:**
     - **Split on the first `|` with no unescaping, as the other three backends do.** Lost: `system\|x|code` would read system `system\` and code `x|code`, against #escaping and `:238`.
-    - **Unescape every backslash.** Lost: REST has already unescaped `\\` and `\,`, so a second pass would change values the client escaped on purpose.
+    - **Unescape every backslash.** Lost: the shared parser has already unescaped `\\` and `\,`, so a second pass would change values the client escaped on purpose.
 - **Consequences:**
     - `system\|x|code` reads system `system|x`. Tests: `an_escaped_pipe_is_part_of_the_value` (`:759`), `an_escaped_dollar_is_unescaped` (`:791`), `other_backslashes_stay_as_written` (`:801`). Mutation M1 (no unescape) fails the first.
     - Cassandra and the other backends answer an escaped `|` differently. That is a Step 8 parity row: either they change upstream, or Cassandra's row is a documented difference. `cassandra-discussion.md:145` should then say "follow MongoDB's split, after unescaping"; that doc is Alan's, so it's raised on the PR.

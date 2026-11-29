@@ -22,5 +22,5 @@
 - **Consequences:**
     - Roadmap item 1.4 has two of five sign-offs: Alan's and mine. Diya's, Sam's and Sara's are still to record, against `67f9e0532`.
     - The status lines that list who has signed are updated in this PR: roadmap row 1.4, `schema.cql`'s header comment, `schema/README.md`'s status line and `schema/walkthrough.md`'s status line.
-- **AI involvement:** Claude Code (Claude Opus 5.5) drafted this entry, and checked that the tables are unchanged since `67f9e0532` (a diff of the non-comment lines) and that `main`'s schema check passes; I reviewed the schema and accepted it. Reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
+- **AI involvement:** Claude Code (Claude Opus 5.5) drafted this entry, and checked that the tables are unchanged since `67f9e0532` (a diff of the non-comment lines) and that `main`'s schema check passes; I reviewed the schema and accepted it, and changed nothing in the draft. Reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
 - **Links:** PR #33 (merge commit `67f9e0532`); ADR-aacruzgon-0028; `docs/Cassandra/schema/`; roadmap Step 1, items 1.1 to 1.4; #128, #129.

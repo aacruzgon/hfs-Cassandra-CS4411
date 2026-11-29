@@ -859,7 +859,9 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     // under lenient, so this departs from a SHOULD (`coverage.md` section 6;
     // ADR-anastasiabryz-0009). HeliosSoftware/hfs#2594, open, would make this
     // a 200 that drops `name` from the query and the self link and reports
-    // it; this row then changes with it.
+    // it, under lenient only (ADR-aacruzgon-0106). This row changes once both
+    // #2594 and Cassandra's `serves_search_param` override (Step 7 phase 4)
+    // are in, since Cassandra keeps the hook's default `true` until then.
     let lenient = rest
         .send(
             rest.client

@@ -564,10 +564,11 @@ async fn step3_crud_through_rest() {
 /// (`docs/Cassandra/schema/coverage.md`, section 6; #128). Several of these
 /// are refused by REST before the backend runs: an invalid date and an empty
 /// value (`InvalidParameter`, from the shared gates REST runs first, which
-/// the backend's step 1 repeats when called directly), `:exact` on a token
-/// (REST's `validate_modifier`), `:in` without a terminology server, `_query`
-/// and `Prefer: handling=strict`. The rest are refused by the backend's
-/// validation, in its order. The served
+/// the backend's step 1 repeats when called directly), a composite value
+/// with the wrong number of parts (`S6.1-composite-parts`, REST's composite
+/// gate), `:exact` on a token (REST's `validate_modifier`), `:in` without a
+/// terminology server, `_query` and `Prefer: handling=strict`. The rest are
+/// refused by the backend's validation, in its order. The served
 /// controls show that a query Cassandra can serve answers 200. Past
 /// validation, a cursor the backend did not mint is 400 (#129), and a search
 /// over the candidate cap is 422 (G27).
@@ -883,7 +884,9 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     // under lenient, so this departs from a SHOULD (`coverage.md` section 6;
     // ADR-anastasiabryz-0009). HeliosSoftware/hfs#2594, open, would make this
     // a 200 that drops `name` from the query and the self link and reports
-    // it; this row then changes with it.
+    // it, under lenient only (ADR-aacruzgon-0106). This row changes once both
+    // #2594 and Cassandra's `serves_search_param` override (Step 7 phase 4)
+    // are in, since Cassandra keeps the hook's default `true` until then.
     let lenient = rest
         .send(
             rest.client
@@ -903,7 +906,11 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     // Over the candidate cap: 422 `TooManyResults`, issue `processing`, never
     // a partial page (`coverage.md`, "candidate cap exceeded"; G27). The cap is
     // 100,000 distinct candidates point-read (ADR-anastasiabryz-0002), and
-    // every `_id` value is one point read, so 100,001 absent ids exceed it.
+    // every distinct `_id` value counts against it, so 100,001 absent ids
+    // exceed it. Since #143's `a8272fb49`, an `_id` list over the cap is
+    // refused before any read, so this row pins that early refusal, with the
+    // budget's message. The budget itself is tested at backend level
+    // (`past_the_cap_a_search_or_count_is_too_many_results`, `search.rs`).
     // They go as a `POST _search` form body (about 0.69 MB), which no URL holds.
     let over_cap = (0..100_001)
         .map(|i| format!("x{i}"))
@@ -1305,16 +1312,34 @@ fn searchset(answer: &Answer) -> String {
     )
 }
 
-/// One printed, then asserted, spec check.
+/// One printed, then asserted, spec check. The line is read back by
+/// `.github/scripts/ci-report.py`'s `PAIR` regex, which takes a bare value
+/// only up to whitespace, `"` or `]`, so `spec_value` quotes the values that
+/// need it.
 fn spec(row: &str, expected: impl std::fmt::Display, got: impl std::fmt::Display, hfs: &Hfs) {
     let (expected, got) = (expected.to_string(), got.to_string());
-    println!("[spec row={row} expected={expected} got={got}]");
+    println!(
+        "[spec row={row} expected={} got={}]",
+        spec_value(&expected),
+        spec_value(&got)
+    );
     assert_eq!(
         got,
         expected,
         "spec row {row}; hfs output:\n{}",
         hfs.output()
     );
+}
+
+/// A `[spec …]` value as `ci-report.py` reads it whole: JSON-quoted when it
+/// is empty or holds whitespace or `]`, bare otherwise. A bare `"` is left
+/// alone, so a weak ETag stays `W/"1"`, as the parser's own test pins it.
+fn spec_value(value: &str) -> String {
+    if value.is_empty() || value.contains(|c: char| c.is_whitespace() || c == ']') {
+        serde_json::Value::from(value).to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 /// A response's status, headers and body, read once.

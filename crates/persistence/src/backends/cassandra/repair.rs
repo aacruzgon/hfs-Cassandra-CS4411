@@ -321,13 +321,20 @@ impl RepairPlan {
         row: &'a ResourceRow,
         type_rows_at: &[DateTime<Utc>],
     ) -> IndexDelta<'a> {
+        use std::collections::HashSet;
+
         let mut previous: Vec<IndexRow<'a>> = self
             .previous
             .iter()
             .map(|(key, last_updated)| (key, *last_updated))
             .collect();
+        let mut type_rows: HashSet<DateTime<Utc>> = previous
+            .iter()
+            .filter(|(key, _)| matches!(key, IndexKey::ResourcesByType))
+            .map(|(_, at)| *at)
+            .collect();
         for at in type_rows_at {
-            if !previous.contains(&(&RESOURCES_BY_TYPE, *at)) {
+            if type_rows.insert(*at) {
                 previous.push((&RESOURCES_BY_TYPE, *at));
             }
         }
@@ -400,13 +407,16 @@ fn decode_current(row: &ResourceRow) -> Result<Vec<IndexKey>, SkipReason> {
 }
 
 fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) -> RepairPlan {
+    use std::collections::HashSet;
+
     let full = current.len() <= MAX_FULL_REPAIR_KEYS;
     let next = if full {
         current
     } else {
+        let below_keys: HashSet<&IndexKey> = below.iter().map(|s| &s.key).collect();
         current
             .into_iter()
-            .filter(|key| below.iter().any(|s| s.key == *key))
+            .filter(|key| below_keys.contains(key))
             .collect()
     };
     let mut previous: Vec<(IndexKey, DateTime<Utc>)> = below
@@ -424,10 +434,14 @@ fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) 
     // `index_delta` upserts only (IW7). A partial plan writes no type row it
     // did not find, so it leaves the type rows as they are.
     if full {
+        let mut type_rows: HashSet<DateTime<Utc>> = previous
+            .iter()
+            .filter(|(key, _)| matches!(key, IndexKey::ResourcesByType))
+            .map(|(_, at)| *at)
+            .collect();
         for at in below.iter().filter_map(|s| s.last_updated) {
-            let type_row = (IndexKey::ResourcesByType, at);
-            if !previous.contains(&type_row) {
-                previous.push(type_row);
+            if type_rows.insert(at) {
+                previous.push((IndexKey::ResourcesByType, at));
             }
         }
     }
@@ -441,7 +455,7 @@ fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) 
     // `last_updated` already names its version's type row.
     let (reads_from, type_row_versions) = if full {
         let reads_from = r1_version.saturating_sub(MAX_TYPE_ROW_VERSIONS).max(1);
-        let named: Vec<i32> = below
+        let named: HashSet<i32> = below
             .iter()
             .filter(|s| s.last_updated.is_some())
             .map(|s| s.version_id)

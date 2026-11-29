@@ -20,7 +20,7 @@
 //! and `\\` (`split_unescaped_commas`), leaving `\|` and `\$` for the
 //! backend. A value is split on its first `|` not written `\|`, and `\|` and
 //! `\$` are unescaped in both halves. No other backslash is touched, so
-//! nothing REST unescaped is unescaped twice.
+//! nothing the shared parser unescaped is unescaped twice.
 //!
 //! **System, code and parameter go through [`index_text`] once**, as the
 //! write path maps fresh extractions (ADR-aacruzgon-0079), so a value over
@@ -796,8 +796,9 @@ mod tests {
         );
     }
 
-    /// REST already turned `\\` into `\` and `\,` into `,`: a backslash
-    /// before anything but `|` or `$` stays, so nothing is unescaped twice.
+    /// The shared parser already turned `\\` into `\` and `\,` into `,`: a
+    /// backslash before anything but `|` or `$` stays, so nothing is
+    /// unescaped twice.
     #[test]
     fn other_backslashes_stay_as_written() {
         for value in [r"a\b", r"a\,b", r"a\\b", "a\\"] {

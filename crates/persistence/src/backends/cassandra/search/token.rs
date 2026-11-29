@@ -76,7 +76,7 @@ pub(crate) fn compile(
     _ctx: &CompileCtx<'_>,
 ) -> StorageResult<Box<dyn ParamPlan>> {
     if param.param_type != SearchParamType::Token {
-        return Err(unsupported("token search (#130)"));
+        return Err(unsupported("a non-token parameter in token search"));
     }
     if param.values.is_empty() || has_empty_value(param) {
         return Err(SearchError::EmptyValue {

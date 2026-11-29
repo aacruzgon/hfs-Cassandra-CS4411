@@ -429,6 +429,15 @@ impl ParamPlan for TokenPlan {
         .boxed()
     }
 
+    /// Point-reads each partition at `last_updated = ? AND id = ?` and is true
+    /// at the first row with a version tag; a row without one is recorded as
+    /// undecodable. It checks only that a tag is there, not that it is R1's.
+    /// That is enough because the framework passes R1's `last_updated`
+    /// (`search.rs:1481`), and a resource's `last_updated` strictly increases
+    /// per version (ADR-aacruzgon-0016; `backend.rs:73`, `:106-107`), so a
+    /// row there was written by R1's version and carries its tag, unless it
+    /// was planted or is corrupt. Comparing the tag with R1's `version_id` would
+    /// need #128's `ParamPlan::contains` to take it.
     async fn contains(
         &self,
         ctx: &ReadCtx<'_>,

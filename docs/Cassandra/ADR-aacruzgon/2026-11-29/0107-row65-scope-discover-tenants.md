@@ -1,0 +1,35 @@
+# ADR-aacruzgon-0107: Row 6.5 is Diya's, and its scope is `count_by_tenant` plus `discover_tenants` in the Cassandra backend; `GET /admin/tenants` stays 501 (amends ADR-aacruzgon-0060 decision 3)
+
+- **Date:** 2026-11-29
+- **Status:** accepted (Alan confirmed the entry on 2026-11-29)
+- **Context:**
+    - **The question.** Diya (`diya-patel83`) asked on #127 (comment 7249635753) to take roadmap row 6.5. She asked whether its scope is the Cassandra `count_by_tenant` override plus backend tests, or also wiring for the Tenants UI and `GET /admin/tenants`. The row had no owner (X), and #127 left it for the group to assign.
+    - **What the row and ADR-0060 say.** Row 6.5 (`development-roadmap.md:104`) is "a `count_by_tenant` override for the Tenants UI and `/admin/tenants`, from ADR-aacruzgon-0041's partition-key scan". ADR-aacruzgon-0060 decision 3 ends: "A `count_by_tenant` override, for the Tenants UI and `/admin/tenants`, stays a row 6.5 item." Both were written in `a3aa7c988`, after upstream #1913 had already reached the fork.
+    - **What the code does** (on `main` `3c680b5ba`, checked by two independent workers through a real `hfs` on a Cassandra 5.0.9 node, with SQLite as the control):
+        - Since upstream #1913, `GET /admin/tenants`, `GET /console/metrics/tenants` and the Tenants UI read `discover_tenants`, not `count_by_tenant`. SQLite, PostgreSQL and MongoDB build `discover_tenants` from their own `count_by_tenant` (`sqlite/storage.rs:1322-1332`). A throwaway Cassandra override of `count_by_tenant` alone was never called by any response; the only caller left is a test (`tenant_existence_suite.rs:47`).
+        - With `discover_tenants` overridden too (a throwaway build), the console endpoint and the Tenants UI list each tenant with its live count, with no REST, UI or `main.rs` change.
+        - `GET /admin/tenants` answers 501 on the base and on both throwaway builds: its handler refuses a backend without a tenant registry before it reads data (`crates/rest/src/handlers/admin_tenants.rs:167`), and Cassandra has none by design (`cassandra-discussion.md:427`).
+        - ADR-0041's partition-key scan gives keys, not counts. `SELECT tenant_id, resource_type, COUNT(*) FROM resources_by_type GROUP BY tenant_id, resource_type` runs on 5.0.9 without `ALLOW FILTERING` (`GROUP BY tenant_id` alone is refused).
+- **Decision:**
+    - **Diya owns row 6.5.**
+    - **Its scope** is two methods in the Cassandra backend, `count_by_tenant` and `discover_tenants` (with `CountBasis::LiveResources`), and their tests. No REST, UI or `main.rs` wiring. The design choices (query, budget, error behaviour) are hers, recorded in her own log.
+    - **`GET /admin/tenants` stays 501** on Cassandra. Making it answer would need a tenant registry (a schema change the design rejects) or a change to upstream's generic handler; neither is part of this project's Step 6.
+    - **It amends ADR-aacruzgon-0060 decision 3's last sentence** to: "A `count_by_tenant` and `discover_tenants` override, for `/console/metrics/tenants` and the Tenants UI, is row 6.5's; `/admin/tenants` stays 501 without a registry (ADR-aacruzgon-0107)."
+    - **The roadmap** changes in this entry's commit: row 6.5's text and owner (Diya), and section 5's multitenancy row (`:612`), which names "a `count_by_tenant` override".
+    - **The REST check** of `/console/metrics/tenants` goes in `crates/hfs/tests/cassandra_milestone_a.rs` (W's file). Diya writes it, in her row 6.5 PR, with Alan's OK as the file's owner, since it tests her methods. Anna's #145 and #148 also edit that file, so she merges `main` in once they land and keeps her change to its own test.
+- **Alternatives considered:**
+    - **Keep the row as written (`count_by_tenant` only):** lost. It changes no response anyone sees.
+    - **Make `/admin/tenants` answer through a registry:** lost. A schema change and a write on every create and delete, against `cassandra-discussion.md:427`.
+    - **Make `/admin/tenants` answer through a generic handler change:** lost for this project. It's upstream's file and behaviour; it could be proposed upstream separately.
+    - **Record the correction only in Diya's ADR:** lost. ADR-0060 is in my log, and only I amend it (the log's rules).
+- **Consequences:**
+    - **Easier:** row 6.5 is small and self-contained, and can start before the rest of Step 6.
+    - **Harder:** none for the backend. Two UI gaps remain, both in upstream's generic UI code: "Deregister" on a backend without a registry answers and silently does nothing (`crates/ui/src/tenants.rs:1228` discards the refusal), and "Add tenant" fails, already before row 6.5. They go upstream as an issue, after validation and my approval.
+    - **To revisit:** if upstream changes `admin_tenants.rs` to list discovered tenants without a registry, `/admin/tenants` could answer with no Cassandra change.
+- **AI involvement:**
+    - **Tools:** Claude Code (Opus 5.5): an orchestrating session, an investigation worker (`issue127-row65`) and an independent validator (`validate-row65`), each with its own node and `hfs` builds.
+    - **What the AI proposed:** the two-method scope, `/admin/tenants` staying 501, correcting ADR-0060 in my log, and raising the UI gaps upstream.
+    - **What the human changed:** on 2026-11-29 I assigned the row to Diya and chose each of the four options above (owner, `/admin/tenants` at 501, the correction in my log, the UI gaps upstream), and posted the scope to Diya on #127 (comment 7250206393).
+    - **Verified:** F1–F7 confirmed to L3 by the validator, independently of the investigator; the narrowings it found (a test still calls `count_by_tenant`; "Add tenant" fails on the unmodified base; SQLite's console can list a tenant with only deleted resources at 0) are reflected here.
+    - **Not verified:** RF 3; the cost on a large store beyond one node's measurement.
+- **Links:** #127 (Diya's comment 7249635753 and my reply 7250206393); ADR-aacruzgon-0060 (decision 3), 0041, 0031; `development-roadmap.md:104`, `:612`; `cassandra-discussion.md:427`; upstream #1913.

@@ -6,6 +6,7 @@ use cdrs_tokio::types::{IntoRustByName, rows::Row};
 
 use super::CassandraBackend;
 use super::errors::{BACKEND_NAME, map_driver_error};
+use super::read::all_resource_type_names;
 use super::session::StatementKind;
 use crate::core::{CountBasis, TenantDiscovery};
 use crate::error::{BackendError, StorageError, StorageResult};
@@ -15,7 +16,8 @@ const COUNT_BY_TENANT_AND_TYPE: &str = "SELECT tenant_id, resource_type, COUNT(*
 
 impl CassandraBackend {
     /// The grouped scan reads the same index as `count`, without a tag check
-    /// (G7). Each page uses the session's consistency and request deadline.
+    /// (G7), and counts the same types as `count(tenant, None)`. Each page uses
+    /// the session's consistency and request deadline.
     pub(super) async fn count_resources_by_tenant(&self) -> StorageResult<Vec<(String, u64)>> {
         let rows = self
             .session
@@ -34,8 +36,15 @@ impl CassandraBackend {
 }
 
 fn sum_tenant_counts(rows: &[Row]) -> StorageResult<Vec<(String, u64)>> {
+    let resource_types = all_resource_type_names();
     let mut totals = BTreeMap::new();
     for row in rows {
+        let resource_type: String = row
+            .get_r_by_name("resource_type")
+            .map_err(|error| count_error(format!("resource_type: {error}")))?;
+        if !resource_types.contains(resource_type.as_str()) {
+            continue;
+        }
         let tenant_id: String = row
             .get_r_by_name("tenant_id")
             .map_err(|error| count_error(format!("tenant_id: {error}")))?;
@@ -61,6 +70,8 @@ fn count_error(message: String) -> StorageError {
 
 #[cfg(test)]
 mod node_tests {
+    use cdrs_tokio::types::value::Value;
+    use chrono::Utc;
     use serde_json::json;
     use uuid::Uuid;
 
@@ -155,6 +166,51 @@ mod node_tests {
             assert_eq!(small_page_totals.get(id), Some(&expected));
             assert_eq!(totals.get(id), Some(&expected));
         }
+    }
+
+    #[tokio::test]
+    async fn tenant_discovery_omits_types_outside_the_build() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = TenantContext::new(
+            TenantId::new(format!("test-planted-tenant-type-{}", Uuid::new_v4())),
+            TenantPermissions::full_access(),
+        );
+        let tenant_id = tenant.tenant_id().as_str();
+        let resource_type = "InventedFixtureType";
+        backend
+            .session
+            .execute(
+                "INSERT INTO resources_by_type \
+                 (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                vec![
+                    Value::from(tenant_id),
+                    Value::from(resource_type),
+                    Value::from(Utc::now()),
+                    Value::from("fixture"),
+                    Value::from(1_i32),
+                    Value::from(test_support::test_fhir_version().as_mime_param()),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .expect("plant row for a type outside the build");
+
+        assert_eq!(
+            backend
+                .count(&tenant, Some(resource_type))
+                .await
+                .expect("count planted partition"),
+            1
+        );
+        let discovery = backend
+            .discover_tenants(&crate::core::DiscoveryRequest::default())
+            .await
+            .expect("discover tenants");
+        assert!(discovery.tenants.iter().all(|found| found.id != tenant_id));
     }
 
     #[tokio::test]

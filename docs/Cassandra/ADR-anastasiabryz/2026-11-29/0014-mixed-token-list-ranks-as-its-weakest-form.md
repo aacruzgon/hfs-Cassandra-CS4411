@@ -12,10 +12,10 @@
     - `stream` merges them lazily in `token.rs` (`next_candidate`, `:608`): a k-way merge on `(last_updated DESC, id DESC)` that collapses one resource's rows into one candidate and keeps every row, for the tag check.
 - **Alternatives considered:**
     - **The strongest form's rank (the min).** Lost: a list with a bare `code` in it would outrank a single `system|code` parameter while reading a wider partition.
-    - **The merge in `paging.rs`, shared.** Not now: only token reads several partitions per parameter in Step 6, and `paging.rs` is the framework's. It moves there if URI (#131) needs one.
+    - **The merge in `paging.rs`, shared.** Not now: `paging.rs` is the framework's, and URI search (6c, #131) keeps a small merge of its own in `uri.rs`, as Sara proposed (7263572961), so 6c doesn't depend on #155. A shared merge in `paging.rs`, generic over the row type, can follow once both have merged, if the code turns out the same.
     - **Keep one row per candidate.** Lost: the AND check and the tag check need every row of the resource.
 - **Consequences:**
     - Tests: `a_mixed_list_ranks_as_its_weakest_form` (`:1045`), `a_comma_list_reads_every_values_partitions_once` (`:1064`), `a_code_under_two_systems_is_one_candidate_with_every_row` (`:1396`), `a_stale_row_of_the_same_resource_is_its_own_candidate` (`:1875`). Mutations M6 (min), M8 (oldest first) and M11 (first row only) each fail, and N4 (collapse on `id` alone) fails the last one.
-    - The merge isn't shared yet; #128's open item on where it lives is answered "in `token.rs`, for now".
+    - The merge isn't shared yet; #128's open item on where it lives is answered "in `token.rs`, and URI's in `uri.rs`, for now".
 - **AI involvement:** Claude Code (Claude Opus 5.5) proposed the max and the merge's place, wrote the tests and mutation-checked them; reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-29.
-- **Links:** `7ed4b2306`; #130; #128 (the mixed-form and shared-merge items); `C/search/token.rs:370-388`, `:608`, `:1875`; `C/search.rs` `Drive`; `cassandra-discussion.md:199`; R4 search.html#token, #combining.
+- **Links:** `7ed4b2306`; #130; #128 (the mixed-form and shared-merge items); Sara on #130 (7263572961); `C/search/token.rs:370-388`, `:608`, `:1875`; `C/search.rs` `Drive`; `cassandra-discussion.md:199`; R4 search.html#token, #combining.

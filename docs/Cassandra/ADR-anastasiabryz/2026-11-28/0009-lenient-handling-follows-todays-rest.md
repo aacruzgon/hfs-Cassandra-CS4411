@@ -1,7 +1,7 @@
 # ADR-anastasiabryz-0009: Under `Prefer: handling=lenient`, Cassandra search still refuses a parameter type it doesn't serve, as today's REST does, until HeliosSoftware/hfs#2594
 
 - **Date:** 2026-11-28
-- **Status:** accepted
+- **Status:** accepted; Consequences narrowed by ADR-aacruzgon-0106
 - **Context:**
     - #145 adds `step6_search_rejections_through_rest`, which pins every search Cassandra refuses through a real `hfs` (#128, row 6.1). One of its rows sends `Patient?name=smith` with `Prefer: handling=lenient` and expects 400 `invalid`, the same answer as with no header.
     - **What the spec says.** R4, R4B and R5 [search.html#errors](https://hl7.org/fhir/R4/search.html#errors): "`Prefer: handling=lenient`: Client requests that the server ignore any unknown or unsupported parameter. Servers SHOULD honor the client's request, but are not required to do so." So a 400 under `lenient` is allowed, but it departs from a SHOULD.
@@ -23,6 +23,7 @@
 - **Consequences:**
     - A client that sends `lenient` with a string, reference, quantity, composite or number parameter gets 400, not a 200 that ignores the parameter. That's the same answer it gets with no header, and it is documented in `coverage.md`.
     - If #2594 lands, `S6.1-lenient-string` fails on the sync. So may the type rows of `step6_search_rejections_through_rest` that send no `Prefer`, and `coverage.md` section 6's type rows change with them. Both are by design: the test says which rows follow REST.
+    - **2026-11-29, narrowed by ADR-aacruzgon-0106.** #2594 now acts under `lenient` only. The type rows with no `Prefer` stay 400, and `S6.1-lenient-string` changes once both #2594 and Cassandra's `serves_search_param` override (Step 7 phase 4) are in.
     - The roadmap's "stricter choice" wording is unchanged. It covers the type refusals with no `Prefer`, which are not what this entry decides.
 - **AI involvement:** Claude Code (Claude Opus 5.5) drafted this entry from Alan's review of #145 and checked the code it cites (`prefer.rs`, the search handler, `SearchQuery`); nothing was measured. Reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
 - **Links:** #145; #128 (row 6.1); Alan's review of #145 (2026-11-28, 20:17 UTC); HeliosSoftware/hfs#2594; ADR-aacruzgon-0085; `docs/Cassandra/schema/coverage.md` section 6; `development-roadmap.md:504`; `cassandra-discussion.md:80`; R4 search.html#errors.

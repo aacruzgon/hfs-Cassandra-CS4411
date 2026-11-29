@@ -75,11 +75,11 @@
 //! - **One deadline.** The whole repair phase is bounded by one request
 //!   deadline: what the search left of its own, given to
 //!   [`RepairContext::run_by`] and capped at `request_timeout_ms` (or the
-//!   whole `request_timeout_ms`, through [`RepairContext::run`]), so a search
-//!   waits at most that long for its repairs. A repair unfinished by then is
-//!   reported [`WriteFailure::TriesExhausted`] and counted as failed; a
-//!   later search's repair repeats it, or the sweeper, if the write that left
-//!   the stale rows kept an intent.
+//!   whole `request_timeout_ms`, through the test-only `RepairContext::run`),
+//!   so a search waits at most that long for its repairs. A repair unfinished
+//!   by then is reported [`WriteFailure::TriesExhausted`] and counted as
+//!   failed; a later search's repair repeats it, or the sweeper, if the write
+//!   that left the stale rows kept an intent.
 //!
 //! Repair never writes `resources`, `resource_versions` or an intent row,
 //! and never sends a CAS or a serial read. Its only statements are the
@@ -583,7 +583,7 @@ impl RepairContext {
         }
     }
 
-    /// An index row the search could not decode, or that `StaleIndexRow::new` refused: logs `error` now, counted by `run`.
+    /// An index row the search could not decode, or that `StaleIndexRow::new` refused: logs `error` now, counted by `run_by`.
     /// `error` is logged as is, so it must name no indexed value (a token code or a URI can be an identifier).
     pub(crate) fn skip_undecodable(&mut self, table: &str, error: &str) {
         tracing::error!(
@@ -597,9 +597,9 @@ impl RepairContext {
 
     /// Plans, admits, writes; outcomes in queue order. Never fails.
     ///
-    /// Call it once per response (see [`RepairContext`]). `run` always gives
-    /// the phase the whole `request_timeout_ms`; a search gives it what is
-    /// left of its own time through [`Self::run_by`].
+    /// Test-only: searches use [`Self::run_by`], which gives the phase what
+    /// is left of the search's own time. `run` always gives it the whole
+    /// `request_timeout_ms`.
     ///
     /// The whole phase gets one request deadline (`request_timeout_ms`, the
     /// budget a request's index phase gets), so a search waits at most that
@@ -607,15 +607,16 @@ impl RepairContext {
     /// reported [`WriteFailure::TriesExhausted`]: safe, since every repair
     /// write has a fixed timestamp and a later search's repair repeats it,
     /// or the sweeper, if the write that left the stale rows kept an intent.
+    #[cfg(test)]
     pub(crate) async fn run(self, backend: &CassandraBackend) -> Vec<RepairOutcome> {
         let deadline = phase_deadline(backend.config.request_timeout_ms);
         self.run_within(backend, deadline).await
     }
 
-    /// [`Self::run`] by `deadline`, the search's own: the phase gets what is
-    /// left until it, capped at `request_timeout_ms` ("Step 6's contract").
-    /// A deadline already passed cuts every repair at its first poll, as a
-    /// zero deadline does (`drive_within`).
+    /// Plans, admits, writes by `deadline`, the search's own: the phase gets
+    /// what is left until it, capped at `request_timeout_ms` ("Step 6's
+    /// contract"). A deadline already passed cuts every repair at its first
+    /// poll, as a zero deadline does (`drive_within`).
     pub(crate) async fn run_by(
         self,
         backend: &CassandraBackend,
@@ -629,7 +630,8 @@ impl RepairContext {
         self.run_within(backend, left).await
     }
 
-    /// [`Self::run`] with the phase's deadline given, so a test can make it short.
+    /// The phase with its deadline given: [`Self::run_by`] gives what the
+    /// search has left, and a test can make it short.
     async fn run_within(
         self,
         backend: &CassandraBackend,
@@ -755,7 +757,7 @@ struct Admitted<'a> {
     rows: usize,
 }
 
-/// What a repair leaves for `run` while it runs.
+/// What a repair leaves for `run_by` while it runs.
 #[derive(Debug, Default)]
 struct Slot {
     /// What it packed, set before its first send.

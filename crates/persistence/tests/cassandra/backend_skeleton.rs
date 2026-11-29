@@ -15,7 +15,7 @@ use helios_persistence::core::{
     ResourceStorage, SearchProvider, VersionedStorage,
 };
 use helios_persistence::error::{BackendError, StorageError, TransactionError};
-use helios_persistence::types::SearchQuery;
+use helios_persistence::types::{SearchParamType, SearchParameter, SearchQuery, SearchValue};
 use serde_json::json;
 
 use crate::cassandra_node::{self, CassandraNode, URL_VAR, unique_tenant};
@@ -169,10 +169,16 @@ async fn cassandra_stubs_refuse_with_unsupported_capability() {
     // `vread` is real from Step 3 (L2c): a version of an unknown id is none.
     let found = backend.vread(&tenant, "Patient", "p1", "1").await.unwrap();
     assert!(found.is_none(), "vread: {found:?}");
-    let err = backend
-        .search(&tenant, &SearchQuery::new("Patient"))
-        .await
-        .unwrap_err();
+    // The unfiltered search is real from Step 6 (#128). A parameter whose
+    // module hasn't landed still refuses: `gender` is a token, 501 until
+    // 6a (#130).
+    let gender = SearchQuery::new("Patient").with_parameter(SearchParameter {
+        name: "gender".to_string(),
+        param_type: SearchParamType::Token,
+        values: vec![SearchValue::eq("female")],
+        ..Default::default()
+    });
+    let err = backend.search(&tenant, &gender).await.unwrap_err();
     assert!(is_unsupported(&err), "search: {err:?}");
 
     match backend

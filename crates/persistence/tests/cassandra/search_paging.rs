@@ -20,14 +20,18 @@
 //!   `test_pagination_with_asc_sort` sort by `name`, a string; Cassandra has
 //!   only its native order and refuses `_sort` (design, "Sorting is ✗").
 //!   [`parity`] lists them on `EXCLUDED`, with the reason;
-//! - **every test is `#[ignore]`d until search answers.** Cassandra's
-//!   `search()` answers 501 until the framework's unfiltered search (#128,
-//!   row 6.2), and `test_pagination_with_filter` also needs date search
-//!   (#132). Each `#[ignore]` goes in the commit that makes its test pass.
+//! - **`test_pagination_with_filter` pages a date-only
+//!   `birthdate=sa1970-01-01` search**, so it runs on date search (#132).
+//!   The other 8 pass on the framework's unfiltered search (#128, row 6.2);
+//! - **`test_pagination_total` checks nothing on Cassandra.** It asserts
+//!   only inside `if let Some(total)`, and Cassandra leaves `total` unset
+//!   unless `_total` asks for one, as search.html#total allows, so it
+//!   passes whatever the count. Totals are tested by the framework's own
+//!   tests, and by `total_mode_suite.rs` through `search_suites.rs` (Step 6's
+//!   exit criterion).
 //!
-//! **Not compiled in CI yet:** `tests/cassandra_tests.rs` (Sara's file) has
-//! no `#[path] mod` line for this file, which has been asked of her, so CI
-//! neither builds nor runs it until then.
+//! `tests/cassandra_tests.rs` includes this file by `#[path]`, so CI's
+//! `Cassandra schema (single node)` job runs it.
 //!
 //! [`parity`] reads `tests/search/pagination_tests.rs` when it runs, so an
 //! upstream sync that adds, renames or removes a test there, or changes the
@@ -90,7 +94,6 @@ pub mod pagination_tests {
 
     /// Test _count limits results.
     #[tokio::test]
-    #[ignore = "search answers 501 until the unfiltered search (#128, row 6.2)"]
     async fn test_pagination_count() {
         let backend = cassandra_backend!("test_pagination_count");
         let tenant = create_tenant();
@@ -104,7 +107,6 @@ pub mod pagination_tests {
 
     /// Test total count is returned.
     #[tokio::test]
-    #[ignore = "search answers 501 until the unfiltered search (#128, row 6.2)"]
     async fn test_pagination_total() {
         let backend = cassandra_backend!("test_pagination_total");
         let tenant = create_tenant();
@@ -125,7 +127,6 @@ pub mod pagination_tests {
 
     /// Test cursor-based pagination forward.
     #[tokio::test]
-    #[ignore = "search answers 501 until the unfiltered search (#128, row 6.2)"]
     async fn test_cursor_pagination_forward() {
         let backend = cassandra_backend!("test_cursor_pagination_forward");
         let tenant = create_tenant();
@@ -163,7 +164,6 @@ pub mod pagination_tests {
 
     /// Test paginating through all results.
     #[tokio::test]
-    #[ignore = "search answers 501 until the unfiltered search (#128, row 6.2)"]
     async fn test_paginate_all_results() {
         let backend = cassandra_backend!("test_paginate_all_results");
         let tenant = create_tenant();
@@ -194,7 +194,6 @@ pub mod pagination_tests {
 
     /// Test last page has no next cursor.
     #[tokio::test]
-    #[ignore = "search answers 501 until the unfiltered search (#128, row 6.2)"]
     async fn test_last_page_no_cursor() {
         let backend = cassandra_backend!("test_last_page_no_cursor");
         let tenant = create_tenant();
@@ -225,7 +224,6 @@ pub mod pagination_tests {
 
     /// Test pagination with no results.
     #[tokio::test]
-    #[ignore = "search answers 501 until the unfiltered search (#128, row 6.2)"]
     async fn test_pagination_empty_results() {
         let backend = cassandra_backend!("test_pagination_empty_results");
         let tenant = create_tenant();
@@ -239,7 +237,6 @@ pub mod pagination_tests {
 
     /// Test pagination with count larger than results.
     #[tokio::test]
-    #[ignore = "search answers 501 until the unfiltered search (#128, row 6.2)"]
     async fn test_pagination_count_larger_than_results() {
         let backend = cassandra_backend!("test_pagination_count_larger_than_results");
         let tenant = create_tenant();
@@ -254,7 +251,6 @@ pub mod pagination_tests {
 
     /// Test pagination count of 1.
     #[tokio::test]
-    #[ignore = "search answers 501 until the unfiltered search (#128, row 6.2)"]
     async fn test_pagination_count_one() {
         let backend = cassandra_backend!("test_pagination_count_one");
         let tenant = create_tenant();
@@ -286,7 +282,6 @@ pub mod pagination_tests {
 
     /// Test pagination with search filter.
     #[tokio::test]
-    #[ignore = "search answers 501 until the framework (#128) and date search (#132)"]
     async fn test_pagination_with_filter() {
         let backend = cassandra_backend!("test_pagination_with_filter");
         let tenant = create_tenant();

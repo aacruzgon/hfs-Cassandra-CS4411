@@ -113,7 +113,7 @@ pub(crate) enum Position {
 
 impl Position {
     /// The order this position is in.
-    #[allow(dead_code)] // For 6b's date plans (#132).
+    #[allow(dead_code)] // Only a paging test reads it; the plans have their own `order()`.
     pub(crate) fn order(&self) -> Order {
         match self {
             Position::First(order) | Position::After { order, .. } => *order,

@@ -111,7 +111,7 @@
 //!   below once `StaleIndexRow::key` and `version_id`, `Admitted.rows`,
 //!   `repair_index` and the test-only `run_is_send` are used.
 
-#![allow(dead_code)] // Step 6's search calls it; until then only its tests do (RV6). Step 6 removes this.
+#![allow(dead_code)] // Until `StaleIndexRow::key` and `version_id`, `Admitted.rows`, `repair_index` and `run_is_send` are used (RV6).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

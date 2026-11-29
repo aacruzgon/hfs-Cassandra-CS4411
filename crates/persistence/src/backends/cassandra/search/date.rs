@@ -18,7 +18,9 @@ use super::super::errors::{map_driver_error, unsupported};
 use super::super::index_keys::{IndexKey, index_text};
 use super::super::session::{CassandraSession, DriverError, StatementKind};
 use super::paging::{DateTable, Order, OrderKey, Position};
-use super::{Candidate, CompileCtx, Drive, FoundRow, LoadedResource, ParamPlan, ReadCtx};
+use super::{
+    Candidate, CompileCtx, Drive, FoundRow, LoadedResource, ParamPlan, ReadCtx, Undecodable,
+};
 use crate::error::{SearchError, StorageResult};
 use crate::search::date_value::{
     FhirDateValue, RangeCondition, RangePredicate, StorageResolution, indexed_range, open_end,
@@ -27,8 +29,6 @@ use crate::search::date_value::{
 use crate::search::value_parser::has_empty_value;
 use crate::search::{DateEnd, IndexValue};
 use crate::types::{SearchParamType, SearchParameter, SearchPrefix};
-
-const DATE_BATCH_ROWS: i32 = 100;
 
 /// Compiles one parameter into its plan. The dispatcher validates the
 /// supported query shape before calling this module.
@@ -68,6 +68,13 @@ enum DateIndex {
 }
 
 impl DateIndex {
+    fn table_name(self) -> &'static str {
+        match self {
+            Self::Start => "date_index",
+            Self::End => "date_index_by_end",
+        }
+    }
+
     fn table(self) -> DateTable {
         match self {
             Self::Start => DateTable::Start,
@@ -107,13 +114,14 @@ impl DateSlice {
 #[derive(Clone, Copy)]
 enum DateAfter<'a> {
     Resource(DateTime<Utc>, &'a str),
-    Row(DateTime<Utc>, &'a str, DateTime<Utc>),
+    Row(i64, &'a str, i64),
 }
 
 impl DateAfter<'_> {
-    fn time(self) -> DateTime<Utc> {
+    fn time_millis(self) -> i64 {
         match self {
-            Self::Resource(time, _) | Self::Row(time, _, _) => time,
+            Self::Resource(time, _) => time.timestamp_millis(),
+            Self::Row(time, _, _) => time,
         }
     }
 }
@@ -125,9 +133,10 @@ impl DateSlice {
         after: Option<DateAfter<'_>>,
         limit: i32,
     ) -> (String, Vec<Value>) {
-        let (table, column, other_column) = match self.index {
-            DateIndex::Start => ("date_index", "start", "end"),
-            DateIndex::End => ("date_index_by_end", "end", "start"),
+        let table = self.index.table_name();
+        let (column, other_column) = match self.index {
+            DateIndex::Start => ("start", "end"),
+            DateIndex::End => ("end", "start"),
         };
         let mut cql = format!(
             "SELECT start, id, end, version_id FROM {table} \
@@ -138,8 +147,8 @@ impl DateSlice {
         // Cassandra accepts one lower clustering bound. Use the cursor only
         // once it reaches that bound.
         let cursor = after.filter(|after| match self.lower {
-            Included(bound) => after.time() >= bound,
-            Excluded(bound) => after.time() > bound,
+            Included(bound) => after.time_millis() >= bound.timestamp_millis(),
+            Excluded(bound) => after.time_millis() > bound.timestamp_millis(),
             Unbounded => true,
         });
         match cursor {
@@ -391,8 +400,9 @@ impl DatePlan {
         &'a self,
         ctx: &'a ReadCtx<'a>,
         from: &'a Position,
-        batch_size: i32,
     ) -> BoxStream<'a, StorageResult<Candidate>> {
+        let batch_size =
+            i32::try_from(ctx.batch_rows).expect("framework batch size fits CQL LIMIT");
         stream::iter([DateIndex::Start, DateIndex::End])
             .flat_map(move |index| {
                 let after = match from {
@@ -414,6 +424,7 @@ impl DatePlan {
                     ],
                     after,
                     batch_size,
+                    undecodable: ctx.undecodable,
                 };
                 let slices: Vec<_> = self
                     .slices
@@ -464,7 +475,7 @@ impl ParamPlan for DatePlan {
         ctx: &'a ReadCtx<'a>,
         from: &'a Position,
     ) -> BoxStream<'a, StorageResult<Candidate>> {
-        self.candidates(ctx, from, DATE_BATCH_ROWS)
+        self.candidates(ctx, from)
     }
 
     async fn contains(
@@ -498,6 +509,33 @@ impl ParamPlan for DatePlan {
     }
 }
 
+/// The CQL clustering key, usable for raw resume even when an endpoint
+/// cannot be represented as a Chrono timestamp or a version tag is missing.
+struct DateRowKey {
+    start: i64,
+    end: i64,
+    id: String,
+}
+
+impl DateRowKey {
+    fn decode(row: &Row) -> Result<Self, &'static str> {
+        Ok(Self {
+            start: row
+                .get_r_by_name("start")
+                .map_err(|_| "unreadable start key")?,
+            end: row.get_r_by_name("end").map_err(|_| "unreadable end key")?,
+            id: row.get_r_by_name("id").map_err(|_| "unreadable id key")?,
+        })
+    }
+
+    fn after(&self, index: DateIndex) -> DateAfter<'_> {
+        match index {
+            DateIndex::Start => DateAfter::Row(self.start, &self.id, self.end),
+            DateIndex::End => DateAfter::Row(self.end, &self.id, self.start),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DateRow {
     start: DateTime<Utc>,
@@ -507,12 +545,15 @@ struct DateRow {
 }
 
 impl DateRow {
-    fn decode(row: Row) -> Result<Self, DriverError> {
+    fn decode(row: &Row, key: DateRowKey) -> Result<Self, &'static str> {
         Ok(Self {
-            start: row.get_r_by_name("start")?,
-            end: row.get_r_by_name("end")?,
-            id: row.get_r_by_name("id")?,
-            version_id: row.get_r_by_name("version_id")?,
+            start: DateTime::from_timestamp_millis(key.start)
+                .ok_or("start timestamp out of range")?,
+            end: DateTime::from_timestamp_millis(key.end).ok_or("end timestamp out of range")?,
+            id: key.id,
+            version_id: row
+                .get_r_by_name("version_id")
+                .map_err(|_| "unreadable version tag")?,
         })
     }
 
@@ -537,35 +578,50 @@ struct DateRead<'a> {
     partition: [&'a str; 3],
     after: Option<DateAfter<'a>>,
     batch_size: i32,
+    undecodable: &'a Undecodable,
 }
 
 struct SliceRead<'a> {
     slice: &'a DateSlice,
     predicate: &'a DateRangePredicate,
     rows: VecDeque<DateRow>,
-    resume: Option<DateRow>,
+    resume: Option<DateRowKey>,
     exhausted: bool,
 }
 
 impl SliceRead<'_> {
     async fn fill(&mut self, read: &DateRead<'_>) -> Result<(), DriverError> {
-        if self.exhausted || !self.rows.is_empty() {
-            return Ok(());
+        while !self.exhausted && self.rows.is_empty() {
+            let after = self
+                .resume
+                .as_ref()
+                .map_or(read.after, |key| Some(key.after(self.slice.index)));
+            let rows = self
+                .slice
+                .read(read.session, read.partition, after, read.batch_size)
+                .await?;
+            // Advance from the last readable CQL key before filtering.
+            // A full batch with no usable candidates can still have more
+            // rows after it. End the slice if it has no key to resume from.
+            self.resume = rows
+                .iter()
+                .rev()
+                .find_map(|row| DateRowKey::decode(row).ok());
+            self.exhausted = rows.len() < read.batch_size as usize || self.resume.is_none();
+            let table = self.slice.index.table_name();
+            self.rows = rows
+                .iter()
+                .filter_map(|row| {
+                    match DateRowKey::decode(row).and_then(|key| DateRow::decode(row, key)) {
+                        Ok(decoded) => Some(decoded),
+                        Err(reason) => {
+                            read.undecodable.skip(table, reason);
+                            None
+                        }
+                    }
+                })
+                .collect();
         }
-        let after = self.resume.as_ref().map_or(read.after, |row| {
-            let (time, other) = self.slice.index.clustering_times(row.start, row.end);
-            Some(DateAfter::Row(time, &row.id, other))
-        });
-        let rows = self
-            .slice
-            .read(read.session, read.partition, after, read.batch_size)
-            .await?;
-        self.exhausted = rows.len() < read.batch_size as usize;
-        self.rows = rows
-            .into_iter()
-            .map(DateRow::decode)
-            .collect::<Result<_, _>>()?;
-        self.resume = self.rows.back().cloned();
         Ok(())
     }
 }
@@ -943,6 +999,8 @@ async fn date_plan_distinguishes_an_instant_from_same_text_datetime() {
         resource_type: "DiagnosticReport",
         session: &backend.session,
         budget: &CandidateBudget::new(10),
+        batch_rows: super::BATCH_ROWS,
+        undecodable: &Undecodable::default(),
     };
     let resource = backend
         .create(
@@ -1039,7 +1097,11 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
             .read(
                 &backend.session,
                 partition,
-                Some(DateAfter::Row(time, &id, other_time)),
+                Some(DateAfter::Row(
+                    time.timestamp_millis(),
+                    &id,
+                    other_time.timestamp_millis(),
+                )),
                 10,
             )
             .await
@@ -1086,7 +1148,11 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
         .read(
             &backend.session,
             partition,
-            Some(DateAfter::Row(end, "same-id", first_start)),
+            Some(DateAfter::Row(
+                end.timestamp_millis(),
+                "same-id",
+                first_start.timestamp_millis(),
+            )),
             1,
         )
         .await
@@ -1105,6 +1171,8 @@ async fn date_slices_read_written_rows_and_resume_on_both_tables() {
             resource_type: "Procedure",
             session: &backend.session,
             budget: &CandidateBudget::new(10),
+            batch_rows: super::BATCH_ROWS,
+            undecodable: &Undecodable::default(),
         };
         let create_procedure = async |field: &str, performed: serde_json::Value| {
             let mut body = json!({
@@ -1370,6 +1438,8 @@ async fn date_candidate_stream_merges_batches_and_resumes_at_resource_positions(
         resource_type: "Encounter",
         session: &backend.session,
         budget: &budget,
+        batch_rows: super::BATCH_ROWS,
+        undecodable: &Undecodable::default(),
     };
     let at = |raw| FhirDateValue::parse(raw).unwrap().start;
     let end = at("2020-03-20");
@@ -1443,11 +1513,11 @@ async fn date_candidate_stream_merges_batches_and_resumes_at_resource_positions(
             && matches!(&row.key, IndexKey::DateByEnd { param, end: key_end, .. }
                 if param == "date" && *key_end == end.timestamp_millis())
     }));
-    let small_batches: Vec<_> = plan
-        .candidates(&ctx, &first, 1)
-        .try_collect()
-        .await
-        .unwrap();
+    let small_ctx = ReadCtx {
+        batch_rows: 1,
+        ..ctx
+    };
+    let small_batches: Vec<_> = plan.stream(&small_ctx, &first).try_collect().await.unwrap();
     assert_eq!(small_batches, candidates);
     for index in 0..candidates.len() {
         let candidate = &candidates[index];
@@ -1457,11 +1527,7 @@ async fn date_candidate_stream_merges_batches_and_resumes_at_resource_positions(
             id: candidate.id.clone(),
             table: candidate.order.table,
         };
-        let resumed: Vec<_> = plan
-            .candidates(&ctx, &after, 1)
-            .try_collect()
-            .await
-            .unwrap();
+        let resumed: Vec<_> = plan.stream(&small_ctx, &after).try_collect().await.unwrap();
         assert_eq!(resumed, candidates[index + 1..]);
     }
     assert_eq!(budget.used(), 0, "only the framework charges R1 reads");
@@ -1490,6 +1556,7 @@ async fn date_candidate_stream_merges_batches_and_resumes_at_resource_positions(
         partition: [tenant.tenant_id().as_str(), ctx.resource_type, "date"],
         after: None,
         batch_size: 1,
+        undecodable: ctx.undecodable,
     };
     let observed = next_candidate(DateIndex::End, &read, &mut observations)
         .await
@@ -1499,4 +1566,116 @@ async fn date_candidate_stream_merges_batches_and_resumes_at_resource_positions(
     assert_eq!(observed.rows[0].key, observed.rows[1].key);
     assert_eq!(observed.rows[0].version_id, 1);
     assert_eq!(observed.rows[1].version_id, 2);
+}
+
+#[tokio::test]
+async fn date_stream_skips_undecodable_rows_and_advances_raw_resume() {
+    use std::time::Duration;
+
+    use crate::backends::cassandra::{
+        repair::RepairContext, search::CandidateBudget, test_support,
+    };
+    use crate::core::{ResourceStorage, SearchProvider};
+    use crate::tenant::{TenantContext, TenantId, TenantPermissions};
+    use crate::types::{SearchQuery, SearchValue};
+    use futures::TryStreamExt;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    let Some(backend) = date_test_backend().await else {
+        return;
+    };
+    let tenant = TenantContext::new(
+        TenantId::new(format!("test-planted-date-bad-{}", Uuid::new_v4())),
+        TenantPermissions::full_access(),
+    );
+    let mut expected = Vec::new();
+    for birth_date in ["2020-03-10", "2020-03-13"] {
+        let resource = backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "birthDate": birth_date}),
+                test_support::test_fhir_version(),
+            )
+            .await
+            .unwrap();
+        expected.push(resource.id().to_string());
+    }
+
+    let tenant_id = tenant.tenant_id().as_str();
+    let at = |raw| FhirDateValue::parse(raw).unwrap().start.timestamp_millis();
+    for (id, start, end, version) in [
+        ("missing-tag", at("2020-03-11"), at("2020-03-12"), None),
+        ("unreadable-end", at("2020-03-12"), i64::MAX, Some(1_i32)),
+    ] {
+        backend
+            .session
+            .execute(
+                "INSERT INTO date_index (tenant_id, resource_type, param, start, id, end, version_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    tenant_id.into(), "Patient".into(), "birthdate".into(),
+                    start.into(), id.into(), end.into(), version.into(),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .unwrap();
+    }
+
+    let param = SearchParameter {
+        name: "birthdate".to_string(),
+        param_type: SearchParamType::Date,
+        values: vec![SearchValue::eq("2020-03")],
+        ..Default::default()
+    };
+    let plan = compile(
+        &param,
+        &CompileCtx {
+            resource_type: "Patient",
+            definition: None,
+        },
+    )
+    .unwrap();
+    let undecodable = Undecodable::default();
+    let ctx = ReadCtx {
+        tenant: &tenant,
+        resource_type: "Patient",
+        session: &backend.session,
+        budget: &CandidateBudget::new(10),
+        batch_rows: 1,
+        undecodable: &undecodable,
+    };
+    let from = Position::First(plan.order());
+    // Each unusable row is its own full batch. Resuming from a decoded
+    // candidate instead of the raw key would stop early or repeat a batch.
+    let ids: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(10),
+        plan.stream(&ctx, &from)
+            .map_ok(|candidate| candidate.id)
+            .try_collect(),
+    )
+    .await
+    .expect("raw resume keeps advancing")
+    .unwrap();
+    assert_eq!(ids, expected);
+
+    let before = backend.repair_stats();
+    let mut repairs = RepairContext::new(tenant_id);
+    undecodable.drain_into(&mut repairs);
+    repairs.run(&backend).await;
+    assert_eq!(backend.repair_stats().since(&before).undecodable_rows, 2);
+
+    let before = backend.repair_stats();
+    let page = backend
+        .search(&tenant, &SearchQuery::new("Patient").with_parameter(param))
+        .await
+        .unwrap()
+        .resources;
+    assert_eq!(
+        page.items.iter().map(|item| item.id()).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(backend.repair_stats().since(&before).undecodable_rows, 2);
 }

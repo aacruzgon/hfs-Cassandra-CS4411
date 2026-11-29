@@ -1148,4 +1148,175 @@ mod node_tests {
         assert_eq!(found, newest_first(&made, |(_, _, female)| *female));
         assert_eq!(pages, 2);
     }
+
+    /// Patients created one by one with these `birthDate`s, with their
+    /// stored `last_updated`.
+    async fn create_born(
+        backend: &CassandraBackend,
+        tenant: &TenantContext,
+        birth_dates: &[&str],
+    ) -> Vec<(DateTime<Utc>, String)> {
+        let mut made = Vec::new();
+        for birth_date in birth_dates {
+            let stored = crate::core::ResourceStorage::create(
+                backend,
+                tenant,
+                "Patient",
+                serde_json::json!({ "resourceType": "Patient", "birthDate": birth_date }),
+                test_fhir_version(),
+            )
+            .await
+            .expect("create");
+            made.push((stored.last_modified(), stored.id().to_string()));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        made
+    }
+
+    fn birthdate(value: &str) -> crate::types::SearchParameter {
+        crate::types::SearchParameter {
+            name: "birthdate".to_string(),
+            param_type: crate::types::SearchParamType::Date,
+            values: vec![crate::types::SearchValue::parse(value)],
+            ..Default::default()
+        }
+    }
+
+    /// The date plan (#132) driving a page and a count, beside a planted
+    /// `date_index` row with no version tag and a planted stale row of a
+    /// live Patient. The page skips the first and counts it undecodable,
+    /// and queues the second; the count finds the same two Patients and
+    /// does neither: it only logs the undecodable row
+    /// (`Undecodable::drain_or_log`, `queue_repair`; `repair.rs`, "Step 6's
+    /// contract"). Planted, so the tenant is `test-planted-` (#127).
+    #[tokio::test]
+    async fn a_date_plan_skips_undecodable_rows_and_a_count_queues_nothing() {
+        use crate::core::SearchProvider;
+
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-planted-engine-date-plan");
+        let made = create_born(&backend, &tenant, &["2020-03-10", "2020-03-13"]).await;
+        let at = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        for (id, day, version) in [
+            ("no-tag", "2020-03-11", None),
+            (made[0].1.as_str(), "2020-03-20", Some(99_i32)),
+        ] {
+            backend
+                .session
+                .execute(
+                    "INSERT INTO date_index \
+                     (tenant_id, resource_type, param, start, id, end, version_id) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        Value::from(tenant.tenant_id().as_str()),
+                        Value::from("Patient"),
+                        Value::from("birthdate"),
+                        Value::from(at(&format!("{day}T00:00:00Z"))),
+                        Value::from(id),
+                        Value::from(at(&format!("{day}T23:59:59.999Z"))),
+                        Value::from(version),
+                    ],
+                    StatementKind::Write,
+                )
+                .await
+                .expect("plant");
+        }
+        let query = SearchQuery::new("Patient")
+            .with_parameter(birthdate("2020-03"))
+            .with_count(10);
+        let repair_probe = super::super::repair_probe::take;
+        repair_probe();
+
+        let before = backend.repair_stats();
+        assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 2);
+        assert_eq!(repair_probe(), 0, "a count queued a repair");
+        assert_eq!(
+            backend.repair_stats().since(&before).undecodable_rows,
+            0,
+            "a count only logs the row"
+        );
+
+        let before = backend.repair_stats();
+        let page = backend.search(&tenant, &query).await.expect("search");
+        assert_eq!(
+            ids(std::slice::from_ref(&page)),
+            [made[0].1.clone(), made[1].1.clone()],
+            "start order, the stale position dropped"
+        );
+        assert_eq!(repair_probe(), 1, "a page queues the stale row");
+        let ran = backend.repair_stats().since(&before);
+        assert_eq!(ran.undecodable_rows, 1, "{ran:?}");
+    }
+
+    /// `_lastUpdated` beside the date plan (#132) is applied on R1: the plan
+    /// streams the date tables, which `_lastUpdated` does not slice, so the
+    /// oldest Patient passes the tag check and must be dropped there (5.8).
+    /// The planner gives this query to the type scan (G20), so the date plan
+    /// is driven here directly; `search` and `search_count` must agree.
+    #[tokio::test]
+    async fn a_date_plan_drops_a_candidate_outside_last_updated_at_r1() {
+        use crate::core::SearchProvider;
+
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-engine-date-last-updated");
+        let made = create_born(
+            &backend,
+            &tenant,
+            &["2020-03-10", "2020-03-11", "2020-03-12"],
+        )
+        .await;
+        let after = made[0]
+            .0
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let date = birthdate("2020-03");
+        let query = SearchQuery::new("Patient")
+            .with_parameter(date.clone())
+            .with_parameter(crate::types::SearchParameter {
+                name: "_lastUpdated".to_string(),
+                param_type: crate::types::SearchParamType::Date,
+                values: vec![crate::types::SearchValue::parse(&format!("gt{after}"))],
+                ..Default::default()
+            })
+            .with_count(10);
+        let plan = super::super::date::compile(
+            &date,
+            &super::super::CompileCtx {
+                resource_type: "Patient",
+                definition: None,
+            },
+        )
+        .expect("compile");
+        let newer = [made[1].1.clone(), made[2].1.clone()];
+
+        let page = backend
+            .plan_search(&tenant, &query, plan.as_ref(), &Checks::none())
+            .await
+            .expect("plan search");
+        assert_eq!(ids(std::slice::from_ref(&page)), newer, "start order");
+        assert_eq!(
+            backend
+                .plan_count(&tenant, &query, plan.as_ref(), &Checks::none())
+                .await
+                .unwrap(),
+            2
+        );
+
+        let page = backend.search(&tenant, &query).await.expect("search");
+        let mut found = ids(std::slice::from_ref(&page));
+        found.sort();
+        let mut expected = newer.to_vec();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 2);
+    }
 }

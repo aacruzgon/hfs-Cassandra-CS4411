@@ -1,7 +1,7 @@
 # ADR-anastasiabryz-0008: The 100,000-resource paging run is a report-only CI job started by hand, not a step of a required check
 
 - **Date:** 2026-11-28
-- **Status:** accepted
+- **Status:** accepted; partly superseded by ADR-anastasiabryz-0012 (who writes the job)
 - **Context:**
     - #129's exit criterion has two halves: "`search/pagination_tests.rs` adapted to the backend passes; paging through all 100,000 benchmark resources, with no writes during the run, yields exactly 100,000 distinct ids" (roadmap `development-roadmap.md:519`). #129 leaves where the second half runs to my ADR: "Whether it also runs in CI, as a report-only or dispatch-only job and on which tier, is a decision for your ADR. 'Done' means passing on CI (`development-roadmap.md:9`), and a workflow change goes through the workflow's owner, Sam (#127)."
     - **The run, on my node** (2026-11-28, `cassandra/step6-framework` at `dc473c279`; Apple M2, 16 GiB; the `docker/cassandra/` single node, Cassandra 5.0.9, 3 GiB, 1 GB heap):

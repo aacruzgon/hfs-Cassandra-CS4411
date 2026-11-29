@@ -70,7 +70,7 @@ use crate::error::{BackendError, SearchError, StorageError, StorageResult};
 use crate::search::{ExtractedValue, SearchParameterDefinition, SearchParameterRegistry};
 use crate::tenant::TenantContext;
 use crate::types::{
-    IncludeType, Page, PageInfo, PaginationCapability, ResultModeCapability,
+    ContainedMode, IncludeType, Page, PageInfo, PaginationCapability, ResultModeCapability,
     SearchParamFullCapability, SearchParamType, SearchQuery, SortDirection, SpecialSearchParam,
     StoredResource, SummaryMode,
 };
@@ -119,7 +119,7 @@ pub(crate) struct LoadedResource {
 /// fixed order (walkthrough 5.8, ADR-aacruzgon-0027), most specific first.
 /// The planner takes the lowest across the whole query; ties go by query
 /// order.
-#[allow(dead_code)] // The modules' plans (#130–#132) return the token, URI and date ranks.
+#[allow(dead_code)] // The modules' plans (#130, #131) return the token and URI ranks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Drive {
     /// The framework's own `_id` plan (walkthrough 5.4).
@@ -193,7 +193,6 @@ impl Undecodable {
     /// Records one row of `table` that could not be decoded. `error` is
     /// logged as is, so it must name no indexed value: a token code or a URI
     /// can be an identifier.
-    #[allow(dead_code)] // The modules' plans (#130–#132) call it.
     pub(crate) fn skip(&self, table: &'static str, error: impl Into<String>) {
         self.0.lock().push((table, error.into()));
     }
@@ -204,10 +203,19 @@ impl Undecodable {
             repairs.skip_undecodable(table, &error);
         }
     }
+
+    /// Hands every recorded row to `repairs`; with none, as for a count,
+    /// to a context that only logs them, since it never runs.
+    fn drain_or_log(&self, repairs: Option<&mut RepairContext>, tenant_id: &str) {
+        match repairs {
+            Some(repairs) => self.drain_into(repairs),
+            None => self.drain_into(&mut RepairContext::new(tenant_id)),
+        }
+    }
 }
 
 /// What every read of a search needs.
-#[allow(dead_code)] // The modules' plans (#130–#132) read `session`, `budget`, `batch_rows` and `undecodable`.
+#[allow(dead_code)] // No plan reads `budget` yet; token and URI (#130, #131) may.
 pub(crate) struct ReadCtx<'a> {
     pub(crate) tenant: &'a TenantContext,
     pub(crate) resource_type: &'a str,
@@ -221,7 +229,7 @@ pub(crate) struct ReadCtx<'a> {
 }
 
 /// What a module's `compile` gets besides the parameter itself.
-#[allow(dead_code)] // The modules' `compile` (#130–#132) reads it.
+#[allow(dead_code)] // The modules' `compile` (#130, #131) reads it.
 pub(crate) struct CompileCtx<'a> {
     pub(crate) resource_type: &'a str,
     /// The parameter's registered definition, when the tenant's registry has
@@ -230,7 +238,7 @@ pub(crate) struct CompileCtx<'a> {
 }
 
 /// One parameter of a search, compiled by its module (ADR-anastasiabryz-0001).
-#[allow(dead_code)] // `param` is for the modules' messages (#130–#132).
+#[allow(dead_code)] // `param` is for the modules' messages (#130, #131).
 #[async_trait]
 pub(crate) trait ParamPlan: Send + Sync {
     /// The parameter's name.
@@ -345,10 +353,15 @@ fn special_params() -> Vec<SpecialSearchParam> {
 ///    `validate_date_values` (400 `InvalidDateValue`),
 ///    `validate_value_presence` (400 `EmptyValue`) and
 ///    `reject_unsupported_metadata_modifier` (400 `UnsupportedModifier`);
-/// 2. `_text` and `_content` (501 `TextSearchNotAvailable`) and `_filter`
-///    (501 `UnsupportedCapability`), by name and before the type check,
-///    which would otherwise answer 400 for R4's string-typed `_text` and
-///    `_content` (C10, C11);
+/// 2. `_text` and `_content` (501 `TextSearchNotAvailable`), `_filter`, and
+///    `_contained=true|both` (501 `UnsupportedCapability`), by name and
+///    before the type check, which would otherwise answer 400 for R4's
+///    string-typed `_text` and `_content` (C10, C11). `_contained` gets the
+///    501 and issue `not-supported` that REST gives first for a backend
+///    without `supports_contained_search` (`rest/src/handlers/search.rs`,
+///    and the compartment handler's `validate_out_of_band`). `_containedType`
+///    only says what a contained match returns, so without `_contained` it
+///    changes nothing and is not refused;
 /// 3. a parameter type other than token, date and URI (400
 ///    `UnsupportedParameterType`);
 /// 4. any modifier (400 `UnsupportedModifier`);
@@ -369,6 +382,9 @@ pub(super) fn validate(query: &SearchQuery) -> StorageResult<()> {
             "_filter" => return Err(unsupported("_filter")),
             _ => {}
         }
+    }
+    if query.contained != ContainedMode::Off {
+        return Err(unsupported("_contained"));
     }
 
     if let Some(param) = query
@@ -728,7 +744,6 @@ mod tests {
         for (module, compiled) in [
             ("token", token::compile(&param, &ctx)),
             ("uri", uri::compile(&param, &ctx)),
-            ("date", date::compile(&param, &ctx)),
         ] {
             assert!(
                 matches!(
@@ -1055,7 +1070,7 @@ impl CassandraBackend {
                 filter,
                 position,
                 budget,
-                repairs,
+                Some(repairs),
                 Some(page_size + 1),
             )
             .await?;
@@ -1066,7 +1081,8 @@ impl CassandraBackend {
     /// batches after `position`, and tag-checks each row that passes
     /// `filter` and the FHIR version (walkthrough 5.1). With `keep` set,
     /// returns the first `keep` kept resources; with `None`, reads to the
-    /// end and only counts them (`search_count`, 5.9).
+    /// end and only counts them (`search_count`, 5.9). `repairs` is `None`
+    /// for a count, which queues none (`repair.rs`, "Step 6's contract").
     #[allow(clippy::too_many_arguments)]
     async fn type_scan(
         &self,
@@ -1076,7 +1092,7 @@ impl CassandraBackend {
         filter: &LastUpdatedFilter,
         position: Position,
         budget: &CandidateBudget,
-        repairs: &mut RepairContext,
+        mut repairs: Option<&mut RepairContext>,
         keep: Option<usize>,
     ) -> StorageResult<TypeScan> {
         let tenant_id = tenant.tenant_id().as_str();
@@ -1129,8 +1145,8 @@ impl CassandraBackend {
                 }
             })
             .buffered(R1_CONCURRENCY);
-        // In order: the tag check, which queues what it hides for repair,
-        // and the FHIR version on R1 (G34).
+        // In order: the tag check, which queues what it hides for repair
+        // (a page only), and the FHIR version on R1 (G34).
         let tagged = read.filter_map(|read| {
             let tagged = read.and_then(|(row, r1)| match r1 {
                 Some(r1) if !r1.is_deleted() && Some(r1.version_id) == row.version_id => {
@@ -1141,7 +1157,9 @@ impl CassandraBackend {
                     Ok(Some((row, r1, resource)))
                 }
                 r1 => {
-                    queue_hidden(repairs, resource_type, &row, r1);
+                    if let Some(repairs) = repairs.as_deref_mut() {
+                        queue_hidden(repairs, resource_type, &row, r1);
+                    }
                     Ok(None)
                 }
             });
@@ -1173,7 +1191,7 @@ impl CassandraBackend {
             }
         }
         drop(checked);
-        undecodable.drain_into(repairs);
+        undecodable.drain_or_log(repairs, tenant_id);
         Ok(scan)
     }
 
@@ -1222,6 +1240,10 @@ impl CassandraBackend {
     /// order, with `_lastUpdated` (a residual on `resources.last_updated`)
     /// and the query's FHIR version applied (G34). Every id read is a
     /// candidate point-read, charged to `budget` (G27).
+    ///
+    /// `ids` is deduplicated (`id_set`) and every id is charged whether or
+    /// not it exists, so more ids than the cap is refused before any read,
+    /// with the error the budget gives at the first id past it.
     async fn live_by_id(
         &self,
         tenant: &TenantContext,
@@ -1231,6 +1253,13 @@ impl CassandraBackend {
         filter: &LastUpdatedFilter,
         budget: &CandidateBudget,
     ) -> StorageResult<Vec<(DateTime<Utc>, StoredResource)>> {
+        if ids.len() > budget.max {
+            return Err(SearchError::TooManyResults {
+                count: budget.max + 1,
+                max: budget.max,
+            }
+            .into());
+        }
         let tenant_id = tenant.tenant_id().as_str();
         let resource_type = query.resource_type.as_str();
         let undecodable = Undecodable::default();
@@ -1323,7 +1352,7 @@ impl CassandraBackend {
     /// compiled by its module (ADR-anastasiabryz-0001) with its registered
     /// definition: the type's own, or a common parameter's under
     /// `Resource`. A module that has not landed refuses its parameter, so
-    /// the search answers 501 (`token.rs`, `uri.rs`, `date.rs`).
+    /// the search answers 501 (`token.rs`, `uri.rs`).
     fn compile_modules(
         &self,
         tenant: &TenantContext,
@@ -1443,7 +1472,7 @@ impl CassandraBackend {
 
     /// A filtered `search_count` on `resources_by_type`: the stream of 5.1
     /// run to the end, with tag checks, under the cap; it queues no repairs
-    /// (walkthrough 5.9).
+    /// (walkthrough 5.9; `repair.rs`, "Step 6's contract").
     async fn type_count(
         &self,
         tenant: &TenantContext,
@@ -1452,7 +1481,6 @@ impl CassandraBackend {
     ) -> StorageResult<u64> {
         let filter = LastUpdatedFilter::of(query)?;
         let budget = CandidateBudget::new(max_candidates());
-        let mut unrun = RepairContext::new(tenant.tenant_id().as_str());
         let scan = self
             .type_scan(
                 tenant,
@@ -1461,7 +1489,7 @@ impl CassandraBackend {
                 &filter,
                 Position::First(Order::Default),
                 &budget,
-                &mut unrun,
+                None,
                 None,
             )
             .await?;
@@ -1694,8 +1722,42 @@ fn queue_hidden(
         return;
     };
     match StaleIndexRow::new(IndexKey::ResourcesByType, Some(row.last_updated), tag) {
-        Ok(stale) => repairs.queue(resource_type, &row.id, r1, vec![stale]),
+        Ok(stale) => queue_repair(repairs, resource_type, &row.id, r1, vec![stale]),
         Err(error) => repairs.skip_undecodable("resources_by_type", &error),
+    }
+}
+
+/// Queues one candidate's stale rows: the only way the search queues a
+/// repair, so a test can see whether a count queued one.
+fn queue_repair(
+    repairs: &mut RepairContext,
+    resource_type: &str,
+    id: &str,
+    r1: Option<ResourceRow>,
+    stale: Vec<StaleIndexRow>,
+) {
+    #[cfg(test)]
+    repair_probe::queued();
+    repairs.queue(resource_type, id, r1, stale);
+}
+
+/// Test-only: how many times this thread's searches called
+/// [`queue_repair`]. Thread-local, as `TEST_MAX_CANDIDATES` is.
+#[cfg(test)]
+mod repair_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static QUEUED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn queued() {
+        QUEUED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The calls since the last `take`, and resets the count.
+    pub(super) fn take() -> usize {
+        QUEUED.with(|n| n.replace(0))
     }
 }
 
@@ -1815,6 +1877,29 @@ mod validation_tests {
             refusal(&query(vec![filter])),
             StorageError::Backend(BackendError::UnsupportedCapability { .. })
         ));
+    }
+
+    /// `_contained=true|both` is 501 `UnsupportedCapability` by name, the
+    /// status and issue REST gives a backend without contained search, and
+    /// before the type check; `false`, the default, and `_containedType`
+    /// alone are served (search.html#contained).
+    #[test]
+    fn contained_true_or_both_is_501_unsupported_capability_before_the_type_check() {
+        for mode in [ContainedMode::On, ContainedMode::Both] {
+            let mut contained = query(vec![param("name", SearchParamType::String, "smith")]);
+            contained.contained = mode;
+            assert!(
+                matches!(
+                    refusal(&contained),
+                    StorageError::Backend(BackendError::UnsupportedCapability { ref capability, .. })
+                        if capability == "_contained"
+                ),
+                "{mode:?}"
+            );
+        }
+        let mut container_only = query(vec![gender()]);
+        container_only.contained_return = crate::types::ContainedReturn::Contained;
+        validate(&container_only).unwrap();
     }
 
     #[test]
@@ -2137,6 +2222,35 @@ mod node_tests {
                 BackendError::UnsupportedCapability { .. }
             ))
         ));
+    }
+
+    /// `_contained=true|both` is refused when the backend is called
+    /// directly, for search and count. Without the check an unfiltered
+    /// query answers as if `_contained` were absent, from top-level
+    /// resources only, with no contained resource ever matched.
+    #[tokio::test]
+    async fn search_and_search_count_refuse_contained() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-validation-contained");
+        create_patients(&backend, &tenant, 1).await;
+        for mode in [ContainedMode::On, ContainedMode::Both] {
+            let mut query = SearchQuery::new("Patient");
+            query.contained = mode;
+            let refused = |result: &StorageResult<_>| {
+                matches!(
+                    result,
+                    Err(StorageError::Backend(BackendError::UnsupportedCapability { capability, .. }))
+                        if capability == "_contained"
+                )
+            };
+            let search = backend.search(&tenant, &query).await.map(|_| ());
+            assert!(refused(&search), "search, {mode:?}: {search:?}");
+            let count = backend.search_count(&tenant, &query).await.map(|_| ());
+            assert!(refused(&count), "search_count, {mode:?}: {count:?}");
+        }
     }
 
     fn fresh_tenant(label: &str) -> TenantContext {
@@ -2642,6 +2756,54 @@ mod node_tests {
         assert_eq!(ran.queued, 1, "the stale row was queued: {ran:?}");
     }
 
+    /// A filtered `search_count` hides a stale type row and queues no
+    /// repair (`repair.rs`, "Step 6's contract"; walkthrough 5.9); a page
+    /// of the same query queues it. Planted, so the tenant is
+    /// `test-planted-` (#127).
+    #[tokio::test]
+    async fn a_filtered_count_queues_no_repair() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-planted-search-count-no-repair");
+        let ids = create_patients(&backend, &tenant, 2).await;
+        let version = crate::backends::cassandra::test_support::test_fhir_version();
+        backend
+            .session
+            .execute(
+                "INSERT INTO resources_by_type \
+                 (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                    Value::from(Utc::now() + chrono::Duration::hours(1)),
+                    Value::from(ids[0].as_str()),
+                    Value::from(99_i32),
+                    Value::from(version.as_mime_param()),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .expect("plant");
+        let filtered = last_updated(&[&["ge2000-01-01".to_string()]]);
+        super::repair_probe::take();
+
+        assert_eq!(backend.search_count(&tenant, &filtered).await.unwrap(), 2);
+        assert_eq!(super::repair_probe::take(), 0, "a count queued a repair");
+
+        backend
+            .search(&tenant, &filtered.with_count(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            super::repair_probe::take(),
+            1,
+            "a page queues the stale row"
+        );
+    }
+
     /// With a FHIR version named, the type scan drops another version's
     /// `resources_by_type` rows on the row's own column, before any point
     /// read (G34): a planted row of another version is never read, so it is
@@ -2686,6 +2848,159 @@ mod node_tests {
             1,
             "without a version, the row is read and hidden as an orphan"
         );
+    }
+
+    /// A FHIR version this build has besides the one the tests write. Only a
+    /// build of two versions has one: with R4 alone, every R1 row decodes to
+    /// R4 and the R1 check can never drop a resource.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    fn other_fhir_version() -> helios_fhir::FhirVersion {
+        let written = crate::backends::cassandra::test_support::test_fhir_version();
+        *helios_fhir::FhirVersion::enabled_versions()
+            .iter()
+            .find(|version| **version != written)
+            .expect("R4 and R5 are both enabled")
+    }
+
+    /// A `resources_by_type` row with no `fhir_version` passes the type
+    /// scan's row filter, so only the R1 check drops its resource when the
+    /// query names another version (G34). With the resource's own version,
+    /// it is found. Planted, so the tenant is `test-planted-` (#127). Needs
+    /// two FHIR versions in the build: CI's all-versions job runs it.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[tokio::test]
+    async fn the_type_scan_drops_another_version_at_r1_when_the_row_has_none() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-planted-search-version-r1");
+        let ids = create_patients(&backend, &tenant, 2).await;
+        let rows = backend
+            .session
+            .rows(
+                "SELECT last_updated, id FROM resources_by_type \
+                 WHERE tenant_id = ? AND resource_type = ?",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                ],
+                StatementKind::Read,
+            )
+            .await
+            .expect("read the type rows");
+        let at: DateTime<Utc> = rows
+            .iter()
+            .find(|row| IntoRustByName::<String>::get_r_by_name(*row, "id").unwrap() == ids[0])
+            .expect("the first Patient's row")
+            .get_r_by_name("last_updated")
+            .unwrap();
+        backend
+            .session
+            .execute(
+                "UPDATE resources_by_type SET fhir_version = null \
+                 WHERE tenant_id = ? AND resource_type = ? AND last_updated = ? AND id = ?",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                    Value::from(at),
+                    Value::from(ids[0].as_str()),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .expect("plant");
+        let page_ids = |page: &SearchResult| -> std::collections::BTreeSet<String> {
+            page.resources
+                .items
+                .iter()
+                .map(|resource| resource.id().to_string())
+                .collect()
+        };
+        let other = other_fhir_version();
+        let written = crate::backends::cassandra::test_support::test_fhir_version();
+
+        let page = backend
+            .search(
+                &tenant,
+                &SearchQuery::new("Patient")
+                    .with_fhir_version(other)
+                    .with_count(10),
+            )
+            .await
+            .expect("search");
+        assert!(
+            page_ids(&page).is_empty(),
+            "{other:?}: R1 says {written:?}, so the row with no version is dropped"
+        );
+        // A `_lastUpdated` count runs the same scan to the end.
+        let since = last_updated(&[&["gt2000-01-01".to_string()]]).with_fhir_version(other);
+        assert_eq!(backend.search_count(&tenant, &since).await.unwrap(), 0);
+
+        let page = backend
+            .search(
+                &tenant,
+                &SearchQuery::new("Patient")
+                    .with_fhir_version(written)
+                    .with_count(10),
+            )
+            .await
+            .expect("search");
+        assert_eq!(
+            page_ids(&page),
+            ids.iter().cloned().collect(),
+            "{written:?}: the row with no version passes and R1 agrees"
+        );
+    }
+
+    /// `_id` reads no index row, so the R1 check is its only FHIR version
+    /// check (G34): another version finds nothing, the resource's own finds
+    /// it, in the page and in the count. Needs two FHIR versions in the
+    /// build: CI's all-versions job runs it.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[tokio::test]
+    async fn an_id_search_drops_another_version_at_r1() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-id-version");
+        let ids = create_patients(&backend, &tenant, 2).await;
+        let by_id = SearchQuery::new("Patient")
+            .with_parameter(crate::types::SearchParameter {
+                name: "_id".to_string(),
+                param_type: SearchParamType::Token,
+                values: ids
+                    .iter()
+                    .map(|id| crate::types::SearchValue::parse(id))
+                    .collect(),
+                ..Default::default()
+            })
+            .with_count(10);
+        let other = other_fhir_version();
+        let written = crate::backends::cassandra::test_support::test_fhir_version();
+
+        let query = by_id.clone().with_fhir_version(other);
+        let page = backend.search(&tenant, &query).await.expect("search");
+        assert!(
+            page.resources.items.is_empty(),
+            "{other:?}: R1 says {written:?}"
+        );
+        assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 0);
+
+        let query = by_id.with_fhir_version(written);
+        let page = backend.search(&tenant, &query).await.expect("search");
+        let mut found: Vec<String> = page
+            .resources
+            .items
+            .iter()
+            .map(|resource| resource.id().to_string())
+            .collect();
+        found.sort();
+        let mut expected = ids.clone();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 2);
     }
 
     /// Observations of three kinds: members of `Patient/p1` through
@@ -3193,6 +3508,42 @@ mod node_tests {
         );
     }
 
+    /// An `_id` list longer than the cap is 422 before any read, for search
+    /// and count, with the error the 4th read would give: the set is
+    /// deduplicated first, so 5 values naming 3 ids are served (G27).
+    #[tokio::test]
+    async fn an_id_list_past_the_cap_is_refused_before_any_read() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-cap-ids");
+        let _cap = TestCap::set(3);
+
+        let past = id_query(&["a", "b", "c", "d", "a"]);
+        let before = backend.statement_counts();
+        assert!(is_too_many(&backend.search(&tenant, &past).await, 4, 3));
+        assert!(is_too_many(
+            &backend.search_count(&tenant, &past).await,
+            4,
+            3
+        ));
+        assert_eq!(
+            backend.statement_counts().since(&before).read,
+            0,
+            "refused before any R1 read"
+        );
+
+        let at_cap = id_query(&["a", "b", "c", "a", "b"]);
+        let before = backend.statement_counts();
+        assert_eq!(backend.search_count(&tenant, &at_cap).await.unwrap(), 0);
+        assert_eq!(
+            backend.statement_counts().since(&before).read,
+            3,
+            "one read per distinct id"
+        );
+    }
+
     /// A compartment count past the cap is 422, never a count of the
     /// members found so far (walkthrough 5.11, "Cap").
     #[tokio::test]
@@ -3264,7 +3615,8 @@ mod node_tests {
 
     /// The planner compiles each parameter through its own module: until a
     /// module lands, its `compile` refuses, so the search answers 501 naming
-    /// that module's issue; `search_count` the same.
+    /// that module's issue; `search_count` the same. Date (#132) has landed,
+    /// so its search answers from the date indexes instead.
     #[tokio::test]
     async fn each_parameter_type_is_compiled_by_its_module() {
         let Some(backend) = backend().await else {
@@ -3287,10 +3639,6 @@ mod node_tests {
                 one("_profile", SearchParamType::Uri, "http://example.org/p"),
                 "#131",
             ),
-            (
-                one("birthdate", SearchParamType::Date, "ge1980-01-01"),
-                "#132",
-            ),
         ] {
             let name = query.parameters[0].name.clone();
             for result in [
@@ -3306,5 +3654,29 @@ mod node_tests {
                 }
             }
         }
+
+        // R4 search.html#prefix: `ge` matches a value whose range reaches
+        // 1980-01-01 or later, so 1985 matches and 1970 does not.
+        let mut born = Vec::new();
+        for birth_date in ["1985-06-01", "1970-06-01"] {
+            let stored = crate::core::ResourceStorage::create(
+                &backend,
+                &tenant,
+                "Patient",
+                serde_json::json!({ "resourceType": "Patient", "birthDate": birth_date }),
+                crate::backends::cassandra::test_support::test_fhir_version(),
+            )
+            .await
+            .expect("create");
+            born.push(stored.id().to_string());
+        }
+        let query = one("birthdate", SearchParamType::Date, "ge1980-01-01");
+        let page = backend.search(&tenant, &query).await.expect("date search");
+        let ids: Vec<_> = page.resources.items.iter().map(|r| r.id()).collect();
+        assert_eq!(ids, [born[0].as_str()]);
+        assert_eq!(
+            backend.search_count(&tenant, &query).await.expect("count"),
+            1
+        );
     }
 }

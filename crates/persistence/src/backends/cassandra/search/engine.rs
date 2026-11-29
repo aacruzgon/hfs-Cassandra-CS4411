@@ -6,10 +6,10 @@
 //!
 //! 1. charges the candidate cap and point-reads R1 (5.1, steps 4 and 7);
 //! 2. runs the tag check: kept only if R1 exists, is live, and one of the
-//!    candidate's index rows carries R1's `version_id`. Every row tagged
-//!    otherwise is stale and is queued for repair with this R1 (`repair.rs`,
-//!    "Step 6's contract"), so a hidden candidate and a kept one with a
-//!    leftover row are both repaired;
+//!    candidate's index rows carries R1's `version_id`. On a page, every row
+//!    tagged otherwise is stale and is queued for repair with this R1
+//!    (`repair.rs`, "Step 6's contract"), so a hidden candidate and a kept
+//!    one with a leftover row are both repaired; a count queues none;
 //! 3. applies the residuals on R1's columns: the FHIR version (G34) and
 //!    `_lastUpdated` on `resources.last_updated` (5.8);
 //! 4. checks the candidate against the rest of the search: the driving
@@ -36,7 +36,7 @@ use super::paging::{self, OrderKey};
 use super::planner::Checks;
 use super::{
     BATCH_ROWS, CandidateBudget, DEFAULT_PAGE_SIZE, ParamPlan, R1_CONCURRENCY, ReadCtx,
-    Undecodable, finish_page_in, max_candidates, stored_resource,
+    Undecodable, finish_page_in, max_candidates, queue_repair, stored_resource,
 };
 use crate::backends::cassandra::backend::CassandraBackend;
 use crate::backends::cassandra::index_keys::IndexKey;
@@ -83,7 +83,7 @@ impl CassandraBackend {
                 &filter,
                 &position,
                 &budget,
-                &mut repairs,
+                Some(&mut repairs),
                 Some(page_size + 1),
             )
             .await;
@@ -98,7 +98,7 @@ impl CassandraBackend {
 
     /// Every match of `driver`, counted: the stream run to the end, with
     /// tag checks, under the cap; a filtered `search_count` queues no
-    /// repairs (walkthrough 5.9).
+    /// repairs (walkthrough 5.9; `repair.rs`, "Step 6's contract").
     pub(super) async fn plan_count(
         &self,
         tenant: &TenantContext,
@@ -108,11 +108,10 @@ impl CassandraBackend {
     ) -> StorageResult<u64> {
         let filter = LastUpdatedFilter::of(query)?;
         let budget = CandidateBudget::new(max_candidates());
-        let mut unrun = RepairContext::new(tenant.tenant_id().as_str());
         let first = paging::Position::First(driver.order());
         let scan = self
             .plan_scan(
-                tenant, query, driver, checks, &filter, &first, &budget, &mut unrun, None,
+                tenant, query, driver, checks, &filter, &first, &budget, None, None,
             )
             .await?;
         Ok(scan.matched as u64)
@@ -120,6 +119,8 @@ impl CassandraBackend {
 
     /// The loop of the module docs. With `keep` set, returns the first
     /// `keep` kept resources; with `None`, reads to the end and only counts.
+    /// `repairs` is `None` for a count, which queues none (`repair.rs`,
+    /// "Step 6's contract").
     #[allow(clippy::too_many_arguments)]
     async fn plan_scan(
         &self,
@@ -130,7 +131,7 @@ impl CassandraBackend {
         filter: &LastUpdatedFilter,
         position: &paging::Position,
         budget: &CandidateBudget,
-        repairs: &mut RepairContext,
+        mut repairs: Option<&mut RepairContext>,
         keep: Option<usize>,
     ) -> StorageResult<PlanScan> {
         let tenant_id = tenant.tenant_id().as_str();
@@ -169,28 +170,33 @@ impl CassandraBackend {
                 }
                 previous = Some(key);
 
-                // The tag check (5.1, step 4).
+                // The tag check (5.1, step 4), which on a page queues every
+                // stale row for repair.
                 let live_version = r1
                     .as_ref()
                     .filter(|r1| !r1.is_deleted())
                     .map(|r1| r1.version_id);
-                let stale: Vec<StaleIndexRow> = candidate
-                    .rows
-                    .iter()
-                    .filter(|row| Some(row.version_id) != live_version)
-                    .filter_map(|row| {
-                        StaleIndexRow::new(row.key.clone(), row.last_updated, row.version_id)
-                            .map_err(|error| repairs.skip_undecodable(table_of(&row.key), &error))
-                            .ok()
-                    })
-                    .collect();
+                if let Some(repairs) = repairs.as_deref_mut() {
+                    let stale: Vec<StaleIndexRow> = candidate
+                        .rows
+                        .iter()
+                        .filter(|row| Some(row.version_id) != live_version)
+                        .filter_map(|row| {
+                            StaleIndexRow::new(row.key.clone(), row.last_updated, row.version_id)
+                                .map_err(|error| {
+                                    repairs.skip_undecodable(table_of(&row.key), &error)
+                                })
+                                .ok()
+                        })
+                        .collect();
+                    if !stale.is_empty() {
+                        queue_repair(repairs, resource_type, &candidate.id, r1.clone(), stale);
+                    }
+                }
                 let tagged = candidate
                     .rows
                     .iter()
                     .any(|row| Some(row.version_id) == live_version);
-                if !stale.is_empty() {
-                    repairs.queue(resource_type, &candidate.id, r1.clone(), stale);
-                }
                 let Some(r1) = r1.filter(|_| tagged) else {
                     return Ok(None);
                 };
@@ -243,7 +249,7 @@ impl CassandraBackend {
             }
         }
         drop(checked);
-        undecodable.drain_into(repairs);
+        undecodable.drain_or_log(repairs, tenant_id);
         Ok(scan)
     }
 }
@@ -563,6 +569,113 @@ mod node_tests {
         );
     }
 
+    /// A plan's index rows carry no FHIR version, so the R1 check is the
+    /// engine's only one (G34): with another version named, no candidate is
+    /// kept or counted; with the resources' own, every one is. Needs two FHIR
+    /// versions in the build (with R4 alone every R1 row decodes to R4): CI's
+    /// all-versions job runs it.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[tokio::test]
+    async fn a_plan_drops_another_version_at_r1() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-engine-version");
+        let made = create_patients(&backend, &tenant, 3).await;
+        let written = test_fhir_version();
+        let other = *helios_fhir::FhirVersion::enabled_versions()
+            .iter()
+            .find(|version| **version != written)
+            .expect("R4 and R5 are both enabled");
+
+        let query = SearchQuery::new("Patient")
+            .with_fhir_version(other)
+            .with_count(10);
+        let page = backend
+            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .await
+            .expect("plan search");
+        assert!(
+            page.resources.items.is_empty(),
+            "{other:?}: R1 says {written:?}"
+        );
+        assert_eq!(
+            backend
+                .plan_count(&tenant, &query, &TypeRowsPlan, &Checks::none())
+                .await
+                .unwrap(),
+            0
+        );
+
+        let query = SearchQuery::new("Patient")
+            .with_fhir_version(written)
+            .with_count(10);
+        let page = backend
+            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .await
+            .expect("plan search");
+        let mut found = ids(std::slice::from_ref(&page));
+        found.sort();
+        let mut expected: Vec<String> = made.into_iter().map(|(_, id)| id).collect();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(
+            backend
+                .plan_count(&tenant, &query, &TypeRowsPlan, &Checks::none())
+                .await
+                .unwrap(),
+            3
+        );
+    }
+
+    /// `_lastUpdated` beside a module plan is applied on R1 only: the plan
+    /// streams its own table, unsliced, so a candidate outside the slice
+    /// passes the tag check and must be dropped there (5.8). The fake plan
+    /// yields all five Patients; `gt` the third keeps the two newest, on the
+    /// page and in the count.
+    #[tokio::test]
+    async fn a_plan_drops_a_candidate_outside_last_updated_at_r1() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-engine-last-updated");
+        let mut made = Vec::new();
+        for _ in 0..5 {
+            made.extend(create_patients(&backend, &tenant, 1).await);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let after = made[2]
+            .0
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let query = SearchQuery::new("Patient")
+            .with_parameter(crate::types::SearchParameter {
+                name: "_lastUpdated".to_string(),
+                param_type: crate::types::SearchParamType::Date,
+                values: vec![crate::types::SearchValue::parse(&format!("gt{after}"))],
+                ..Default::default()
+            })
+            .with_count(10);
+
+        let page = backend
+            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .await
+            .expect("plan search");
+        assert_eq!(
+            ids(std::slice::from_ref(&page)),
+            [made[4].1.clone(), made[3].1.clone()],
+            "only the two Patients after the third"
+        );
+        assert_eq!(
+            backend
+                .plan_count(&tenant, &query, &TypeRowsPlan, &Checks::none())
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
     /// A resource the plan streams at two order keys is kept once on a page
     /// (bundle.html#bundle-unique: "A given version of a resource SHALL only
     /// appear once in each Bundle"), and a kept candidate's leftover stale
@@ -613,6 +726,48 @@ mod node_tests {
                 .unwrap(),
             2,
             "a count counts each resource once, as a page keeps it once"
+        );
+    }
+
+    /// A filtered count queues no repair (`repair.rs`, "Step 6's contract";
+    /// walkthrough 5.9), while a page of the same plan queues its stale row.
+    #[tokio::test]
+    async fn a_plan_count_queues_no_repair() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-engine-count-no-repair");
+        let made = create_patients(&backend, &tenant, 2).await;
+        let day = |n: i64| {
+            DateTime::<Utc>::from_timestamp(0, 0).unwrap() + chrono::Duration::days(10_000 + n)
+        };
+        let plan = ListPlan(vec![
+            date_candidate(day(1), &made[0].1, 1),
+            date_candidate(day(2), &made[1].1, 99), // stale: R1 is at version 1
+        ]);
+        let query = SearchQuery::new("Patient");
+        super::super::repair_probe::take();
+
+        let count = backend
+            .plan_count(&tenant, &query, &plan, &Checks::none())
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "the stale candidate is hidden");
+        assert_eq!(
+            super::super::repair_probe::take(),
+            0,
+            "a count queued a repair"
+        );
+
+        backend
+            .plan_search(&tenant, &query.with_count(10), &plan, &Checks::none())
+            .await
+            .unwrap();
+        assert_eq!(
+            super::super::repair_probe::take(),
+            1,
+            "a page queues the stale row"
         );
     }
 
@@ -992,5 +1147,176 @@ mod node_tests {
         }
         assert_eq!(found, newest_first(&made, |(_, _, female)| *female));
         assert_eq!(pages, 2);
+    }
+
+    /// Patients created one by one with these `birthDate`s, with their
+    /// stored `last_updated`.
+    async fn create_born(
+        backend: &CassandraBackend,
+        tenant: &TenantContext,
+        birth_dates: &[&str],
+    ) -> Vec<(DateTime<Utc>, String)> {
+        let mut made = Vec::new();
+        for birth_date in birth_dates {
+            let stored = crate::core::ResourceStorage::create(
+                backend,
+                tenant,
+                "Patient",
+                serde_json::json!({ "resourceType": "Patient", "birthDate": birth_date }),
+                test_fhir_version(),
+            )
+            .await
+            .expect("create");
+            made.push((stored.last_modified(), stored.id().to_string()));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        made
+    }
+
+    fn birthdate(value: &str) -> crate::types::SearchParameter {
+        crate::types::SearchParameter {
+            name: "birthdate".to_string(),
+            param_type: crate::types::SearchParamType::Date,
+            values: vec![crate::types::SearchValue::parse(value)],
+            ..Default::default()
+        }
+    }
+
+    /// The date plan (#132) driving a page and a count, beside a planted
+    /// `date_index` row with no version tag and a planted stale row of a
+    /// live Patient. The page skips the first and counts it undecodable,
+    /// and queues the second; the count finds the same two Patients and
+    /// does neither: it only logs the undecodable row
+    /// (`Undecodable::drain_or_log`, `queue_repair`; `repair.rs`, "Step 6's
+    /// contract"). Planted, so the tenant is `test-planted-` (#127).
+    #[tokio::test]
+    async fn a_date_plan_skips_undecodable_rows_and_a_count_queues_nothing() {
+        use crate::core::SearchProvider;
+
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-planted-engine-date-plan");
+        let made = create_born(&backend, &tenant, &["2020-03-10", "2020-03-13"]).await;
+        let at = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        for (id, day, version) in [
+            ("no-tag", "2020-03-11", None),
+            (made[0].1.as_str(), "2020-03-20", Some(99_i32)),
+        ] {
+            backend
+                .session
+                .execute(
+                    "INSERT INTO date_index \
+                     (tenant_id, resource_type, param, start, id, end, version_id) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        Value::from(tenant.tenant_id().as_str()),
+                        Value::from("Patient"),
+                        Value::from("birthdate"),
+                        Value::from(at(&format!("{day}T00:00:00Z"))),
+                        Value::from(id),
+                        Value::from(at(&format!("{day}T23:59:59.999Z"))),
+                        Value::from(version),
+                    ],
+                    StatementKind::Write,
+                )
+                .await
+                .expect("plant");
+        }
+        let query = SearchQuery::new("Patient")
+            .with_parameter(birthdate("2020-03"))
+            .with_count(10);
+        let repair_probe = super::super::repair_probe::take;
+        repair_probe();
+
+        let before = backend.repair_stats();
+        assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 2);
+        assert_eq!(repair_probe(), 0, "a count queued a repair");
+        assert_eq!(
+            backend.repair_stats().since(&before).undecodable_rows,
+            0,
+            "a count only logs the row"
+        );
+
+        let before = backend.repair_stats();
+        let page = backend.search(&tenant, &query).await.expect("search");
+        assert_eq!(
+            ids(std::slice::from_ref(&page)),
+            [made[0].1.clone(), made[1].1.clone()],
+            "start order, the stale position dropped"
+        );
+        assert_eq!(repair_probe(), 1, "a page queues the stale row");
+        let ran = backend.repair_stats().since(&before);
+        assert_eq!(ran.undecodable_rows, 1, "{ran:?}");
+    }
+
+    /// `_lastUpdated` beside the date plan (#132) is applied on R1: the plan
+    /// streams the date tables, which `_lastUpdated` does not slice, so the
+    /// oldest Patient passes the tag check and must be dropped there (5.8).
+    /// The planner gives this query to the type scan (G20), so the date plan
+    /// is driven here directly; `search` and `search_count` must agree.
+    #[tokio::test]
+    async fn a_date_plan_drops_a_candidate_outside_last_updated_at_r1() {
+        use crate::core::SearchProvider;
+
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-engine-date-last-updated");
+        let made = create_born(
+            &backend,
+            &tenant,
+            &["2020-03-10", "2020-03-11", "2020-03-12"],
+        )
+        .await;
+        let after = made[0]
+            .0
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let date = birthdate("2020-03");
+        let query = SearchQuery::new("Patient")
+            .with_parameter(date.clone())
+            .with_parameter(crate::types::SearchParameter {
+                name: "_lastUpdated".to_string(),
+                param_type: crate::types::SearchParamType::Date,
+                values: vec![crate::types::SearchValue::parse(&format!("gt{after}"))],
+                ..Default::default()
+            })
+            .with_count(10);
+        let plan = super::super::date::compile(
+            &date,
+            &super::super::CompileCtx {
+                resource_type: "Patient",
+                definition: None,
+            },
+        )
+        .expect("compile");
+        let newer = [made[1].1.clone(), made[2].1.clone()];
+
+        let page = backend
+            .plan_search(&tenant, &query, plan.as_ref(), &Checks::none())
+            .await
+            .expect("plan search");
+        assert_eq!(ids(std::slice::from_ref(&page)), newer, "start order");
+        assert_eq!(
+            backend
+                .plan_count(&tenant, &query, plan.as_ref(), &Checks::none())
+                .await
+                .unwrap(),
+            2
+        );
+
+        let page = backend.search(&tenant, &query).await.expect("search");
+        let mut found = ids(std::slice::from_ref(&page));
+        found.sort();
+        let mut expected = newer.to_vec();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(backend.search_count(&tenant, &query).await.unwrap(), 2);
     }
 }

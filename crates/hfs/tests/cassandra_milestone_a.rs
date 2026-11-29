@@ -540,10 +540,11 @@ async fn step3_crud_through_rest() {
 /// (`docs/Cassandra/schema/coverage.md`, section 6; #128). Several of these
 /// are refused by REST before the backend runs: an invalid date and an empty
 /// value (`InvalidParameter`, from the shared gates REST runs first, which
-/// the backend's step 1 repeats when called directly), `:exact` on a token
-/// (REST's `validate_modifier`), `:in` without a terminology server, `_query`
-/// and `Prefer: handling=strict`. The rest are refused by the backend's
-/// validation, in its order. The served
+/// the backend's step 1 repeats when called directly), a composite value
+/// with the wrong number of parts (`S6.1-composite-parts`, REST's composite
+/// gate), `:exact` on a token (REST's `validate_modifier`), `:in` without a
+/// terminology server, `_query` and `Prefer: handling=strict`. The rest are
+/// refused by the backend's validation, in its order. The served
 /// controls show that a query Cassandra can serve answers 200. Past
 /// validation, a cursor the backend did not mint is 400 (#129), and a search
 /// over the candidate cap is 422 (G27).
@@ -881,7 +882,11 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     // Over the candidate cap: 422 `TooManyResults`, issue `processing`, never
     // a partial page (`coverage.md`, "candidate cap exceeded"; G27). The cap is
     // 100,000 distinct candidates point-read (ADR-anastasiabryz-0002), and
-    // every `_id` value is one point read, so 100,001 absent ids exceed it.
+    // every distinct `_id` value counts against it, so 100,001 absent ids
+    // exceed it. Since #143's `a8272fb49`, an `_id` list over the cap is
+    // refused before any read, so this row pins that early refusal, with the
+    // budget's message. The budget itself is tested at backend level
+    // (`past_the_cap_a_search_or_count_is_too_many_results`, `search.rs`).
     // They go as a `POST _search` form body (about 0.69 MB), which no URL holds.
     let over_cap = (0..100_001)
         .map(|i| format!("x{i}"))

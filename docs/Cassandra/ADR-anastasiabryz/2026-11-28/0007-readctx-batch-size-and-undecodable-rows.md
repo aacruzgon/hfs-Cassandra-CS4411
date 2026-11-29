@@ -28,10 +28,5 @@
     - The trait surface changes: `ReadCtx` has two more fields. No module implements the trait yet, so no code breaks. Sara and Diya are told on #130, #131 and #132, as ADR 0001 requires for every interface change.
     - The batch size is a constant in `C/search.rs`; to be revisited with Step 8's measurements.
     - The large-stack extraction stays in `C/search/residual.rs`, not a shared helper. The write path's `extract_index_keys` returns index keys, not the values a residual reads, and keeps its stack size private to `C/index_keys.rs`, Sam's file. Sharing one helper is his change to make, if he wants it.
-- **AI involvement:** Claude Code (Claude Opus 5.5) proposed the two fields, the `Undecodable` sink and the count dedupe from Alan's audit points and the committed-work audit, and wrote the docs and the tests:
-    - `a_plans_undecodable_row_reaches_repair`, a fake plan that records one row: the search answers, and the repair phase counts it;
-    - the count assertion in `a_resource_is_kept_once_and_its_leftover_row_repaired`;
-    - the default-`residual` assertion in `a_module_can_implement_the_plan_trait`.
-
-    Each fails under a reverted mutation; the Cassandra lib tests pass (428). Reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
+- **AI involvement:** Claude Code (Claude Opus 5.5) proposed the two fields, the `Undecodable` sink and the count dedupe from Alan's audit points and the committed-work audit, and wrote the docs and three tests (`a_plans_undecodable_row_reaches_repair`, the count assertion in `a_resource_is_kept_once_and_its_leftover_row_repaired`, and the default-`residual` assertion in `a_module_can_implement_the_plan_trait`), each of which fails under a reverted mutation; the Cassandra lib tests pass (428). Reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
 - **Links:** #128; ADR-anastasiabryz-0001 (which this extends), 0005; Alan's audits on #133 (2026-11-27) and #141 (2026-11-28); `C/repair.rs` (`skip_undecodable`); walkthrough 5.1, 5.8, G20; PR #143.

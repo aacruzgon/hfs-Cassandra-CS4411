@@ -56,6 +56,10 @@ mod backend_skeleton;
 #[path = "cassandra/create_read.rs"]
 mod create_read;
 
+/// Step 6b parity fixtures. They run once the search dispatcher is available.
+#[path = "cassandra/search_date.rs"]
+mod search_date;
+
 /// Step 2: stored SearchParameters reloaded after a restart (item 2.2).
 #[path = "cassandra/stored_search_parameters.rs"]
 mod stored_search_parameters;

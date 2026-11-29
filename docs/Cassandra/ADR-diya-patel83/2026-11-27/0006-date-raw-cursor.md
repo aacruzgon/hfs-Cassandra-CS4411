@@ -1,0 +1,10 @@
+# ADR-diya-patel83-0006: Separate raw row resume from the public cursor
+
+- **Date:** 2026-11-27
+- **Status:** proposed
+- **Context:** Two raw rows for one resource can share an index time and ID while differing in their other endpoint. A raw LIMIT can split these rows. A batch may also contain rows that cannot become candidates because the version tag or date is unreadable.
+- **Decision:** Resume internal reads on the full three-column clustering key. Resume public searches from the two-column resource position in the table named by the Step 6d cursor.
+- **Alternatives considered:** Resuming a raw read on the public two-column key can skip a second physical row that matches. Including the raw third endpoint in the public cursor would change the agreed cursor contract.
+- **Consequences:** Internal streams and public paging use different boundaries. PR #141 resumes internal reads from the last decoded row. A separate patch for framework PR #143 retains raw Cassandra milliseconds independently of candidate decoding, reports unreadable rows, and resumes from the last readable clustering key. That patch can skip an unreadable batch and continue when its raw key is available. Step 6d owns cursor encoding and decoding, including the year-10000 round trip.
+- **AI involvement:** Codex (`gpt-6.2-sol`) drafted and revised this entry and tested one-row batches on Cassandra 5.0.9. Testing the separately saved adaptation confirmed it skipped a missing version tag and an out-of-range timestamp, reached a later valid row, and reported both skips to the dispatcher repair counter. Diya required the patch to remain separate until the compatible interface is integrated.
+- **Links:** [#129](https://github.com/aacruzgon/hfs-Cassandra-CS4411/issues/129), [cursor PR #142](https://github.com/aacruzgon/hfs-Cassandra-CS4411/pull/142), [date PR #141](https://github.com/aacruzgon/hfs-Cassandra-CS4411/pull/141), [framework PR #143](https://github.com/aacruzgon/hfs-Cassandra-CS4411/pull/143), schema walkthrough section 5.7.

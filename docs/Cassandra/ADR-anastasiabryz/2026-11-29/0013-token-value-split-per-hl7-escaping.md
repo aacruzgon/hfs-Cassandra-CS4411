@@ -1,0 +1,21 @@
+# ADR-anastasiabryz-0013: A token value is split on its first unescaped `|`, and `\|` and `\$` are unescaped, per HL7 escaping
+
+- **Date:** 2026-11-29
+- **Status:** accepted
+- **Context:**
+    - **The spec,** R4 [search.html#escaping](https://hl7.org/fhir/R4/search.html#escaping) (3.1.1.4.19): `$`, `,` and `|` are separators, and "When any of these characters appear in an actual parameter value, they must be prepended by the character `\`". [#token](https://hl7.org/fhir/R4/search.html#token) (3.1.1.4.10) gives the four forms, `[code]`, `[system]|[code]`, `|[code]` and `[system]|`.
+    - The shared parser has already split the comma list and unescaped `\,` and `\\` (`split_unescaped_commas`, `crates/persistence/src/search/value_parser.rs:28`). It leaves `\|` and `\$` for the backend (#128, #130).
+    - SQLite (`backends/sqlite/search/parameter_handlers/token.rs:83`), PostgreSQL (`backends/postgres/search/query_builder.rs:2693`) and MongoDB (`backends/mongodb/search_impl.rs:6040`) split on the first `|` and never unescape. Upstream's quantity parser does unescape its separator (`search/numeric_value.rs:189`).
+    - The design says both "follow MongoDB's split on `|`" (`cassandra-discussion.md:145`) and "after unescaping and the `|` split" (`:238`). Roadmap `:522` cites #escaping for `\|`.
+- **Decision:**
+    - `split_value` (`C/search/token.rs:128`) splits on the first `|` that isn't preceded by `\`, turns `\|` into `|` and `\$` into `$`, and leaves every other backslash as written. A later unescaped `|` stays in the code.
+    - `index_text` is applied once, to the parsed parts (`TokenPartition::new`, `:201`), as the write path stores them (`C/index_keys.rs:447-487`).
+- **Alternatives considered:**
+    - **Split on the first `|` with no unescaping, as the other three backends do.** Lost: `system\|x|code` would read system `system\` and code `x|code`, against #escaping and `:238`.
+    - **Unescape every backslash.** Lost: REST has already unescaped `\\` and `\,`, so a second pass would change values the client escaped on purpose.
+- **Consequences:**
+    - `system\|x|code` reads system `system|x`. Tests: `an_escaped_pipe_is_part_of_the_value` (`:759`), `an_escaped_dollar_is_unescaped` (`:791`), `other_backslashes_stay_as_written` (`:801`). Mutation M1 (no unescape) fails the first.
+    - Cassandra and the other backends answer an escaped `|` differently. That is a Step 8 parity row: either they change upstream, or Cassandra's row is a documented difference. `cassandra-discussion.md:145` should then say "follow MongoDB's split, after unescaping"; that doc is Alan's, so it's raised on the PR.
+    - It replaces a draft in the unpushed prototype (`1a1e15ee1`, local branch `cassandra/step6a-token-parsing`), which split on the first `|` with no unescaping. That draft was never on `main` or `origin`.
+- **AI involvement:** Claude Code (Claude Opus 5.5) proposed following the spec over the other backends, wrote the tests and mutation-checked them; reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-29.
+- **Links:** `7ed4b2306`; #130; #128; `C/search/token.rs:128`, `:201`; `crates/persistence/src/search/value_parser.rs:28`; `cassandra-discussion.md:145`, `:238`; `development-roadmap.md:522`; R4 search.html#escaping, #token.

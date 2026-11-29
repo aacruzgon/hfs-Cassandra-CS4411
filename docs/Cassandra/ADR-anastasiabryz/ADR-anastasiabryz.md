@@ -52,3 +52,6 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 | [0008](2026-11-28/0008-paging-run-is-a-dispatch-only-ci-job.md) | 2026-11-28 | The 100,000-resource paging run is a report-only CI job started by hand, not a step of a required check; corrects 0001's test count | accepted; partly superseded by ADR-anastasiabryz-0012 |
 | [0011](2026-11-28/0011-contained-refused-in-the-backend.md) | 2026-11-28 | The Cassandra backend refuses `_contained=true` and `both` with REST's 501, and doesn't refuse `_containedType` alone | accepted |
 | [0012](2026-11-28/0012-paging-job-is-our-own-workflow-file.md) | 2026-11-28 | I write the 100,000-resource paging job myself, as a new workflow file for Sam to review; partly supersedes 0008 | accepted |
+| [0013](2026-11-29/0013-token-value-split-per-hl7-escaping.md) | 2026-11-29 | A token value is split on its first unescaped `\|`, and `\\|` and `\$` are unescaped, per HL7 escaping | accepted |
+| [0014](2026-11-29/0014-mixed-token-list-ranks-as-its-weakest-form.md) | 2026-11-29 | A token comma list that mixes forms ranks as its weakest form, and reads each partition once | accepted |
+| [0017](2026-11-29/0017-full-token-batch-finishes-its-last-resource.md) | 2026-11-29 | A full batch on `token_code_index` or `token_system_index` finishes its last resource before the read resumes past it | accepted |

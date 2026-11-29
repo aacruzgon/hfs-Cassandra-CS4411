@@ -924,16 +924,34 @@ fn searchset(answer: &Answer) -> String {
     )
 }
 
-/// One printed, then asserted, spec check.
+/// One printed, then asserted, spec check. The line is read back by
+/// `.github/scripts/ci-report.py`'s `PAIR` regex, which takes a bare value
+/// only up to whitespace, `"` or `]`, so `spec_value` quotes the values that
+/// need it.
 fn spec(row: &str, expected: impl std::fmt::Display, got: impl std::fmt::Display, hfs: &Hfs) {
     let (expected, got) = (expected.to_string(), got.to_string());
-    println!("[spec row={row} expected={expected} got={got}]");
+    println!(
+        "[spec row={row} expected={} got={}]",
+        spec_value(&expected),
+        spec_value(&got)
+    );
     assert_eq!(
         got,
         expected,
         "spec row {row}; hfs output:\n{}",
         hfs.output()
     );
+}
+
+/// A `[spec …]` value as `ci-report.py` reads it whole: JSON-quoted when it
+/// is empty or holds whitespace or `]`, bare otherwise. A bare `"` is left
+/// alone, so a weak ETag stays `W/"1"`, as the parser's own test pins it.
+fn spec_value(value: &str) -> String {
+    if value.is_empty() || value.contains(|c: char| c.is_whitespace() || c == ']') {
+        serde_json::Value::from(value).to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 /// A response's status, headers and body, read once.

@@ -1,4 +1,4 @@
-# Cassandra schema: draft for the schema session
+# Cassandra schema
 
 **Status: signed off by Alan (ADR-aacruzgon-0028) and Anastasia (ADR-anastasiabryz-0010); three sign-offs pending, recorded against `67f9e0532` (PR #33's merge), roadmap item 1.4.** Each member records their sign-off, or objection, in their own ADR log against that commit; items 1.1 to 1.4 are done when all five are in. A later change to a table, key, column type or table option needs new sign-offs.
 

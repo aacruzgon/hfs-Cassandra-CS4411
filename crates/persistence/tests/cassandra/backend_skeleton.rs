@@ -170,15 +170,15 @@ async fn cassandra_stubs_refuse_with_unsupported_capability() {
     let found = backend.vread(&tenant, "Patient", "p1", "1").await.unwrap();
     assert!(found.is_none(), "vread: {found:?}");
     // The unfiltered search is real from Step 6 (#128). A parameter whose
-    // module hasn't landed still refuses: `gender` is a token, 501 until
-    // 6a (#130).
-    let gender = SearchQuery::new("Patient").with_parameter(SearchParameter {
-        name: "gender".to_string(),
-        param_type: SearchParamType::Token,
-        values: vec![SearchValue::eq("female")],
+    // module hasn't landed still refuses: `_profile` is a URI, 501 until
+    // 6c (#131).
+    let profile = SearchQuery::new("Patient").with_parameter(SearchParameter {
+        name: "_profile".to_string(),
+        param_type: SearchParamType::Uri,
+        values: vec![SearchValue::eq("http://example.org/p")],
         ..Default::default()
     });
-    let err = backend.search(&tenant, &gender).await.unwrap_err();
+    let err = backend.search(&tenant, &profile).await.unwrap_err();
     assert!(is_unsupported(&err), "search: {err:?}");
 
     match backend

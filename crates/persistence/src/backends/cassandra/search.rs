@@ -2194,11 +2194,11 @@ mod node_tests {
         );
         let mut refused = SearchQuery::new("Patient");
         refused.offset = Some(20);
-        // A token parameter: served by 6a, so still 501 until it lands.
+        // A URI parameter: served by 6c, so still 501 until it lands.
         let served = SearchQuery::new("Patient").with_parameter(crate::types::SearchParameter {
-            name: "gender".to_string(),
-            param_type: SearchParamType::Token,
-            values: vec![crate::types::SearchValue::eq("female")],
+            name: "_profile".to_string(),
+            param_type: SearchParamType::Uri,
+            values: vec![crate::types::SearchValue::eq("http://example.org/p")],
             ..Default::default()
         });
 

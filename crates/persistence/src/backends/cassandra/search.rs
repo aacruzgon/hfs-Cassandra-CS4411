@@ -119,7 +119,7 @@ pub(crate) struct LoadedResource {
 /// fixed order (walkthrough 5.8, ADR-aacruzgon-0027), most specific first.
 /// The planner takes the lowest across the whole query; ties go by query
 /// order.
-#[allow(dead_code)] // The modules' plans (#130, #131) return the token and URI ranks.
+#[allow(dead_code)] // `IdentityUri` is the URI plan's rank (#131).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Drive {
     /// The framework's own `_id` plan (walkthrough 5.4).
@@ -732,29 +732,35 @@ mod tests {
 
     #[test]
     fn every_module_stub_refuses_until_its_issue_lands() {
-        let param = SearchParameter {
-            name: "status".to_string(),
-            param_type: SearchParamType::Token,
-            ..Default::default()
-        };
         let ctx = CompileCtx {
             resource_type: "Observation",
             definition: None,
         };
-        for (module, compiled) in [
-            ("token", token::compile(&param, &ctx)),
-            ("uri", uri::compile(&param, &ctx)),
-        ] {
-            assert!(
-                matches!(
-                    compiled,
-                    Err(StorageError::Backend(
-                        BackendError::UnsupportedCapability { .. }
-                    ))
-                ),
-                "{module}::compile should refuse until its issue lands"
-            );
-        }
+        // Token (#130) has landed: it compiles, and `code` alone ranks as
+        // `Shared` (C5).
+        let status = SearchParameter {
+            name: "status".to_string(),
+            param_type: SearchParamType::Token,
+            values: vec![crate::types::SearchValue::eq("final")],
+            ..Default::default()
+        };
+        let plan = token::compile(&status, &ctx).expect("token compiles");
+        assert_eq!((plan.param(), plan.drive()), ("status", Drive::Shared));
+
+        let param = SearchParameter {
+            name: "_profile".to_string(),
+            param_type: SearchParamType::Uri,
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                uri::compile(&param, &ctx),
+                Err(StorageError::Backend(
+                    BackendError::UnsupportedCapability { .. }
+                ))
+            ),
+            "uri::compile should refuse until its issue lands"
+        );
     }
 }
 
@@ -3615,8 +3621,9 @@ mod node_tests {
 
     /// The planner compiles each parameter through its own module: until a
     /// module lands, its `compile` refuses, so the search answers 501 naming
-    /// that module's issue; `search_count` the same. Date (#132) has landed,
-    /// so its search answers from the date indexes instead.
+    /// that module's issue; `search_count` the same. Date (#132) and token
+    /// (#130) have landed, so their searches answer from their indexes
+    /// instead.
     #[tokio::test]
     async fn each_parameter_type_is_compiled_by_its_module() {
         let Some(backend) = backend().await else {
@@ -3632,14 +3639,10 @@ mod node_tests {
                 ..Default::default()
             })
         };
-        for (query, issue) in [
-            (one("gender", SearchParamType::Token, "female"), "#130"),
-            (one("_tag", SearchParamType::Token, "http://x|y"), "#130"),
-            (
-                one("_profile", SearchParamType::Uri, "http://example.org/p"),
-                "#131",
-            ),
-        ] {
+        for (query, issue) in [(
+            one("_profile", SearchParamType::Uri, "http://example.org/p"),
+            "#131",
+        )] {
             let name = query.parameters[0].name.clone();
             for result in [
                 backend.search(&tenant, &query).await.map(|_| ()),
@@ -3678,5 +3681,32 @@ mod node_tests {
             backend.search_count(&tenant, &query).await.expect("count"),
             1
         );
+
+        // R4 search.html#token: `gender=female` matches the code in any
+        // system; `_tag` with a system nobody carries matches nothing.
+        let female = crate::core::ResourceStorage::create(
+            &backend,
+            &tenant,
+            "Patient",
+            serde_json::json!({ "resourceType": "Patient", "gender": "female" }),
+            crate::backends::cassandra::test_support::test_fhir_version(),
+        )
+        .await
+        .expect("create");
+        for (query, expected) in [
+            (
+                one("gender", SearchParamType::Token, "female"),
+                vec![female.id()],
+            ),
+            (one("_tag", SearchParamType::Token, "http://x|y"), vec![]),
+        ] {
+            let page = backend.search(&tenant, &query).await.expect("token search");
+            let ids: Vec<_> = page.resources.items.iter().map(|r| r.id()).collect();
+            assert_eq!(ids, expected);
+            assert_eq!(
+                backend.search_count(&tenant, &query).await.expect("count"),
+                expected.len() as u64
+            );
+        }
     }
 }

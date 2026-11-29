@@ -15,7 +15,7 @@
     - **The merge in `paging.rs`, shared.** Not now: only token reads several partitions per parameter in Step 6, and `paging.rs` is the framework's. It moves there if URI (#131) needs one.
     - **Keep one row per candidate.** Lost: the AND check and the tag check need every row of the resource.
 - **Consequences:**
-    - Tests: `a_mixed_list_ranks_as_its_weakest_form` (`:988`), `a_comma_list_reads_every_values_partitions_once` (`:1007`), `a_code_under_two_systems_is_one_candidate_with_every_row` (`:1339`). Mutations M6 (min), M8 (oldest first) and M11 (first row only) each fail.
+    - Tests: `a_mixed_list_ranks_as_its_weakest_form` (`:988`), `a_comma_list_reads_every_values_partitions_once` (`:1007`), `a_code_under_two_systems_is_one_candidate_with_every_row` (`:1339`), `a_stale_row_of_the_same_resource_is_its_own_candidate` (`:1866`). Mutations M6 (min), M8 (oldest first) and M11 (first row only) each fail, and N4 (collapse on `id` alone) fails the last one.
     - The merge isn't shared yet; #128's open item on where it lives is answered "in `token.rs`, for now".
 - **AI involvement:** Claude Code (Claude Opus 5.5) proposed the max and the merge's place, wrote the tests and mutation-checked them; reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-29.
 - **Links:** `7ed4b2306`; #130; #128 (the mixed-form and shared-merge items); `C/search/token.rs:359-377`, `:588`; `C/search.rs` `Drive`; `cassandra-discussion.md:199`; R4 search.html#token, #combining.

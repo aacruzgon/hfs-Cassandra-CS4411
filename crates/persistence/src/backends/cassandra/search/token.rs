@@ -1856,4 +1856,95 @@ mod node_tests {
             .unwrap();
         assert_eq!(ids(&page), set(&[&long_patient]));
     }
+
+    /// The merge collapses rows on `(last_updated, id)`, not on `id` alone. A
+    /// stale v1 row of a resource, planted back at v1's `last_updated`, is
+    /// its own candidate after the live v2 one, so the tag check drops it
+    /// and repair gets its own key, and isn't folded into v2's candidate
+    /// under v2's `last_updated` (ADR-anastasiabryz-0014).
+    #[tokio::test]
+    async fn a_stale_row_of_the_same_resource_is_its_own_candidate() {
+        let Some(backend) = backend().await else {
+            return;
+        };
+        let tenant = tenant("test-planted-token-stale-same-id");
+        let tid = tenant.tenant_id().as_str().to_string();
+        let v1 = backend
+            .create(
+                &tenant,
+                "Observation",
+                observation(&[(Some(LOINC), "n4-1")]),
+                test_fhir_version(),
+            )
+            .await
+            .unwrap();
+        let id = v1.id().to_string();
+        let r1v1 = backend
+            .read_resource_row(&tid, "Observation", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut body = observation(&[(Some(LOINC), "n4-1")]);
+        body["id"] = json!(id);
+        body["status"] = json!("amended");
+        backend.update(&tenant, &v1, body).await.unwrap();
+        let r1v2 = backend
+            .read_resource_row(&tid, "Observation", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r1v2.last_updated > r1v1.last_updated);
+        backend
+            .session
+            .execute(
+                "INSERT INTO token_code_index (tenant_id, resource_type, param, code, \
+                 last_updated, id, system, version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    tid.as_str().into(),
+                    "Observation".into(),
+                    "code".into(),
+                    "n4-1".into(),
+                    r1v1.last_updated.into(),
+                    id.as_str().into(),
+                    LOINC.into(),
+                    r1v1.version_id.into(),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .unwrap();
+        let budget = CandidateBudget::new(100);
+        let undecodable = Undecodable::default();
+        let first = Position::First(paging::Order::Default);
+        for batch_rows in [100, 1] {
+            let ctx = read_ctx(
+                &backend,
+                &tenant,
+                "Observation",
+                &budget,
+                &undecodable,
+                batch_rows,
+            );
+            let candidates = collect(plan("code", &["n4-1"]).as_ref(), &ctx, &first).await;
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(|c| (c.order.at, c.id.clone()))
+                    .collect::<Vec<_>>(),
+                [
+                    (r1v2.last_updated, id.clone()),
+                    (r1v1.last_updated, id.clone())
+                ],
+                "batch {batch_rows}: one candidate per (last_updated, id)"
+            );
+            for (candidate, tag) in candidates.iter().zip([r1v2.version_id, r1v1.version_id]) {
+                assert!(!candidate.rows.is_empty(), "{candidate:?}");
+                for row in &candidate.rows {
+                    assert_eq!(row.last_updated, Some(candidate.order.at), "{candidate:?}");
+                    assert_eq!(row.version_id, tag, "{candidate:?}");
+                }
+            }
+        }
+    }
 }

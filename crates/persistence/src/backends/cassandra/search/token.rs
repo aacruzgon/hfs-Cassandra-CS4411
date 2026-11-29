@@ -16,11 +16,11 @@
 //! partition key also starts with `tenant_id` and `resource_type`.
 //!
 //! **Escaping** ([R4 search.html#escaping](https://hl7.org/fhir/R4/search.html#escaping)):
-//! REST has already split the comma list and unescaped `\,` and `\\`
-//! (`split_unescaped_commas`), leaving `\|` and `\$` for the backend. A value
-//! is split on its first `|` not written `\|`, and `\|` and `\$` are
-//! unescaped in both halves. No other backslash is touched, so nothing REST
-//! unescaped is unescaped twice.
+//! The shared parser has already split the comma list and unescaped `\,`
+//! and `\\` (`split_unescaped_commas`), leaving `\|` and `\$` for the
+//! backend. A value is split on its first `|` not written `\|`, and `\|` and
+//! `\$` are unescaped in both halves. No other backslash is touched, so
+//! nothing REST unescaped is unescaped twice.
 //!
 //! **System, code and parameter go through [`index_text`] once**, as the
 //! write path maps fresh extractions (ADR-aacruzgon-0079), so a value over
@@ -123,8 +123,9 @@ impl TokenForm {
 
 /// Splits `value` on its first `|` not written `\|`, into the system (`None`
 /// with no such `|`) and the code, unescaping `\|` and `\$` in both
-/// (search.html#escaping). Every other backslash stays as written: REST has
-/// already unescaped `\\` and `\,`. A later unescaped `|` stays in the code.
+/// (search.html#escaping). Every other backslash stays as written: the
+/// shared parser has already unescaped `\\` and `\,`. A later unescaped `|`
+/// stays in the code.
 fn split_value(value: &str) -> (Option<String>, String) {
     let mut system = None;
     let mut part = String::new();

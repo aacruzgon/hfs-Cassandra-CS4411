@@ -6,7 +6,7 @@ name: Cassandra paging 100k (report only)
 # this job. It loads patient-observation-100000.ndjson from the release
 # benchmark-datasets-2026-11-09 into hfs on a single Cassandra node, through
 # REST, then pages Patient and Observation by their next links at _count=1000
-# and _count=37 (docs/Cassandra/runs/paging_100k.py).
+# and _count=37 (.github/scripts/cassandra-paging-100k/paging_100k.py).
 #
 # Report only, and started by hand: workflow_dispatch is its only trigger, it
 # is not a required check, and its name is none of theirs. It goes red when a
@@ -216,7 +216,7 @@ jobs:
           out="$RUNNER_TEMP/ci-report/inputs/paging"
           mkdir -p "$out"
           status=0
-          python3 docs/Cassandra/runs/paging_100k.py \
+          python3 .github/scripts/cassandra-paging-100k/paging_100k.py \
             --base "http://127.0.0.1:$HFS_PORT" \
             --dataset "$PAGING_DIR/data/$DATASET" \
             --batches "$PAGING_DIR/batches" \

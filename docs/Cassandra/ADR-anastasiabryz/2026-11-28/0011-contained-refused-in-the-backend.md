@@ -20,3 +20,5 @@
     - If Cassandra ever indexes contained resources, this check goes, together with `supports_contained_search`.
 - **AI involvement:** Claude Code (Claude Opus 5.5) proposed the check and its scope, checked REST's mapping and the other backends, and mutation-checked the tests. Reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
 - **Links:** `977921aef`; #143 (Alan's review, 7246830875, note 1); #128 (row 6.1); `C/search.rs:357`, `:386-388`; `crates/rest/src/handlers/search.rs:579-584`; `crates/rest/src/error.rs:723-726`, `:1296`; `cassandra-discussion.md:380`; `development-roadmap.md:609`; R4 search.html#contained.
+
+*Update (2026-11-29): the 501 mapping is crates/rest/src/error.rs:723-727, not 723-726.*

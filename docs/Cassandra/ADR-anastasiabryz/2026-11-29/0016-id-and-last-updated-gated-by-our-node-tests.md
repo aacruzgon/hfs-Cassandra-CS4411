@@ -1,0 +1,22 @@
+# ADR-anastasiabryz-0016: Step 6's gate for `_id` and `_lastUpdated` is #143's node tests, not `meta_params_suite`; the suite moves to 6a and 6c
+
+- **Date:** 2026-11-29
+- **Status:** accepted
+- **Context:**
+    - Roadmap row 6.4 (`development-roadmap.md:99`), Step 6's exit criterion (`:508`) and the shared-suites table (`:606`) named `search/meta_params_suite.rs` as the test for `_id` and `_lastUpdated`.
+    - The suite is upstream's, for #523. Its one test, `meta_parameters_match_only_their_carrier`, has four cases: `_source` and `_profile` (URI) and `_tag` and `_security` (token) (`crates/persistence/tests/search/meta_params_suite.rs:62-89`). It never had an `_id` or `_lastUpdated` case. The roadmap assumed it did, from its name, when it was first written.
+    - I raised this on #143, and Alan agreed (7251329514, Q2) and asked me to record the substitution here. The roadmap lines are his, edited with his OK there and in his follow-up list (7251896723).
+    - The spec: `_id` and `_lastUpdated` are parameters for all resources ([R4 search.html#all](https://hl7.org/fhir/R4/search.html#all)), and so are `_tag`, `_profile` and `_security`, with `_source`; in R4, `_tag` and `_security` are token parameters and `_profile` and `_source` are URI parameters.
+- **Decision:**
+    - Step 6's gate for `_id` and `_lastUpdated` is #143's own node tests in `C/search.rs`'s `node_tests`: `an_id_search_reads_each_id_and_returns_the_live_ones_newest_first` (`:3238`), `an_id_search_pages_and_counts` (`:3273`), `last_updated_slices_return_the_matching_resources_newest_first` (`:3352`) and `last_updated_ne_pages_across_its_two_slices_and_counts` (`:3416`).
+    - `meta_params_suite` moves to the token and URI gates: its `_tag` and `_security` cases to 6a, and its `_source` and `_profile` cases to 6c.
+- **Alternatives considered:**
+    - **Add `_id` and `_lastUpdated` cases to `meta_params_suite`.** Lost: the suite is upstream's and shared with PostgreSQL (`tests/postgres_tests.rs:95-96`, `:6181`), and its scenario (a carrier and a bystander) is about meta elements, not ids or timestamps.
+    - **Keep the suite in Step 6's gate.** Lost: it can't pass on Cassandra until token and URI search exist, so Step 6 would wait on 6a and 6c for parameters it doesn't serve.
+    - **A new shared `_id`/`_lastUpdated` suite.** Not now: the node tests already cover `_id` (live ids only, newest first, paging, `search_count` and `_total`) and `_lastUpdated` (each prefix, a comma list, two ANDed, `ne` across its two slices, paging and counts), and a shared suite would be a change to upstream's test tree.
+- **Consequences:**
+    - Step 6 can close on `_id` and `_lastUpdated` without token or URI search.
+    - The suite's one test runs all four cases, so it passes as a whole only once 6a and 6c are both in. Until then, 6a can run its `_tag`/`_security` cases as a copy in `tests/cassandra/`, as row 6a already does for `token_code_system_suite`.
+    - The node tests need a Cassandra node (`HFS_TEST_CASSANDRA_URL`) and skip without one. The required `Cassandra schema (single node)` job runs them, in its `cargo test --lib backends::cassandra` step (`.github/workflows/fmt-clippy-cassandra.yml:811`).
+- **AI involvement:** Claude Code (Claude Opus 5.5) drafted the roadmap rewording and this entry, and checked the suite's cases and the four test names at `3fb4f2712`; reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-29.
+- **Links:** #143 (Alan's comments 7251329514, Q2, and 7251896723, item 1); #128 (rows 6.2 and 6.4); #130 (6a); #131 (6c); `development-roadmap.md:99`, `:508`, `:606`; `crates/persistence/tests/search/meta_params_suite.rs`; `C/search.rs:3238`, `:3273`, `:3352`, `:3416`; R4 search.html#all.

@@ -21,3 +21,5 @@
     - **To update:** `docker/cassandra/README.md`'s "CI host ports" row, to list 29742 and hfs's 29743.
 - **AI involvement:** Claude Code (Claude Opus 5.5) wrote the workflow and drafted this entry, checked by YAML parse, `bash -n` and local runs of its shell steps, not on a runner; reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
 - **Links:** `dbae62f2a`; #129; #145 (Alan's comment, 2026-11-28 20:43 UTC); ADR-anastasiabryz-0008 (partly superseded); ADR-aacruzgon-0018, 0022, 0023, 0082, 0086; `.github/workflows/benchmark-datasets.yml`, `fmt-clippy-cassandra.yml` (the models); `docs/Cassandra/runs/paging_100k.py`; `docker/cassandra/README.md` "CI host ports".
+
+*Update (2026-11-29): the script moved to .github/scripts/cassandra-paging-100k/paging_100k.py at Alan's request (7251896723).*

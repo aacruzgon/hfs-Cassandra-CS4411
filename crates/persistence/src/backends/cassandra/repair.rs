@@ -1469,10 +1469,11 @@ mod tests {
         );
     }
 
-    /// Compile-time: `run`'s future is `Send`, as the storage traits' futures must be.
+    /// Compile-time: `run_by`'s future, the one the search awaits, is `Send`,
+    /// as the storage traits' futures must be.
     fn run_is_send(context: RepairContext, backend: &CassandraBackend) {
         fn assert_send<T: Send>(_: T) {}
-        assert_send(context.run(backend));
+        assert_send(context.run_by(backend, tokio::time::Instant::now()));
     }
 
     #[test]

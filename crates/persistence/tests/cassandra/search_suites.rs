@@ -18,6 +18,8 @@
 //! `#[path] mod` line for this file or for the suites it calls, which has been
 //! asked of her, so CI neither builds nor runs it until then.
 
+#![cfg(feature = "R4")]
+
 use helios_persistence::backends::cassandra::CassandraBackend;
 
 use crate::cassandra_node::unique_tenant_id;

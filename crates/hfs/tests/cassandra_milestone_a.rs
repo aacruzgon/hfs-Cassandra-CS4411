@@ -2344,7 +2344,8 @@ impl Hfs {
 
     /// [`Hfs::start`], then each `(name, value)` of `extra` set on top, such
     /// as the scope rows' [`auth_env`]. The caller's `HFS_*` are still
-    /// removed first, so only `extra` adds to the fixed variables.
+    /// removed first. `extra`'s entries are set after the fixed variables, so
+    /// an entry may also replace one.
     fn start_with(
         contact_point: &str,
         tenant: &str,

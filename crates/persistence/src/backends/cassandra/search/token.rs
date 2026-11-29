@@ -1956,4 +1956,102 @@ mod node_tests {
             }
         }
     }
+
+    /// Through `search` and `search_count`: a stale `token_code_index` row
+    /// for v1's code, planted at v1's `last_updated` and tagged v1, is read
+    /// by the plan but dropped by the engine's tag check, since R1 is v2. The
+    /// stream test above checks the candidates, not what `search` returns.
+    #[tokio::test]
+    async fn a_stale_token_row_is_hidden_by_the_tag_check() {
+        let Some(backend) = backend().await else {
+            return;
+        };
+        let tenant = tenant("test-planted-token-stale-tag");
+        let tid = tenant.tenant_id().as_str().to_string();
+        let v1 = backend
+            .create(
+                &tenant,
+                "Observation",
+                observation(&[(Some(LOINC), "t1-old")]),
+                test_fhir_version(),
+            )
+            .await
+            .unwrap();
+        let id = v1.id().to_string();
+        let r1v1 = backend
+            .read_resource_row(&tid, "Observation", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut body = observation(&[(Some(LOINC), "t1-new")]);
+        body["id"] = json!(id);
+        backend.update(&tenant, &v1, body).await.unwrap();
+        let r1v2 = backend
+            .read_resource_row(&tid, "Observation", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r1v2.version_id > r1v1.version_id);
+        backend
+            .session
+            .execute(
+                "INSERT INTO token_code_index (tenant_id, resource_type, param, code, \
+                 last_updated, id, system, version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    tid.as_str().into(),
+                    "Observation".into(),
+                    "code".into(),
+                    "t1-old".into(),
+                    r1v1.last_updated.into(),
+                    id.as_str().into(),
+                    LOINC.into(),
+                    r1v1.version_id.into(),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .unwrap();
+
+        // The plan does read the planted row, so the check below is the
+        // engine's.
+        let budget = CandidateBudget::new(100);
+        let undecodable = Undecodable::default();
+        let ctx = read_ctx(&backend, &tenant, "Observation", &budget, &undecodable, 100);
+        let first = Position::First(paging::Order::Default);
+        let candidates = collect(plan("code", &["t1-old"]).as_ref(), &ctx, &first).await;
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|c| (c.order.at, c.id.clone()))
+                .collect::<Vec<_>>(),
+            [(r1v1.last_updated, id.clone())]
+        );
+
+        let query =
+            |code: &str| SearchQuery::new("Observation").with_parameter(token("code", &[code]));
+        let old = query("t1-old");
+        assert!(
+            backend
+                .search(&tenant, &old)
+                .await
+                .unwrap()
+                .resources
+                .items
+                .is_empty()
+        );
+        assert_eq!(backend.search_count(&tenant, &old).await.unwrap(), 0);
+        let new = query("t1-new");
+        let found: Vec<String> = backend
+            .search(&tenant, &new)
+            .await
+            .unwrap()
+            .resources
+            .items
+            .iter()
+            .map(|r| r.id().to_string())
+            .collect();
+        assert_eq!(found, [id]);
+        assert_eq!(backend.search_count(&tenant, &new).await.unwrap(), 1);
+    }
 }

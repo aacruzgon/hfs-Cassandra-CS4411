@@ -1131,6 +1131,13 @@ async fn seed_scope_fixtures(rest: &Rest<'_>, tokens: &Tokens) {
                 "subject": {"reference": "Patient/p2"},
                 "focus": [{"reference": "Patient/p1"}]}),
         ),
+        (
+            "Observation/o-perf",
+            json!({"resourceType": "Observation", "id": "o-perf", "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "PERF-1"}]},
+                "subject": {"reference": "Patient/p2"},
+                "performer": [{"reference": "Patient/p1"}]}),
+        ),
     ] {
         let answer = rest.put_as(&tokens.system, path, &body).await;
         spec(

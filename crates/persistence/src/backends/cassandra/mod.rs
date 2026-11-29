@@ -30,12 +30,17 @@
 //! (`search.rs`; `search_param_registry` is real). The traits in `stubs.rs`
 //! refuse for good, since none is planned: conditional operations, `_include`
 //! and `_revinclude`, history, and bulk export; a transaction Bundle is
-//! refused with `TransactionError::AtomicityUnsupported` instead. Every other
-//! `ResourceStorage` method keeps its trait default (every `VersionedStorage`
-//! method is overridden): for example `count_by_types` and
-//! `tenant_has_resources` count through `count`, `count_by_day` and
-//! `list_tenants` answer empty, and `update_verbatim` (which `$meta-delete`
-//! needs to remove a label) and the tenant-registry writes refuse.
+//! refused with `TransactionError::AtomicityUnsupported` instead. All
+//! `VersionedStorage` methods are overridden. Among the `ResourceStorage`
+//! defaults, `count_by_types` and `tenant_has_resources` count through `count`,
+//! `count_by_day` and `list_tenants` answer empty, and `update_verbatim`
+//! (which `$meta-delete` needs to remove a label) and the tenant-registry
+//! writes refuse.
+//!
+//! Roadmap row 6.5 groups live entries in `resources_by_type` by tenant and
+//! resource type (`tenant_discovery.rs`). The grouped counts support
+//! `count_by_tenant` and live-resource discovery for the Tenants UI and console
+//! metrics.
 //!
 //! What comes next, by roadmap step: Step 5 writes the six index tables on
 //! every write and adds the sweeper, which finishes the intent rows a write
@@ -92,6 +97,7 @@ mod stats;
 mod storage;
 mod stubs;
 mod sweeper;
+mod tenant_discovery;
 #[cfg(test)]
 mod test_support;
 mod update;

@@ -60,6 +60,10 @@ mod create_read;
 #[path = "cassandra/search_date.rs"]
 mod search_date;
 
+/// Roadmap row 6.5: grouped tenant counts and live-resource discovery.
+#[path = "cassandra/tenant_discovery.rs"]
+mod tenant_discovery;
+
 /// Step 2: stored SearchParameters reloaded after a restart (item 2.2).
 #[path = "cassandra/stored_search_parameters.rs"]
 mod stored_search_parameters;
@@ -1055,11 +1059,10 @@ mod step3_suites {
         .await;
     }
 
-    /// #447, #1912: a child tenant's data is not its parent's. The suite's
-    /// discovery half compares `count_by_tenant` with the expected `false`
-    /// for the parent; Cassandra keeps that method's default, an empty list,
-    /// so that half holds trivially here and only `tenant_has_resources` (the
-    /// default, over `count`) is really tested.
+    /// #447, #1912: `tenant_has_resources` reports data for the child and
+    /// none for the parent. The suite also checks for zero parent resources
+    /// in Cassandra's grouped `count_by_tenant` result.
+    ///
     /// `tenant_has_resources_matches_discovery` is not run: it needs
     /// `register_tenant`, `deregister_tenant` and `purge_tenant_data`, which
     /// Cassandra refuses (the trait defaults, `tenant_registry_unsupported`;

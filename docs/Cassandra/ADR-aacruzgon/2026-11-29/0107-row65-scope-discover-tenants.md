@@ -16,7 +16,7 @@
     - **`GET /admin/tenants` stays 501** on Cassandra. Making it answer would need a tenant registry (a schema change the design rejects) or a change to upstream's generic handler; neither is part of this project's Step 6.
     - **It amends ADR-aacruzgon-0060 decision 3's last sentence** to: "A `count_by_tenant` and `discover_tenants` override, for `/console/metrics/tenants` and the Tenants UI, is row 6.5's; `/admin/tenants` stays 501 without a registry (ADR-aacruzgon-0107)."
     - **The roadmap** changes in this entry's commit: row 6.5's text and owner (Diya), and section 5's multitenancy row (`:612`), which names "a `count_by_tenant` override".
-    - **The REST check** of `/console/metrics/tenants` goes in `crates/hfs/tests/cassandra_milestone_a.rs` (W's file). Diya writes it, in her row 6.5 PR, with Alan's OK as the file's owner, since it tests her methods. Anna's #145 and #148 also edit that file, so she merges `main` in once they land and keeps her change to its own test.
+    - **The REST check** of `/console/metrics/tenants` goes in `crates/hfs/tests/cassandra_milestone_a.rs` (W's file). Diya writes it, in her row 6.5 PR, with Alan's OK as the file's owner, since it tests her methods (#127, comment 7250437793, which updates comment 7250206393). Anna's #145 and #148 also edit that file, so Diya merges `main` in once they land and keeps her change to its own test.
 - **Alternatives considered:**
     - **Keep the row as written (`count_by_tenant` only):** lost. It changes no response anyone sees.
     - **Make `/admin/tenants` answer through a registry:** lost. A schema change and a write on every create and delete, against `cassandra-discussion.md:427`.
@@ -30,6 +30,6 @@
     - **Tools:** Claude Code (Opus 5.5): an orchestrating session, an investigation worker (`issue127-row65`) and an independent validator (`validate-row65`), each with its own node and `hfs` builds.
     - **What the AI proposed:** the two-method scope, `/admin/tenants` staying 501, correcting ADR-0060 in my log, and raising the UI gaps upstream.
     - **What the human changed:** on 2026-11-29 I assigned the row to Diya and chose each of the four options above (owner, `/admin/tenants` at 501, the correction in my log, the UI gaps upstream), and posted the scope to Diya on #127 (comment 7250206393).
-    - **Verified:** F1–F7 confirmed to L3 by the validator, independently of the investigator; the narrowings it found (a test still calls `count_by_tenant`; "Add tenant" fails on the unmodified base; SQLite's console can list a tenant with only deleted resources at 0) are reflected here.
+    - **Verified:** the validator checked F1–F7 independently of the investigator: F1, F2 and F7 confirmed to L3, F3 and F4 confirmed to L3 with a narrowing, F5 confirmed only in part, and F6 a documentation check; the narrowings it found (a test still calls `count_by_tenant`; "Add tenant" fails on the unmodified base; SQLite's console can list a tenant with only deleted resources at 0) are reflected here.
     - **Not verified:** RF 3; the cost on a large store beyond one node's measurement.
 - **Links:** #127 (Diya's comment 7249635753 and my reply 7250206393); ADR-aacruzgon-0060 (decision 3), 0041, 0031; `development-roadmap.md:104`, `:612`; `cassandra-discussion.md:427`; upstream #1913.

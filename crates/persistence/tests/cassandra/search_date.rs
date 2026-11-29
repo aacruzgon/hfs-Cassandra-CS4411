@@ -35,40 +35,32 @@ macro_rules! r4_date_test {
 }
 
 r4_date_test!(
-    #[ignore = "requires Cassandra's Step 6 search framework (#128)"]
     date_parity_day_boundaries,
     date_boundary_suite::day_precision_boundaries
 );
 r4_date_test!(
-    #[ignore = "requires Cassandra's Step 6 search framework (#128)"]
     date_parity_sub_day_precision,
     date_precision_suite::sub_day_precision_and_validation
 );
 r4_date_test!(
-    #[ignore = "requires Cassandra's date dispatcher (#128) and token search (#130)"]
+    #[ignore = "requires Cassandra token search (#130) for the status control"]
     date_parity_stored_minutes,
     date_minute_index_suite::minute_precision_stored_values_are_indexed
 );
-r4_date_test!(
-    #[ignore = "requires Cassandra's Step 6 search framework (#128)"]
-    date_parity_periods,
-    period_cases::date_period_prefixes
-);
+r4_date_test!(date_parity_periods, period_cases::date_period_prefixes);
 
 // The date plan's instant regression in date.rs runs in the node job.
 r4_date_test!(
-    #[ignore = "requires Cassandra's date dispatcher (#128) and token search (#130)"]
+    #[ignore = "requires Cassandra token search (#130) for the status control"]
     date_parity_instants,
     date_instant_suite::instant_targets_are_points
 );
 
 r4_date_test!(
-    #[ignore = "requires the Cassandra search dispatcher (#128) and cursor (#129)"]
     date_pages_across_start_and_end_indexes,
     period_cases::date_pages_across_start_and_end_indexes
 );
 r4_date_test!(
-    #[ignore = "requires the Cassandra search dispatcher (#128)"]
     date_applies_repeated_parameter_as_a_secondary_filter,
     period_cases::date_applies_repeated_parameter_as_a_secondary_filter
 );

@@ -19,8 +19,16 @@
 //! The shared parser has already split the comma list and unescaped `\,`
 //! and `\\` (`split_unescaped_commas`), leaving `\|` and `\$` for the
 //! backend. A value is split on its first `|` not written `\|`, and `\|` and
-//! `\$` are unescaped in both halves. No other backslash is touched, so
-//! nothing the shared parser unescaped is unescaped twice.
+//! `\$` are unescaped in both halves. No other backslash is touched.
+//!
+//! **Known limitation** (ADR-anastasiabryz-0013): #escaping says `\` "also
+//! must be used to prepend itself", but the shared parser has already turned
+//! `\\` into `\`. So a raw `\\|` or `\\$` reaches `split_value` as `\|` or
+//! `\$` and is read as an escaped `|` or `$`: raw `sys\\|code` is the code
+//! `sys|code`, not system `sys\` and code `code`. The information is gone by
+//! then, so the fix belongs upstream, in `split_unescaped_commas`; the shared
+//! quantity parser has the same ambiguity (`numeric_value.rs`,
+//! `split_unescaped`).
 //!
 //! **System, code and parameter go through [`index_text`] once**, as the
 //! write path maps fresh extractions (ADR-aacruzgon-0079), so a value over
@@ -124,7 +132,9 @@ impl TokenForm {
 /// Splits `value` on its first `|` not written `\|`, into the system (`None`
 /// with no such `|`) and the code, unescaping `\|` and `\$` in both
 /// (search.html#escaping). Every other backslash stays as written: the
-/// shared parser has already unescaped `\\` and `\,`. A later unescaped `|`
+/// shared parser has already unescaped `\\` and `\,`. That also means a raw
+/// `\\|` or `\\$` arrives here as `\|` or `\$` and is read as an escaped `|`
+/// or `$`, the known limitation in the module doc. A later unescaped `|`
 /// stays in the code.
 fn split_value(value: &str) -> (Option<String>, String) {
     let mut system = None;
@@ -797,8 +807,7 @@ mod tests {
     }
 
     /// The shared parser already turned `\\` into `\` and `\,` into `,`: a
-    /// backslash before anything but `|` or `$` stays, so nothing is
-    /// unescaped twice.
+    /// backslash before anything but `|` or `$` stays as written.
     #[test]
     fn other_backslashes_stay_as_written() {
         for value in [r"a\b", r"a\,b", r"a\\b", "a\\"] {
@@ -815,6 +824,43 @@ mod tests {
                 code: "a\\".into()
             }
         );
+    }
+
+    /// Known limitation (ADR-anastasiabryz-0013). The raw value goes through
+    /// the shared parser first, as a query does. It turns `\\` into `\`, so a
+    /// raw `\\|` or `\\$` reads as an escaped `|` or `$`. #escaping says raw
+    /// `sys\\|code` is system `sys\` and code `code`, and raw `a\\$b` is the
+    /// code `a\$b`. This pins today's answer until `split_unescaped_commas`
+    /// keeps `\\` for the backend; the other four cases come out right.
+    #[test]
+    fn a_doubled_backslash_before_a_pipe_reads_as_an_escaped_pipe() {
+        let parse = |raw: &str| {
+            let values = crate::search::value_parser::split_unescaped_commas(raw);
+            assert_eq!(values.len(), 1, "{raw:?}");
+            TokenForm::parse(&values[0])
+        };
+        assert_eq!(
+            parse(r"sys\\|code"),
+            TokenForm::Code {
+                code: "sys|code".into()
+            }
+        );
+        assert_eq!(parse(r"a\\$b"), TokenForm::Code { code: "a$b".into() });
+        assert_eq!(
+            parse(r"a\\\|b"),
+            TokenForm::Code {
+                code: r"a\|b".into()
+            }
+        );
+        assert_eq!(parse(r"x\\"), TokenForm::Code { code: r"x\".into() });
+        assert_eq!(
+            parse(r"s\|x|c"),
+            TokenForm::SystemCode {
+                system: "s|x".into(),
+                code: "c".into()
+            }
+        );
+        assert_eq!(parse(r"a\$b"), TokenForm::Code { code: "a$b".into() });
     }
 
     // ── partitions (the prototype's) ───────────────────────────────────

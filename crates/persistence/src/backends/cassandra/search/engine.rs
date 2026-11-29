@@ -36,7 +36,7 @@ use super::paging::{self, OrderKey};
 use super::planner::Checks;
 use super::{
     BATCH_ROWS, CandidateBudget, DEFAULT_PAGE_SIZE, ParamPlan, R1_CONCURRENCY, ReadCtx,
-    Undecodable, finish_page_in, max_candidates, queue_repair, stored_resource,
+    Undecodable, finish_page_in, queue_repair, stored_resource,
 };
 use crate::backends::cassandra::backend::CassandraBackend;
 use crate::backends::cassandra::index_keys::IndexKey;
@@ -72,7 +72,7 @@ impl CassandraBackend {
             return Ok(SearchResult::new(Page::new(Vec::new(), PageInfo::end())));
         }
         let filter = LastUpdatedFilter::of(query)?;
-        let budget = CandidateBudget::new(max_candidates());
+        let budget = CandidateBudget::new(self.max_candidates());
         let mut repairs = RepairContext::new(tenant.tenant_id().as_str());
         let scan = self
             .plan_scan(
@@ -107,7 +107,7 @@ impl CassandraBackend {
         checks: &Checks<'_>,
     ) -> StorageResult<u64> {
         let filter = LastUpdatedFilter::of(query)?;
-        let budget = CandidateBudget::new(max_candidates());
+        let budget = CandidateBudget::new(self.max_candidates());
         let first = paging::Position::First(driver.order());
         let scan = self
             .plan_scan(

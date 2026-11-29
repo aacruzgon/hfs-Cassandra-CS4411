@@ -766,20 +766,19 @@ mod tests {
     }
 }
 
-/// The candidate cap until `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` is read from
-/// the configuration (ADR-anastasiabryz-0002; the setting goes in Sam's
-/// `config.rs`).
-const DEFAULT_MAX_CANDIDATES: usize = 100_000;
-
-/// The cap a search runs under: [`DEFAULT_MAX_CANDIDATES`], or in a test the
-/// value [`TEST_MAX_CANDIDATES`] holds on the test's thread, so a test can
-/// reach the cap with a handful of resources.
-fn max_candidates() -> usize {
-    #[cfg(test)]
-    if let Some(max) = TEST_MAX_CANDIDATES.with(std::cell::Cell::get) {
-        return max;
+impl CassandraBackend {
+    /// The cap a search runs under: `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES`
+    /// (`search_max_candidates` in `config.rs`, ADR-anastasiabryz-0002), or
+    /// in a test the value [`TEST_MAX_CANDIDATES`] holds on the test's
+    /// thread, which wins, so a test can reach the cap with a handful of
+    /// resources on a shared backend.
+    fn max_candidates(&self) -> usize {
+        #[cfg(test)]
+        if let Some(max) = TEST_MAX_CANDIDATES.with(std::cell::Cell::get) {
+            return max;
+        }
+        self.config.search_max_candidates
     }
-    DEFAULT_MAX_CANDIDATES
 }
 
 #[cfg(test)]
@@ -1031,7 +1030,7 @@ impl CassandraBackend {
     ) -> StorageResult<SearchResult> {
         let position = paging::decode(query.cursor.as_deref(), Order::Default)?;
         let filter = LastUpdatedFilter::of(query)?;
-        let budget = CandidateBudget::new(max_candidates());
+        let budget = CandidateBudget::new(self.max_candidates());
         let mut repairs = RepairContext::new(tenant.tenant_id().as_str());
         let page = self
             .type_page(
@@ -1220,7 +1219,7 @@ impl CassandraBackend {
             return Ok(SearchResult::new(Page::new(Vec::new(), PageInfo::end())));
         }
         let filter = LastUpdatedFilter::of(query)?;
-        let budget = CandidateBudget::new(max_candidates());
+        let budget = CandidateBudget::new(self.max_candidates());
         let mut found = self
             .live_by_id(tenant, query, ids, checks, &filter, &budget)
             .await?;
@@ -1488,7 +1487,7 @@ impl CassandraBackend {
         checks: &Checks<'_>,
     ) -> StorageResult<u64> {
         let filter = LastUpdatedFilter::of(query)?;
-        let budget = CandidateBudget::new(max_candidates());
+        let budget = CandidateBudget::new(self.max_candidates());
         let scan = self
             .type_scan(
                 tenant,
@@ -1514,7 +1513,7 @@ impl CassandraBackend {
         checks: &Checks<'_>,
     ) -> StorageResult<u64> {
         let filter = LastUpdatedFilter::of(query)?;
-        let budget = CandidateBudget::new(max_candidates());
+        let budget = CandidateBudget::new(self.max_candidates());
         let found = self
             .live_by_id(tenant, query, ids, checks, &filter, &budget)
             .await?;
@@ -2175,17 +2174,22 @@ mod node_tests {
     use crate::tenant::{TenantId, TenantPermissions};
 
     async fn backend() -> Option<CassandraBackend> {
+        backend_with(|_| {}).await
+    }
+
+    /// [`backend`] with `edit` applied to its configuration.
+    async fn backend_with(
+        edit: impl FnOnce(&mut crate::backends::cassandra::CassandraConfig),
+    ) -> Option<CassandraBackend> {
         let url = std::env::var("HFS_TEST_CASSANDRA_URL")
             .ok()
             .filter(|url| !url.trim().is_empty())?;
-        Some(
-            CassandraBackend::connect(crate::backends::cassandra::CassandraConfig {
-                contact_points: vec![url],
-                ..test_config()
-            })
-            .await
-            .expect("connect"),
-        )
+        let mut config = crate::backends::cassandra::CassandraConfig {
+            contact_points: vec![url],
+            ..test_config()
+        };
+        edit(&mut config);
+        Some(CassandraBackend::connect(config).await.expect("connect"))
     }
 
     /// Both validate first, so a refused query gets its own error, and a
@@ -3513,6 +3517,64 @@ mod node_tests {
                 .unwrap(),
             6,
             "count reads no resources, so it runs under no cap"
+        );
+    }
+
+    /// `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` is the search's cap: a backend
+    /// built with `search_max_candidates` 3, and no `TestCap`, answers 422
+    /// at the 4th point read, for a page, a filtered count and `_id`; one
+    /// built with the default serves the same queries (ADR-anastasiabryz-0002).
+    #[tokio::test]
+    async fn the_configured_cap_is_the_search_cap() {
+        let Some(capped) = backend_with(|config| config.search_max_candidates = 3).await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let backend = backend().await.expect("connect");
+        let tenant = fresh_tenant("test-search-config-cap");
+        let ids = create_patients(&backend, &tenant, 6).await;
+
+        let whole = SearchQuery::new("Patient").with_count(10);
+        assert!(
+            is_too_many(&capped.search(&tenant, &whole).await, 4, 3),
+            "the 4th point read is past 3"
+        );
+        let page = capped
+            .search(&tenant, &SearchQuery::new("Patient").with_count(2))
+            .await
+            .unwrap();
+        assert_eq!(page.resources.len(), 2, "3 point reads, at the cap");
+        let filtered = last_updated(&[&["ge2000-01-01".to_string()]]);
+        assert!(is_too_many(
+            &capped.search_count(&tenant, &filtered).await,
+            4,
+            3
+        ));
+        let values: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert!(is_too_many(
+            &capped.search(&tenant, &id_query(&values)).await,
+            4,
+            3
+        ));
+
+        assert_eq!(
+            backend
+                .search(&tenant, &whole)
+                .await
+                .unwrap()
+                .resources
+                .len(),
+            6
+        );
+        assert_eq!(backend.search_count(&tenant, &filtered).await.unwrap(), 6);
+        assert_eq!(
+            backend
+                .search(&tenant, &id_query(&values))
+                .await
+                .unwrap()
+                .resources
+                .len(),
+            6
         );
     }
 

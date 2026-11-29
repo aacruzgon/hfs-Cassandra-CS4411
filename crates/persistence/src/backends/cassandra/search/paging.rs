@@ -30,7 +30,6 @@ use crate::error::{BackendError, SearchError, StorageResult};
 use crate::types::{CursorDirection, CursorValue, PageCursor};
 
 /// The order a search's candidates stream in, which the plan decides.
-#[allow(dead_code)] // 6b's date plans (#132) return the date orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Order {
     /// `(last_updated DESC, id DESC)`, on every table but the two date tables
@@ -114,7 +113,7 @@ pub(crate) enum Position {
 
 impl Position {
     /// The order this position is in.
-    #[allow(dead_code)] // For 6b's date plans (#132).
+    #[allow(dead_code)] // Only a paging test reads it; the plans have their own `order()`.
     pub(crate) fn order(&self) -> Order {
         match self {
             Position::First(order) | Position::After { order, .. } => *order,

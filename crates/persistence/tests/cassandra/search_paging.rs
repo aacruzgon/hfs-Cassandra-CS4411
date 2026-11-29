@@ -20,10 +20,9 @@
 //!   `test_pagination_with_asc_sort` sort by `name`, a string; Cassandra has
 //!   only its native order and refuses `_sort` (design, "Sorting is ✗").
 //!   [`parity`] lists them on `EXCLUDED`, with the reason;
-//! - **`test_pagination_with_filter` is `#[ignore]`d until date search
-//!   answers** (#132): it pages a date-only `birthdate=sa1970-01-01`
-//!   search. Its `#[ignore]` goes in the commit that makes it pass. The
-//!   other 8 pass on the framework's unfiltered search (#128, row 6.2);
+//! - **`test_pagination_with_filter` pages a date-only
+//!   `birthdate=sa1970-01-01` search**, so it runs on date search (#132).
+//!   The other 8 pass on the framework's unfiltered search (#128, row 6.2);
 //! - **`test_pagination_total` checks nothing on Cassandra.** It asserts
 //!   only inside `if let Some(total)`, and Cassandra leaves `total` unset
 //!   unless `_total` asks for one, as search.html#total allows, so it
@@ -284,7 +283,6 @@ pub mod pagination_tests {
 
     /// Test pagination with search filter.
     #[tokio::test]
-    #[ignore = "a date-only search answers 501 until date search (#132)"]
     async fn test_pagination_with_filter() {
         let backend = cassandra_backend!("test_pagination_with_filter");
         let tenant = create_tenant();

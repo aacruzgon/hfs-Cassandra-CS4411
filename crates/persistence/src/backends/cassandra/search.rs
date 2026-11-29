@@ -119,7 +119,7 @@ pub(crate) struct LoadedResource {
 /// fixed order (walkthrough 5.8, ADR-aacruzgon-0027), most specific first.
 /// The planner takes the lowest across the whole query; ties go by query
 /// order.
-#[allow(dead_code)] // The modules' plans (#130–#132) return the token, URI and date ranks.
+#[allow(dead_code)] // The modules' plans (#130, #131) return the token and URI ranks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Drive {
     /// The framework's own `_id` plan (walkthrough 5.4).
@@ -193,7 +193,6 @@ impl Undecodable {
     /// Records one row of `table` that could not be decoded. `error` is
     /// logged as is, so it must name no indexed value: a token code or a URI
     /// can be an identifier.
-    #[allow(dead_code)] // The modules' plans (#130–#132) call it.
     pub(crate) fn skip(&self, table: &'static str, error: impl Into<String>) {
         self.0.lock().push((table, error.into()));
     }
@@ -216,7 +215,7 @@ impl Undecodable {
 }
 
 /// What every read of a search needs.
-#[allow(dead_code)] // The modules' plans (#130–#132) read `session`, `budget`, `batch_rows` and `undecodable`.
+#[allow(dead_code)] // No plan reads `budget` yet; token and URI (#130, #131) may.
 pub(crate) struct ReadCtx<'a> {
     pub(crate) tenant: &'a TenantContext,
     pub(crate) resource_type: &'a str,
@@ -230,7 +229,7 @@ pub(crate) struct ReadCtx<'a> {
 }
 
 /// What a module's `compile` gets besides the parameter itself.
-#[allow(dead_code)] // The modules' `compile` (#130–#132) reads it.
+#[allow(dead_code)] // The modules' `compile` (#130, #131) reads it.
 pub(crate) struct CompileCtx<'a> {
     pub(crate) resource_type: &'a str,
     /// The parameter's registered definition, when the tenant's registry has
@@ -239,7 +238,7 @@ pub(crate) struct CompileCtx<'a> {
 }
 
 /// One parameter of a search, compiled by its module (ADR-anastasiabryz-0001).
-#[allow(dead_code)] // `param` is for the modules' messages (#130–#132).
+#[allow(dead_code)] // `param` is for the modules' messages (#130, #131).
 #[async_trait]
 pub(crate) trait ParamPlan: Send + Sync {
     /// The parameter's name.
@@ -745,7 +744,6 @@ mod tests {
         for (module, compiled) in [
             ("token", token::compile(&param, &ctx)),
             ("uri", uri::compile(&param, &ctx)),
-            ("date", date::compile(&param, &ctx)),
         ] {
             assert!(
                 matches!(
@@ -1354,7 +1352,7 @@ impl CassandraBackend {
     /// compiled by its module (ADR-anastasiabryz-0001) with its registered
     /// definition: the type's own, or a common parameter's under
     /// `Resource`. A module that has not landed refuses its parameter, so
-    /// the search answers 501 (`token.rs`, `uri.rs`, `date.rs`).
+    /// the search answers 501 (`token.rs`, `uri.rs`).
     fn compile_modules(
         &self,
         tenant: &TenantContext,
@@ -3617,7 +3615,8 @@ mod node_tests {
 
     /// The planner compiles each parameter through its own module: until a
     /// module lands, its `compile` refuses, so the search answers 501 naming
-    /// that module's issue; `search_count` the same.
+    /// that module's issue; `search_count` the same. Date (#132) has landed,
+    /// so its search answers from the date indexes instead.
     #[tokio::test]
     async fn each_parameter_type_is_compiled_by_its_module() {
         let Some(backend) = backend().await else {
@@ -3640,10 +3639,6 @@ mod node_tests {
                 one("_profile", SearchParamType::Uri, "http://example.org/p"),
                 "#131",
             ),
-            (
-                one("birthdate", SearchParamType::Date, "ge1980-01-01"),
-                "#132",
-            ),
         ] {
             let name = query.parameters[0].name.clone();
             for result in [
@@ -3659,5 +3654,29 @@ mod node_tests {
                 }
             }
         }
+
+        // R4 search.html#prefix: `ge` matches a value whose range reaches
+        // 1980-01-01 or later, so 1985 matches and 1970 does not.
+        let mut born = Vec::new();
+        for birth_date in ["1985-06-01", "1970-06-01"] {
+            let stored = crate::core::ResourceStorage::create(
+                &backend,
+                &tenant,
+                "Patient",
+                serde_json::json!({ "resourceType": "Patient", "birthDate": birth_date }),
+                crate::backends::cassandra::test_support::test_fhir_version(),
+            )
+            .await
+            .expect("create");
+            born.push(stored.id().to_string());
+        }
+        let query = one("birthdate", SearchParamType::Date, "ge1980-01-01");
+        let page = backend.search(&tenant, &query).await.expect("date search");
+        let ids: Vec<_> = page.resources.items.iter().map(|r| r.id()).collect();
+        assert_eq!(ids, [born[0].as_str()]);
+        assert_eq!(
+            backend.search_count(&tenant, &query).await.expect("count"),
+            1
+        );
     }
 }

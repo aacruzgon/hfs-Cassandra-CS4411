@@ -1,0 +1,10 @@
+# ADR-diya-patel83-0007: Handle the final millisecond in Cassandra comparisons
+
+- **Date:** 2026-11-27
+- **Status:** proposed
+- **Context:** At the last representable millisecond the shared encoder can store equal start and end timestamps. A closed range that covers that millisecond can also share an indexed end with a range that ends just before it. The stored endpoints alone cannot distinguish those two ranges.
+- **Decision:** Widen only the affected Cassandra bounds and retain the final millisecond in half-open queries that reach it. Admit a raw endpoint at the terminal sentinel when either possible range matches. After tag validation, recover the comparison end of a closed range from its extracted FHIR value and compare an open Period through the final millisecond. Use the original indexed endpoints for CQL, cursor ordering, and repair.
+- **Alternatives considered:** Changing the shared encoder would affect writers and other backends. Widening every query would add candidates at ordinary dates.
+- **Consequences:** Cassandra can encode an open Period and a closed Period at the same terminal sentinel. The residual distinguishes them using the extracted Period. For an earlier-starting open Period, `gt` and `ge` at `23:59:59.998Z` now match and `eb` at `23:59:59.999Z` excludes it, in line with PostgreSQL. Queries using `gt` or `ge` at the absolute last millisecond still inherit the shared encoding limit for open Periods.
+- **AI involvement:** Codex (`gpt-6.2-sol`) drafted and revised this entry, reproduced the miss using the real encoder, and added boundary regressions checked against the PostgreSQL predicate and live Cassandra. Diya required that the fix preserve the shared encoder and chose Alan's local residual adjustment for open Periods. Alan identified the penultimate-millisecond fix in his re-review.
+- **Links:** [Boundary commit 7427410ae](https://github.com/aacruzgon/hfs-Cassandra-CS4411/commit/7427410ae), [Alan's re-review](https://github.com/aacruzgon/hfs-Cassandra-CS4411/pull/141#issuecomment-7246343915), [FHIR R4 date search](https://hl7.org/fhir/R4/search.html#date).

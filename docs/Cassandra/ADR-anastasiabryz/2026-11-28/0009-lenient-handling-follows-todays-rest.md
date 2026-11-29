@@ -1,0 +1,29 @@
+# ADR-anastasiabryz-0009: Under `Prefer: handling=lenient`, Cassandra search still refuses a parameter type it doesn't serve, as today's REST does, until HeliosSoftware/hfs#2594
+
+- **Date:** 2026-11-28
+- **Status:** accepted; Consequences narrowed by ADR-aacruzgon-0106
+- **Context:**
+    - #145 adds `step6_search_rejections_through_rest`, which pins every search Cassandra refuses through a real `hfs` (#128, row 6.1). One of its rows sends `Patient?name=smith` with `Prefer: handling=lenient` and expects 400 `invalid`, the same answer as with no header.
+    - **What the spec says.** R4, R4B and R5 [search.html#errors](https://hl7.org/fhir/R4/search.html#errors): "`Prefer: handling=lenient`: Client requests that the server ignore any unknown or unsupported parameter. Servers SHOULD honor the client's request, but are not required to do so." So a 400 under `lenient` is allowed, but it departs from a SHOULD.
+    - **Why it answers 400 today.** Two reasons:
+        - REST handles `lenient` as no header: `PreferHeader::is_strict` (`crates/rest/src/middleware/prefer.rs:85`) is the only check, and the search handlers read nothing else (`crates/rest/src/handlers/search.rs:82`, `:129`). REST ignores only unknown names (`unknown_search_params`, `crates/rest/src/extractors/search_query_builder.rs`).
+        - `SearchQuery` carries no handling preference, so the backend can't tell `lenient` from no header. A registered parameter of a type Cassandra doesn't serve reaches `search()` and gets the type check's 400 `UnsupportedParameterType` (#128, row 6.1, step 3).
+    - **What's recorded.** The roadmap's Step 6 "Spec" paragraph (`development-roadmap.md:504`) records refusing parameter types as "our stricter choice", and `cassandra-discussion.md:80` says the same. Neither says anything about `lenient`, and until #145's row neither did `coverage.md`.
+    - **Upstream.** [HeliosSoftware/hfs#2594](https://github.com/HeliosSoftware/hfs/issues/2594) (Alan, open) asks for a registered parameter the backend can't serve to be a 200 under `lenient`: dropped from the query and the self link, and named in an outcome. As written, it would also turn the default-handling 400s (no `Prefer`) into 200s with a warning. ADR-aacruzgon-0085 lists it to revisit at Step 6.
+    - Alan's review of #145 (2026-11-28) asked for this to be written down: in the test's comment, in a `coverage.md` section 6 row, and here.
+- **Decision:**
+    - Cassandra search adds no `lenient` handling of its own. Under `Prefer: handling=lenient` it answers what today's upstream REST answers, 400 for a parameter type it doesn't serve, as it does with no header.
+    - #145's row pins that as today's REST behaviour, not as a reading of the spec. `coverage.md` section 6 records it, naming #2594.
+    - When #2594 lands upstream and the fork syncs, the row and `coverage.md` follow it, and so do the default-handling rows if #2594 changes them too. Whether Cassandra should follow #2594 is Alan's question, in his own log.
+- **Alternatives considered:**
+    - **Handle `lenient` for Cassandra alone.** Lost because the backend can't see the header (`SearchQuery` has no field for it), and REST is shared by every backend. A fork-only REST change would be a second copy of what #2594 proposes upstream. A change there is #2594's, and Alan's to raise.
+    - **Drop the row.** Lost because it is the case the spec speaks to. Without it, a change to REST's handling would go unnoticed on Cassandra.
+    - **Assert #2594's 200 now, `#[ignore]`d until it lands.** Lost because an ignored row checks nothing in the meantime, and today's 400 is the behaviour clients get.
+    - **Call the 400 a reading of #errors**, as the row's first comment did. Lost on Alan's review: the text asks servers to ignore, and allows otherwise, so a 400 departs from the SHOULD. It isn't another reading of it.
+- **Consequences:**
+    - A client that sends `lenient` with a string, reference, quantity, composite or number parameter gets 400, not a 200 that ignores the parameter. That's the same answer it gets with no header, and it is documented in `coverage.md`.
+    - If #2594 lands, `S6.1-lenient-string` fails on the sync. So may the type rows of `step6_search_rejections_through_rest` that send no `Prefer`, and `coverage.md` section 6's type rows change with them. Both are by design: the test says which rows follow REST.
+    - **2026-11-29, narrowed by ADR-aacruzgon-0106.** #2594 now acts under `lenient` only. The type rows with no `Prefer` stay 400, and `S6.1-lenient-string` changes once both #2594 and Cassandra's `serves_search_param` override (Step 7 phase 4) are in.
+    - The roadmap's "stricter choice" wording is unchanged. It covers the type refusals with no `Prefer`, which are not what this entry decides.
+- **AI involvement:** Claude Code (Claude Opus 5.5) drafted this entry from Alan's review of #145 and checked the code it cites (`prefer.rs`, the search handler, `SearchQuery`); nothing was measured. Reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-28.
+- **Links:** #145; #128 (row 6.1); Alan's review of #145 (2026-11-28, 20:17 UTC); HeliosSoftware/hfs#2594; ADR-aacruzgon-0085; `docs/Cassandra/schema/coverage.md` section 6; `development-roadmap.md:504`; `cassandra-discussion.md:80`; R4 search.html#errors.

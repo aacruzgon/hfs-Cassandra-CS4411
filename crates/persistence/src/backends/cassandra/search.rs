@@ -496,6 +496,9 @@ impl SearchProvider for CassandraBackend {
         tenant: &TenantContext,
         query: &SearchQuery,
     ) -> StorageResult<SearchResult> {
+        // The repair phase's deadline comes out of this search's time
+        // (`repair.rs`, "Step 6's contract").
+        let deadline = self.search_deadline();
         validate(query)?;
         let Some(plan) = Plan::of(query) else {
             return Err(unsupported("search"));
@@ -510,7 +513,8 @@ impl SearchProvider for CassandraBackend {
         } else {
             match &plan {
                 Plan::Unfiltered | Plan::TypeScan => {
-                    self.type_search(tenant, query, &Checks::none()).await?
+                    self.type_search(tenant, query, &Checks::none(), deadline)
+                        .await?
                 }
                 Plan::Ids(ids) => self.id_search(tenant, query, ids, &Checks::none()).await?,
                 Plan::Modules => {
@@ -520,13 +524,16 @@ impl SearchProvider for CassandraBackend {
                     match driver {
                         Driver::Plan(index) => {
                             let plan = compiled[index].plan.as_ref();
-                            self.plan_search(tenant, query, plan, &checks).await?
+                            self.plan_search(tenant, query, plan, &checks, deadline)
+                                .await?
                         }
                         Driver::Ids => {
                             self.id_search(tenant, query, &id_set(query), &checks)
                                 .await?
                         }
-                        Driver::TypeScan => self.type_search(tenant, query, &checks).await?,
+                        Driver::TypeScan => {
+                            self.type_search(tenant, query, &checks, deadline).await?
+                        }
                     }
                 }
             }
@@ -779,6 +786,19 @@ impl CassandraBackend {
         }
         self.config.search_max_candidates
     }
+
+    /// When a search's repair phase must end: `request_timeout_ms` after the
+    /// search began, so the phase gets only what the search left of it
+    /// (`repair.rs`, "Step 6's contract"; [`RepairContext::run_by`] caps it
+    /// at `request_timeout_ms` again). Read once, at `search`'s entry. In a
+    /// test, [`TEST_SEARCH_STARTED_AGO`] moves the start back, as if the
+    /// search had already run that long.
+    fn search_deadline(&self) -> tokio::time::Instant {
+        let started = tokio::time::Instant::now();
+        #[cfg(test)]
+        let started = started - TEST_SEARCH_STARTED_AGO.with(std::cell::Cell::get);
+        started + std::time::Duration::from_millis(self.config.request_timeout_ms)
+    }
 }
 
 #[cfg(test)]
@@ -786,6 +806,9 @@ thread_local! {
     /// A test's cap. A `#[tokio::test]` runs its future on its own thread,
     /// so this never leaks into another test.
     static TEST_MAX_CANDIDATES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// How long before `search` was called a test says it began. Thread-local,
+    /// as `TEST_MAX_CANDIDATES` is.
+    static TEST_SEARCH_STARTED_AGO: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
 /// Test-only: the type scan's R1 reads the R1 stage holds on this thread,
@@ -1021,12 +1044,14 @@ impl CassandraBackend {
     /// `resources_by_type`, keyset-paged from the cursor, each row
     /// tag-checked against R1 (walkthrough 5.1, 5.5, 5.6). One repair context
     /// for the response, run once at its end, on success and on
-    /// `TooManyResults` (`repair.rs`, "Step 6's contract").
+    /// `TooManyResults`, by the search's `deadline` (`repair.rs`, "Step 6's
+    /// contract"; [`Self::search_deadline`]).
     async fn type_search(
         &self,
         tenant: &TenantContext,
         query: &SearchQuery,
         checks: &Checks<'_>,
+        deadline: tokio::time::Instant,
     ) -> StorageResult<SearchResult> {
         let position = paging::decode(query.cursor.as_deref(), Order::Default)?;
         let filter = LastUpdatedFilter::of(query)?;
@@ -1047,7 +1072,7 @@ impl CassandraBackend {
             &page,
             Ok(_) | Err(StorageError::Search(SearchError::TooManyResults { .. }))
         ) {
-            repairs.run(self).await;
+            repairs.run_by(self, deadline).await;
         }
         page
     }
@@ -3576,6 +3601,104 @@ mod node_tests {
                 .len(),
             6
         );
+    }
+
+    /// Moves this test's search start back until dropped.
+    struct StartedAgo;
+
+    impl StartedAgo {
+        fn set(ago: std::time::Duration) -> Self {
+            TEST_SEARCH_STARTED_AGO.with(|started| started.set(ago));
+            StartedAgo
+        }
+    }
+
+    impl Drop for StartedAgo {
+        fn drop(&mut self) {
+            TEST_SEARCH_STARTED_AGO.with(|started| started.set(std::time::Duration::ZERO));
+        }
+    }
+
+    /// The repair phase gets what the search left of its time, capped at
+    /// `request_timeout_ms` (`repair.rs`, "Step 6's contract"). A search
+    /// that began `request_timeout_ms` ago still answers its page, and the
+    /// repair it queued for a stale type row is cut and counted failed; the
+    /// next search, in time, repairs it. Planted, so the tenant is
+    /// `test-planted-` (#127).
+    #[tokio::test]
+    async fn a_search_out_of_time_answers_and_cuts_its_repairs() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-planted-search-deadline");
+        let stored = crate::core::ResourceStorage::create(
+            &backend,
+            &tenant,
+            "Patient",
+            serde_json::json!({ "resourceType": "Patient" }),
+            crate::backends::cassandra::test_support::test_fhir_version(),
+        )
+        .await
+        .expect("create");
+        let id = stored.id().to_string();
+        crate::core::ResourceStorage::update(
+            &backend,
+            &tenant,
+            &stored,
+            serde_json::json!({ "resourceType": "Patient", "id": id, "active": true }),
+        )
+        .await
+        .expect("update");
+        // A type row of version 1, below R1's 2: stale, and repairable.
+        let version = crate::backends::cassandra::test_support::test_fhir_version();
+        backend
+            .session
+            .execute(
+                "INSERT INTO resources_by_type \
+                 (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                    Value::from(Utc::now() + chrono::Duration::hours(1)),
+                    Value::from(id.as_str()),
+                    Value::from(1_i32),
+                    Value::from(version.as_mime_param()),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .expect("plant");
+        let query = SearchQuery::new("Patient").with_count(10);
+        let ids_on = |result: &SearchResult| {
+            result
+                .resources
+                .items
+                .iter()
+                .map(|resource| resource.id().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let before = backend.repair_stats();
+        let late = StartedAgo::set(std::time::Duration::from_millis(
+            backend.config.request_timeout_ms,
+        ));
+        let page = backend.search(&tenant, &query).await.expect("search");
+        drop(late);
+        let ran = backend.repair_stats().since(&before);
+        assert_eq!(
+            ids_on(&page),
+            std::slice::from_ref(&id),
+            "the stale row hidden"
+        );
+        assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 1, 0), "{ran:?}");
+
+        let before = backend.repair_stats();
+        let page = backend.search(&tenant, &query).await.expect("search");
+        let ran = backend.repair_stats().since(&before);
+        assert_eq!(ids_on(&page), [id]);
+        assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 0, 1), "{ran:?}");
     }
 
     /// An `_id` list longer than the cap is 422 before any read, for search

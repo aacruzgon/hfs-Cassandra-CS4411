@@ -57,13 +57,15 @@ pub(super) struct PlanScan {
 impl CassandraBackend {
     /// One page of `driver`'s matches: the cursor decoded in the plan's
     /// order, the scan, and the repairs it queued, run once at the end, on
-    /// success and on `TooManyResults` (`repair.rs`, "Step 6's contract").
+    /// success and on `TooManyResults`, by the search's `deadline`
+    /// (`repair.rs`, "Step 6's contract"; `search_deadline`).
     pub(super) async fn plan_search(
         &self,
         tenant: &TenantContext,
         query: &SearchQuery,
         driver: &dyn ParamPlan,
         checks: &Checks<'_>,
+        deadline: tokio::time::Instant,
     ) -> StorageResult<SearchResult> {
         let order = driver.order();
         let position = paging::decode(query.cursor.as_deref(), order)?;
@@ -91,7 +93,7 @@ impl CassandraBackend {
             &scan,
             Ok(_) | Err(StorageError::Search(SearchError::TooManyResults { .. }))
         ) {
-            repairs.run(self).await;
+            repairs.run_by(self, deadline).await;
         }
         finish_page_in(scan?.kept, page_size, order)
     }
@@ -473,7 +475,13 @@ mod node_tests {
         let mut pages = Vec::new();
         loop {
             let page = backend
-                .plan_search(tenant, &query, driver, &Checks::none())
+                .plan_search(
+                    tenant,
+                    &query,
+                    driver,
+                    &Checks::none(),
+                    backend.search_deadline(),
+                )
                 .await
                 .expect("plan search");
             let next = page.resources.page_info.next_cursor.clone();
@@ -593,7 +601,13 @@ mod node_tests {
             .with_fhir_version(other)
             .with_count(10);
         let page = backend
-            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .plan_search(
+                &tenant,
+                &query,
+                &TypeRowsPlan,
+                &Checks::none(),
+                backend.search_deadline(),
+            )
             .await
             .expect("plan search");
         assert!(
@@ -612,7 +626,13 @@ mod node_tests {
             .with_fhir_version(written)
             .with_count(10);
         let page = backend
-            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .plan_search(
+                &tenant,
+                &query,
+                &TypeRowsPlan,
+                &Checks::none(),
+                backend.search_deadline(),
+            )
             .await
             .expect("plan search");
         let mut found = ids(std::slice::from_ref(&page));
@@ -627,6 +647,83 @@ mod node_tests {
                 .unwrap(),
             3
         );
+    }
+
+    /// A module plan's repairs run by the deadline the search gives
+    /// (`repair.rs`, "Step 6's contract"): one already passed still answers
+    /// the page and cuts the repair queued for a stale type row, counted
+    /// failed; one in time repairs it. Planted, so the tenant is
+    /// `test-planted-` (#127).
+    #[tokio::test]
+    async fn a_plan_runs_its_repairs_by_the_search_deadline() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-planted-engine-deadline");
+        let stored = crate::core::ResourceStorage::create(
+            &backend,
+            &tenant,
+            "Patient",
+            serde_json::json!({ "resourceType": "Patient" }),
+            test_fhir_version(),
+        )
+        .await
+        .expect("create");
+        let id = stored.id().to_string();
+        crate::core::ResourceStorage::update(
+            &backend,
+            &tenant,
+            &stored,
+            serde_json::json!({ "resourceType": "Patient", "id": id, "active": true }),
+        )
+        .await
+        .expect("update");
+        // A type row of version 1, below R1's 2: stale, and repairable.
+        backend
+            .session
+            .execute(
+                "INSERT INTO resources_by_type \
+                 (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                    Value::from(Utc::now() + chrono::Duration::hours(1)),
+                    Value::from(id.as_str()),
+                    Value::from(1_i32),
+                    Value::from(test_fhir_version().as_mime_param()),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .expect("plant");
+        let query = SearchQuery::new("Patient").with_count(10);
+
+        let before = backend.repair_stats();
+        let passed = tokio::time::Instant::now();
+        let page = backend
+            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none(), passed)
+            .await
+            .expect("plan search");
+        let ran = backend.repair_stats().since(&before);
+        assert_eq!(ids(std::slice::from_ref(&page)), std::slice::from_ref(&id));
+        assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 1, 0), "{ran:?}");
+
+        let before = backend.repair_stats();
+        let page = backend
+            .plan_search(
+                &tenant,
+                &query,
+                &TypeRowsPlan,
+                &Checks::none(),
+                backend.search_deadline(),
+            )
+            .await
+            .expect("plan search");
+        let ran = backend.repair_stats().since(&before);
+        assert_eq!(ids(std::slice::from_ref(&page)), [id]);
+        assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 0, 1), "{ran:?}");
     }
 
     /// `_lastUpdated` beside a module plan is applied on R1 only: the plan
@@ -659,7 +756,13 @@ mod node_tests {
             .with_count(10);
 
         let page = backend
-            .plan_search(&tenant, &query, &TypeRowsPlan, &Checks::none())
+            .plan_search(
+                &tenant,
+                &query,
+                &TypeRowsPlan,
+                &Checks::none(),
+                backend.search_deadline(),
+            )
             .await
             .expect("plan search");
         assert_eq!(
@@ -761,7 +864,13 @@ mod node_tests {
         );
 
         backend
-            .plan_search(&tenant, &query.with_count(10), &plan, &Checks::none())
+            .plan_search(
+                &tenant,
+                &query.with_count(10),
+                &plan,
+                &Checks::none(),
+                backend.search_deadline(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -967,7 +1076,13 @@ mod node_tests {
 
         // A module plan drives.
         let page = backend
-            .plan_search(&tenant, &query, &TypeRowsPlan, &both)
+            .plan_search(
+                &tenant,
+                &query,
+                &TypeRowsPlan,
+                &both,
+                backend.search_deadline(),
+            )
             .await
             .unwrap();
         assert_eq!(page_ids(&page), expected, "a module plan drives");
@@ -995,7 +1110,10 @@ mod node_tests {
         );
 
         // The type scan drives (a date-only search with `_lastUpdated`).
-        let page = backend.type_search(&tenant, &query, &both).await.unwrap();
+        let page = backend
+            .type_search(&tenant, &query, &both, backend.search_deadline())
+            .await
+            .unwrap();
         assert_eq!(page_ids(&page), expected, "the type scan drives");
         assert_eq!(backend.type_count(&tenant, &query, &both).await.unwrap(), 2);
 
@@ -1010,7 +1128,13 @@ mod node_tests {
             residuals: Vec::new(),
         };
         let page = backend
-            .plan_search(&tenant, &query, &TypeRowsPlan, &wrong_time)
+            .plan_search(
+                &tenant,
+                &query,
+                &TypeRowsPlan,
+                &wrong_time,
+                backend.search_deadline(),
+            )
             .await
             .unwrap();
         assert!(page_ids(&page).is_empty());
@@ -1084,7 +1208,13 @@ mod node_tests {
         let query = SearchQuery::new("Patient").with_count(100);
 
         let page = backend
-            .plan_search(&tenant, &query, &TypeRowsPlan, &checks)
+            .plan_search(
+                &tenant,
+                &query,
+                &TypeRowsPlan,
+                &checks,
+                backend.search_deadline(),
+            )
             .await
             .unwrap();
         assert_eq!(page.resources.items.len(), 40);
@@ -1135,7 +1265,13 @@ mod node_tests {
         let mut pages = 0;
         loop {
             let page = backend
-                .plan_search(&tenant, &query, &TypeRowsPlan, &checks)
+                .plan_search(
+                    &tenant,
+                    &query,
+                    &TypeRowsPlan,
+                    &checks,
+                    backend.search_deadline(),
+                )
                 .await
                 .unwrap();
             pages += 1;
@@ -1299,7 +1435,13 @@ mod node_tests {
         let newer = [made[1].1.clone(), made[2].1.clone()];
 
         let page = backend
-            .plan_search(&tenant, &query, plan.as_ref(), &Checks::none())
+            .plan_search(
+                &tenant,
+                &query,
+                plan.as_ref(),
+                &Checks::none(),
+                backend.search_deadline(),
+            )
             .await
             .expect("plan search");
         assert_eq!(ids(std::slice::from_ref(&page)), newer, "start order");

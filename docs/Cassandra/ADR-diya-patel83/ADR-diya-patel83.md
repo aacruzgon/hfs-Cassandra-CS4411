@@ -42,4 +42,10 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 
 | ADR | Date | Title | Status |
 | --- | --- | --- | --- |
-| | | | |
+| [ADR-diya-patel83-0001](2026-11-27/0001-date-slice-bounds.md) | 2026-11-27 | Use bounded date-index slices with the shared predicate | proposed |
+| [ADR-diya-patel83-0002](2026-11-27/0002-date-table-order.md) | 2026-11-27 | Read start slices before end slices | proposed |
+| [ADR-diya-patel83-0003](2026-11-27/0003-date-first-matching-position.md) | 2026-11-27 | Use the first matching position after validation | proposed |
+| [ADR-diya-patel83-0004](2026-11-27/0004-date-postgres-parity.md) | 2026-11-27 | Use the PostgreSQL date suites as the parity reference | proposed |
+| [ADR-diya-patel83-0005](2026-11-27/0005-date-minute-precision.md) | 2026-11-27 | Keep the stored-minute indexing test in the parity suite | proposed |
+| [ADR-diya-patel83-0006](2026-11-27/0006-date-raw-cursor.md) | 2026-11-27 | Separate raw row resume from the public cursor | proposed |
+| [ADR-diya-patel83-0007](2026-11-27/0007-date-final-millisecond.md) | 2026-11-27 | Handle the final millisecond in Cassandra comparisons | proposed |

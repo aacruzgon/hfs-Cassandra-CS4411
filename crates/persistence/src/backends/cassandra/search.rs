@@ -119,10 +119,15 @@ pub(crate) struct LoadedResource {
 /// fixed order (walkthrough 5.8, ADR-aacruzgon-0027), most specific first.
 /// The planner takes the lowest across the whole query; ties go by query
 /// order.
-#[allow(dead_code)] // The modules' plans (#130, #131) return the token and URI ranks.
+// Outside tests only `DateOnly` is built. The token and URI plans (#130,
+// #131) will return `SystemCode`, `IdentityUri`, `Shared` and `SystemOnly`.
+// `Id` and `LastUpdated` stay unbuilt: they record C5's order, and the
+// planner serves `_id` and `_lastUpdated` itself (`planner::choose`).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Drive {
-    /// The framework's own `_id` plan (walkthrough 5.4).
+    /// `_id`'s place in C5's order (walkthrough 5.4). No plan returns it:
+    /// the planner drives `_id` itself (`Driver::Ids`).
     Id,
     /// Token `system|code` and `|code`.
     SystemCode,
@@ -132,8 +137,9 @@ pub(crate) enum Drive {
     Shared,
     /// Token `system|`.
     SystemOnly,
-    /// The framework's `_lastUpdated` plan (5.5): drives only when nothing
-    /// above is present.
+    /// `_lastUpdated`'s place in C5's order (5.5): it drives only when
+    /// nothing above is present. No plan returns it: the planner scans by
+    /// type for it itself (`Driver::TypeScan`).
     LastUpdated,
     /// Date: drives only when every parameter is a date (G20); otherwise it
     /// is a residual.
@@ -472,11 +478,13 @@ fn pagination() -> Vec<PaginationCapability> {
 impl SearchProvider for CassandraBackend {
     /// From the declared [`BackendCapability::BasicSearch`], as S3 answers
     /// (#514): one declaration, which `/metadata` reads. Cassandra does not
-    /// declare it while `search` refuses everything, so `/metadata` lists no
-    /// `search-type`, `searchParam`, `searchInclude` or `searchRevInclude`.
-    /// Step 6's last commit declares it, which turns this `true`, and
-    /// overrides `serves_search_param` with [`SUPPORTED_PARAM_TYPES`]
-    /// (roadmap Step 7, row 7.2).
+    /// declare it until Step 6's last commit (Step 7's phase 4,
+    /// ADR-aacruzgon-0085, 0104), though `search` already serves `_id`,
+    /// `_lastUpdated`, the unfiltered search and date. Until then `/metadata`
+    /// lists no `search-type`, `searchParam`, `searchInclude` or
+    /// `searchRevInclude`. That commit turns this `true`, and overrides
+    /// `serves_search_param` with [`SUPPORTED_PARAM_TYPES`] (roadmap Step 7,
+    /// row 7.2).
     ///
     /// [`BackendCapability::BasicSearch`]: crate::core::BackendCapability::BasicSearch
     fn supports_search(&self) -> bool {
@@ -781,53 +789,53 @@ thread_local! {
     static TEST_MAX_CANDIDATES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Test-only: the type scan's R1 reads queued and not yet finished on this
-/// thread, and, while a test records, how many there were as each index
-/// batch read started. A scan whose one stream crosses batch boundaries
-/// starts the next batch with the last rows' R1 reads still queued; one that
-/// drains at each boundary starts it with none (ADR-anastasiabryz-0005). A
-/// read counts from when `buffered` takes it until its future finishes or is
-/// dropped, not from its first poll, which `buffered` may make after it has
-/// already pulled the next row. Thread-local, as `TEST_MAX_CANDIDATES` is.
+/// Test-only: the type scan's R1 reads the R1 stage holds on this thread,
+/// and, while a test records, how many it held as each index batch read
+/// started. A read counts from when `buffered` takes its row until
+/// `buffered` hands the read on, whether or not Cassandra has answered it:
+/// `buffered` yields in order, and Cassandra may answer a connection's
+/// requests in any order (native protocol v5, section 2.4.1.3), so a read
+/// can finish before the one ahead of it. A scan whose one stream crosses
+/// batch boundaries reads the next batch while it still holds the batch
+/// before's last reads (31 at `R1_CONCURRENCY` 32); one that drains at each
+/// boundary holds none (ADR-anastasiabryz-0005). Thread-local, as
+/// `TEST_MAX_CANDIDATES` is.
 #[cfg(test)]
 mod r1_probe {
     use std::cell::{Cell, RefCell};
 
     thread_local! {
-        static IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
+        static HELD: Cell<usize> = const { Cell::new(0) };
         static AT_BATCHES: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
     }
 
-    /// One R1 read, from when it is queued until it is dropped.
-    pub(super) struct Queued(());
-
-    impl Queued {
-        pub(super) fn new() -> Self {
-            IN_FLIGHT.with(|n| n.set(n.get() + 1));
-            Queued(())
-        }
+    /// `buffered` takes a row for an R1 read.
+    pub(super) fn taken() {
+        HELD.with(|n| n.set(n.get() + 1));
     }
 
-    impl Drop for Queued {
-        fn drop(&mut self) {
-            IN_FLIGHT.with(|n| n.set(n.get() - 1));
-        }
+    /// `buffered` hands a read on, in order.
+    pub(super) fn handed_on() {
+        HELD.with(|n| n.set(n.get().saturating_sub(1)));
     }
 
     pub(super) fn batch() {
-        let in_flight = IN_FLIGHT.with(Cell::get);
+        let held = HELD.with(Cell::get);
         AT_BATCHES.with(|at| {
             if let Some(at) = at.borrow_mut().as_mut() {
-                at.push(in_flight);
+                at.push(held);
             }
         });
     }
 
+    /// Starts recording. A search whose stream was dropped before it handed
+    /// on every read leaves some held, so the count starts again at 0.
     pub(super) fn record() {
+        HELD.with(|n| n.set(0));
         AT_BATCHES.with(|at| *at.borrow_mut() = Some(Vec::new()));
     }
 
-    /// The R1 reads in flight at each batch read since [`record`], in order.
+    /// The R1 reads held at each batch read since [`record`], in order.
     pub(super) fn take() -> Vec<usize> {
         AT_BATCHES.with(|at| at.borrow_mut().take().unwrap_or_default())
     }
@@ -1132,10 +1140,8 @@ impl CassandraBackend {
         let read = candidates
             .map(|row| {
                 #[cfg(test)]
-                let queued = r1_probe::Queued::new();
+                r1_probe::taken();
                 async move {
-                    #[cfg(test)]
-                    let _queued = queued;
                     let row = row?;
                     budget.charge(&row.id)?;
                     let r1 = self
@@ -1145,6 +1151,8 @@ impl CassandraBackend {
                 }
             })
             .buffered(R1_CONCURRENCY);
+        #[cfg(test)]
+        let read = read.inspect(|_| r1_probe::handed_on());
         // In order: the tag check, which queues what it hides for repair
         // (a page only), and the FHIR version on R1 (G34).
         let tagged = read.filter_map(|read| {
@@ -2399,13 +2407,13 @@ mod node_tests {
         .await;
         let at_batches = super::r1_probe::take();
         assert_eq!(one.len(), 1, "one page");
-        // Three batches (100, 100, 5). Each one after the first starts with
-        // the batch before's last R1 reads still queued: the stream doesn't
-        // drain at the boundary.
+        // Three batches (100, 100, 5). Each one after the first is read
+        // while the R1 stage still holds the batch before's last reads: the
+        // stream doesn't drain at the boundary.
         assert_eq!(at_batches.len(), 3, "three index batches: {at_batches:?}");
         assert!(
-            at_batches[1..].iter().all(|&pending| pending > 0),
-            "R1 reads queued as each later batch is read: {at_batches:?}"
+            at_batches[1..].iter().all(|&held| held > 0),
+            "R1 reads held as each later batch is read: {at_batches:?}"
         );
         let found: std::collections::BTreeSet<String> = one[0]
             .resources

@@ -924,16 +924,22 @@ async fn cassandra_a_code_under_two_systems_comes_back_once() {
 /// indicate that the token should be interpreted case-insensitively", and
 /// "If the underlying data type is string then the search is not case
 /// sensitive". `gender` follows the first (a code system with a case rule).
-/// The others are exact too: `lot-number` (`Medication.batch.lotNumber`, a
-/// `string`), an Identifier, a Coding of a system not known to be
-/// case-sensitive, and a ContactPoint (left to the server). For the first
-/// three that is the documented deviation, as on every Helios backend.
+/// The others are exact too: `lot-number` (`Medication.batch.lotNumber`, or
+/// `Medication.instance.lotNumber` in R6, a `string`), an Identifier, a
+/// Coding of a system not known to be case-sensitive, and a ContactPoint
+/// (left to the server). For the first three that is the documented
+/// deviation, as on every Helios backend.
 #[tokio::test]
 async fn cassandra_token_case_rule() {
     let Some(backend) = backend_or_skip("cassandra_token_case_rule").await else {
         return;
     };
     let tenant = unique_tenant("token-case");
+    let lot_element = if test_fhir_version().as_str() == "R6" {
+        "instance"
+    } else {
+        "batch"
+    };
     seed(
         &backend,
         &tenant,
@@ -949,7 +955,10 @@ async fn cassandra_token_case_rule() {
             ),
             (
                 "Medication",
-                json!({"id": "med-lot", "batch": {"lotNumber": "AB12c"}}),
+                // `lot-number` is `Medication.batch.lotNumber` in R4, R4B and
+                // R5, and `Medication.instance.lotNumber` in R6, which renames
+                // the element (`data/search-parameters-r6.json`).
+                json!({"id": "med-lot", lot_element: {"lotNumber": "AB12c"}}),
             ),
             (
                 "Observation",

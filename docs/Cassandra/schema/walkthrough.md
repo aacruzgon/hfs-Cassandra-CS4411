@@ -35,7 +35,7 @@ Code facts were checked against the working tree on 2026-10-13 (`crates/persiste
 | `w(V)` | `write_id` (uuid) of the request that wrote version `V` |
 | `tu(V)` | `enqueued_at` (timeuuid) of the intent row for version `V` |
 | `K(V)` | the index rows version `V` wrote: one `resources_by_type` row, plus every token, date and URI row from `SearchParameterExtractor::extract` on `V`'s content when `V` was written, less the rows P5 drops (section 1, "Assumptions"). Written by the compare-and-swap that creates `V` into `resources.index_keys`, and by step 4 into row `V`'s `index_keys`; read back from there and never re-extracted (G22, section 2). Empty when `V` is a delete marker. Every `code`, `system`, `uri` and `param` in it is in its mapped form: at most 1,024 bytes, or `sha256:` and 64 hex digits (step 1, G35, ADR-aacruzgon-0079). |
-| `IMPLICIT` | the marker system for `code`-typed elements: `IMPLICIT_TOKEN_SYSTEM` = `"urn:x-helios:implicit code system"` (`search/converters.rs`) |
+| `IMPLICIT` | the marker system for `code`-typed elements and, since the sync of 2026-11-30, for ContactPoint values (ADR-aacruzgon-0111): `IMPLICIT_TOKEN_SYSTEM` = `"urn:x-helios:implicit code system"` (`search/converters.rs`) |
 | `''` | the "no system" sentinel |
 
 **Consistency.** Every statement sets its level explicitly (design, "Consistency levels").
@@ -53,9 +53,9 @@ The replication factor (RF) is the number of copies of each row: 1 on the single
 
 - Rows no query reads are dropped before the index keys are computed (P5, ADR-aacruzgon-0027, G17 and G18):
     - the `_id` token rows and `_lastUpdated` date rows from the extractor, which `resources` and `resources_by_type` serve;
-    - display-only tokens, which have no system and an empty code (`CodeableConcept.text` alone, `IndexValue::token_display_only` in `search/converters.rs:189-197`);
+    - display-only tokens, which have no system and an empty code (`CodeableConcept.text` alone, `IndexValue::token_display_only` in `search/converters.rs:237-245`);
     - `token_system_index` rows for the `IMPLICIT` marker, and for system `''` (G18);
-    - `uri_index` rows whose URI is the empty string, which `convert_to_uri` writes for an empty value (`search/converters.rs:670-678`; G18).
+    - `uri_index` rows whose URI is the empty string, which `convert_to_uri` writes for an empty value (`search/converters.rs:873-881`; G18).
 - `delete` leaves `data` in the `resources` row untouched (G29).
 
 ## 2. Statement catalogue
@@ -956,9 +956,9 @@ The CAS had already applied when step 5 failed, so no retry, sweep or repair cou
 
 - `token_system_index` rows for system `IMPLICIT`: `system|` never matches the marker. `(gender, IMPLICIT)` would hold every Patient, `(status, IMPLICIT)` every Observation.
 - `token_system_index` rows for system `''`: no query form asks for "system is empty" with a pipe after it.
-- Token rows with an empty code get no code row. With no system, or the `IMPLICIT` marker, they are display-only (`CodeableConcept.text` with no coding, `IndexValue::token_display_only`, `search/converters.rs:225-235`) and are dropped. With a real system (an Identifier with a system and no value, or a Coding with a system and no code) they keep their `token_system_index` row, which `system|` reads (ADR-aacruzgon-0091). `index_keys_from` keeps that row since 0091's Cassandra pull request (#117), but the shared converter still skips these values (HeliosSoftware/hfs#2965; `converters.rs:493` for a bare Coding, `:509` for a CodeableConcept's coding, `:528-566` for an Identifier), so no value written through REST reaches it yet. `:509` does emit a CodeableConcept coding with `"code": ""`, but only to a direct caller of the storage API: REST removes the empty `code` before extraction (HeliosSoftware/hfs#2554).
+- Token rows with an empty code get no code row. With no system, or the `IMPLICIT` marker, they are display-only (`CodeableConcept.text` with no coding, or a Coding with only a display, `IndexValue::token_display_only`, `search/converters.rs:237-245`) and are dropped. With a real system (an Identifier with a system and no value, or a Coding with a system and no code) they keep their `token_system_index` row, which `system|` reads (ADR-aacruzgon-0091). `index_keys_from` keeps that row since 0091's Cassandra pull request (#117), and the shared converter emits these values since HeliosSoftware/hfs#3026 (for #2965; in the fork from #136, upstream's own code since the sync of 2026-11-30): `converters.rs:563-566` for a CodeableConcept's coding with a system and no code, and `:652-669` for an Identifier, or a bare Coding, with a system and no value or code, so values written through REST reach it. A Coding with a system and `"code": ""` (`:542-547` bare, `:560-562` in a CodeableConcept) gets the row too, but only from a direct caller of the storage API: REST removes the empty `code` before extraction (HeliosSoftware/hfs#2554). A ContactPoint is not one of them: it is indexed by its value alone under the `IMPLICIT` marker (`:626-643`), so it gets no `token_system_index` row (ADR-aacruzgon-0111).
 - URI rows with an empty URI.
-- Decided: the `IMPLICIT` and `''` rows in `token_system_index`, the display-only tokens, the empty URIs and the extractor's `_id` and `_lastUpdated` rows are dropped before `K(V)` is computed. Dropping the `IMPLICIT` rows saves one row in three for every `code`-typed element (10 rows per version in the worked example, not 11). The converter writes an empty URI for an empty string (`convert_to_uri`, `search/converters.rs:670-678`), which FHIR does not allow but a client can send; no query can match it. The `''` rows and the empty URIs were added after P5's first wording, which did not name them.
+- Decided: the `IMPLICIT` and `''` rows in `token_system_index`, the display-only tokens, the empty URIs and the extractor's `_id` and `_lastUpdated` rows are dropped before `K(V)` is computed. Dropping the `IMPLICIT` rows saves one row in three for every `code`-typed element or ContactPoint (10 rows per version in the worked example, not 11). The converter writes an empty URI for an empty string (`convert_to_uri`, `search/converters.rs:873-881`), which FHIR does not allow but a client can send; no query can match it. The `''` rows and the empty URIs were added after P5's first wording, which did not name them.
 
 **G20. Date-only searches read their whole candidate set on every page.** *Resolved in the design (ADR-aacruzgon-0027).*
 

@@ -1,5 +1,6 @@
 -- Helios Cassandra backend: keyspace for ONE local node (docker/cassandra).
--- DRAFT for the schema session (roadmap Step 1, item 1.1). Not signed off.
+-- Signed off by Alan and Anastasia (ADR-aacruzgon-0028, ADR-anastasiabryz-0010); three
+-- sign-offs pending, recorded against 67f9e0532 (roadmap item 1.4).
 --
 --   cqlsh -f keyspace-single-node.cql
 --   cqlsh -k helios -f schema.cql

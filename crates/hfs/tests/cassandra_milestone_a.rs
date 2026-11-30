@@ -1291,6 +1291,71 @@ async fn scope_chain_through_identifier_through_rest(rest: &Rest<'_>, tokens: &T
     }
 }
 
+/// Roadmap row 6.5: live tenant counts through the console and the admin
+/// endpoint's tenant-registry gate.
+#[tokio::test]
+async fn step6_tenant_discovery_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+
+    let base = unique_tenant("step6-tenant-discovery");
+    let [a, b, c, short, long] =
+        ["a", "b", "c", "dat", "a-x"].map(|suffix| format!("{base}-{suffix}"));
+    let mut hfs = Hfs::start(&contact_point, &base, false);
+    hfs.wait_until_serving().await;
+    let rest = Rest::new(&hfs);
+
+    for (tenant, id) in [(&a, "p1"), (&a, "p2"), (&a, "p3"), (&b, "p1"), (&c, "p1")] {
+        let created = rest
+            .put(
+                &format!("Patient/{id}"),
+                &patient(id, "Tenant discovery"),
+                &[("X-Tenant-ID", tenant)],
+            )
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{tenant}/{id}: {}",
+            created.body
+        );
+    }
+    let deleted = rest.delete("Patient/p1", &[("X-Tenant-ID", &c)]).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+
+    let console = rest.get("console/metrics/tenants").await;
+    assert_eq!(console.status, StatusCode::OK, "{}", console.body);
+    assert!(console.body.get("resources_evidence").is_none());
+    let rows = console.body["tenants"].as_array().expect("tenant rows");
+    let resources_for = |id: &str| {
+        let mut matching = rows.iter().filter(|row| row["tenant"].as_str() == Some(id));
+        let row = matching.next();
+        assert!(matching.next().is_none(), "duplicate rows for tenant {id}");
+        row.map(|row| row["resources"].as_u64().expect("a live resource count"))
+    };
+    assert_eq!(resources_for(&a), Some(3), "tenant {a}");
+    assert_eq!(resources_for(&b), Some(1), "tenant {b}");
+    assert!(matches!(resources_for(&c), None | Some(0)), "tenant {c}");
+    assert_eq!(resources_for(&short), None, "look-alike tenant {short}");
+    assert_eq!(resources_for(&long), None, "look-alike tenant {long}");
+
+    let admin = rest.get("admin/tenants").await;
+    assert_eq!(admin.status, StatusCode::NOT_IMPLEMENTED, "{}", admin.body);
+    assert_eq!(admin.issue(), "not-supported", "{}", admin.body);
+}
+
 /// The ids of a searchset's entries other than `include` and `outcome`
 /// ones, sorted and comma-joined, or `-` when there are none.
 fn entry_ids(answer: &Answer) -> String {

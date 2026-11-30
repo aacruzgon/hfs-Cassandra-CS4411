@@ -49,13 +49,14 @@
 //! `helios-auth`'s test key ([SMART v2 scopes]). With a `user/Patient.rs`
 //! token, a `_has` through Observation is 403 `forbidden` before any search
 //! reaches the backend, while the same token still reads `Patient?_id=p1`; a
-//! request without a token is 401. `step6_scope_rows_needing_token_search` is
-//! ignored until token search (6a, #130): under p1's `patient/*.rs` token, a
+//! request without a token is 401. Under p1's `patient/*.rs` token, a
 //! `_has` through an Observation that names p1 only as its `focus` (so it is
 //! not in p1's compartment, [R4 Patient compartment]) is 200 and empty, the
 //! `system/*.cruds` caller gets p1, and a chain through an identifier p2 has
-//! answers the same as one no Patient has, 200 and empty. Both write `p1`,
-//! `p2` and `o-leak` under their own tenant, with the system token.
+//! answers the same as one no Patient has, 200 and empty. It writes `p1`,
+//! `p2`, `o-leak` and `o-perf` under its own tenant, with the system token;
+//! `o-perf` (subject p2, performer p1) is in p1's compartment, so case 4
+//! finds it if the chain's Patient hop isn't pinned to p1.
 //!
 //! # Where the node comes from
 //!
@@ -118,9 +119,6 @@
 //!
 //! and the Step 6 scope rows alone with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_scope_rows_through_rest --show-output`
-//!
-//! and the ones that need token search with:
-//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --include-ignored --exact step6_scope_rows_needing_token_search --show-output`
 //!
 //! and the boot-time report with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 HFS_TEST_BOOT_REPORT=target/boot-report cargo test -p helios-hfs --features cassandra --test cassandra_milestone_a -- --exact boot_time_report`
@@ -1045,11 +1043,13 @@ async fn start_with_auth(contact_point: &str, test: &str) -> Hfs {
     hfs
 }
 
-/// Step 6's scope rows, as far as Cassandra serves them before token search
-/// (6a, #130): a token with only `user/Patient.rs` is refused a `_has`
-/// through Observation with 403, before any search reaches the backend, and
-/// a request without a token is 401 (#127 rows 4c and 4d; `coverage.md`
-/// C7). Its `hfs` runs with auth on, against a JWKS this test serves.
+/// Step 6's scope rows (#127 rows 4c and 4d; `coverage.md` C7): a token
+/// with only `user/Patient.rs` is refused a `_has` through Observation with
+/// 403, before any search reaches the backend, and a request without a token
+/// is 401 (case 3); under p1's token, the `focus` `_has` and the chain
+/// through an identifier answer 200 and empty, and the system caller gets p1
+/// (cases 1, 2 and 4). Its `hfs` runs with auth on, against a JWKS this test
+/// serves.
 #[tokio::test]
 async fn step6_scope_rows_through_rest() {
     let _lock;
@@ -1072,45 +1072,20 @@ async fn step6_scope_rows_through_rest() {
     seed_scope_fixtures(&rest, &tokens).await;
     scope_wiring_through_rest(&rest, &tokens).await;
     scope_has_without_its_scope_through_rest(&rest, &tokens).await;
-    // When 6a lands, the two calls of `step6_scope_rows_needing_token_search`
-    // move here and that test goes, so the CI step stays as it is.
-}
-
-/// The scope rows whose hops are token searches (cases 1, 2 and 4 of #127
-/// row 4c). Until token search lands (6a, #130), the backend answers those
-/// 501 `not-supported`, so this fails.
-#[tokio::test]
-#[ignore = "needs token search (6a, #130): until then its hops answer 501"]
-async fn step6_scope_rows_needing_token_search() {
-    let _lock;
-    let _container;
-    let contact_point = match test_url() {
-        Some(url) => url,
-        None => {
-            _lock = CONTAINER_LOCK.lock().await;
-            let Some(node) = OwnNode::start().await else {
-                return;
-            };
-            let contact_point = node.contact_point();
-            _container = node;
-            contact_point
-        }
-    };
-    let hfs = start_with_auth(&contact_point, "step6-scope-token").await;
-    let rest = Rest::new(&hfs);
-    let tokens = Tokens::new();
-    seed_scope_fixtures(&rest, &tokens).await;
     scope_has_through_focus_through_rest(&rest, &tokens).await;
     scope_chain_through_identifier_through_rest(&rest, &tokens).await;
 }
 
-/// p1 and p2, each with an MRN, and `o-leak`: p2's Observation, which names
-/// p1 only as its `focus`. R4's Patient CompartmentDefinition puts an
-/// Observation in a patient's compartment through `subject` and `performer`
-/// only, so `o-leak` is p2's, not p1's. Written with the system token as
+/// p1 and p2, each with an MRN; `o-leak`, p2's Observation, which names p1
+/// only as its `focus`; and `o-perf`, whose subject is p2 and whose
+/// `performer` is p1. R4's Patient CompartmentDefinition puts an Observation
+/// in a patient's compartment through `subject` and `performer` only, so
+/// `o-leak` is p2's, not p1's, and `o-perf` is in both. `o-perf` is the one
+/// Observation in p1's compartment whose subject is p2, so case 4 finds it
+/// if its Patient hop isn't pinned to p1. Written with the system token as
 /// `PUT`s, as upstream's `seed` and `o-leak` are
 /// (`crates/rest/tests/common/patient_scope.rs:342-380`, `:797-807`); the
-/// MRNs are new, for case 4.
+/// MRNs and `o-perf` are new, for case 4.
 async fn seed_scope_fixtures(rest: &Rest<'_>, tokens: &Tokens) {
     let mrn = |value: &str| json!([{"system": "http://example.org/mrn", "value": value}]);
     for (path, body) in [

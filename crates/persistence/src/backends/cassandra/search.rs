@@ -222,7 +222,7 @@ impl Undecodable {
 }
 
 /// What every read of a search needs.
-#[allow(dead_code)] // No plan reads `budget` yet; token and URI (#130, #131) may.
+#[allow(dead_code)] // No plan reads `budget`: date's and token's don't; URI (#131) may.
 pub(crate) struct ReadCtx<'a> {
     pub(crate) tenant: &'a TenantContext,
     pub(crate) resource_type: &'a str,
@@ -236,7 +236,7 @@ pub(crate) struct ReadCtx<'a> {
 }
 
 /// What a module's `compile` gets besides the parameter itself.
-#[allow(dead_code)] // The modules' `compile` (#130, #131) reads it.
+#[allow(dead_code)] // Date's and token's `compile` don't read it; URI's (#131) may.
 pub(crate) struct CompileCtx<'a> {
     pub(crate) resource_type: &'a str,
     /// The parameter's registered definition, when the tenant's registry has
@@ -245,7 +245,7 @@ pub(crate) struct CompileCtx<'a> {
 }
 
 /// One parameter of a search, compiled by its module (ADR-anastasiabryz-0001).
-#[allow(dead_code)] // `param` is for the modules' messages (#130, #131).
+#[allow(dead_code)] // Only tests call `param`; it is for URI's messages (#131).
 #[async_trait]
 pub(crate) trait ParamPlan: Send + Sync {
     /// The parameter's name.

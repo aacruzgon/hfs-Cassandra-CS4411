@@ -783,7 +783,7 @@ mod tests {
 impl CassandraBackend {
     /// The cap a search runs under: `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES`
     /// (`search_max_candidates` in `config.rs`, ADR-anastasiabryz-0002), or
-    /// in a test the value [`TEST_MAX_CANDIDATES`] holds on the test's
+    /// in a test the value `TEST_MAX_CANDIDATES` holds on the test's
     /// thread, which wins, so a test can reach the cap with a handful of
     /// resources on a shared backend.
     fn max_candidates(&self) -> usize {

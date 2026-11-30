@@ -56,5 +56,6 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 | [0012](2026-11-28/0012-paging-job-is-our-own-workflow-file.md) | 2026-11-28 | I write the 100,000-resource paging job myself, as a new workflow file for Sam to review; partly supersedes 0008 | accepted |
 | [0013](2026-11-29/0013-token-value-split-per-hl7-escaping.md) | 2026-11-29 | A token value is split on its first unescaped `\|`, and `\\|` and `\$` are unescaped, per HL7 escaping | accepted |
 | [0014](2026-11-29/0014-mixed-token-list-ranks-as-its-weakest-form.md) | 2026-11-29 | A token comma list that mixes forms ranks as its weakest form, and reads each partition once | accepted |
+| [0015](2026-11-29/0015-repair-deadline-from-search-start.md) | 2026-11-29 | A search's repair phase ends `request_timeout_ms` after the search began, through `RepairContext::run_by`; the candidate cap reads `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` | accepted |
 | [0016](2026-11-29/0016-id-and-last-updated-gated-by-our-node-tests.md) | 2026-11-29 | Step 6's gate for `_id` and `_lastUpdated` is #143's node tests, not `meta_params_suite`; the suite moves to 6a and 6c | accepted |
 | [0017](2026-11-29/0017-full-token-batch-finishes-its-last-resource.md) | 2026-11-29 | A full batch on `token_code_index` or `token_system_index` finishes its last resource before the read resumes past it | accepted |

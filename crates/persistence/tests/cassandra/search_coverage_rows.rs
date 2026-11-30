@@ -15,11 +15,11 @@
 //!   - a `_has` whose terminal type Cassandra doesn't serve fails at that hop,
 //!     400 `UnsupportedParameterType`, through the shared chain resolver.
 //!
-//!   And two of C7's rows that wait: a `_has` with a served terminal is
-//!   answered (200), `#[ignore]`d until token search (6a, #130) answers; and
-//!   the shared resolver misses a versioned or absolute source reference, a
-//!   known upstream defect (HeliosSoftware/hfs#2499), `#[ignore]`d until it is
-//!   fixed. C7's four scope rows are a gate that runs through a real `hfs`, in
+//!   And two more of C7's rows: a `_has` with a served terminal is answered
+//!   (200), now that token search (6a, #130) answers; and the shared resolver
+//!   misses a versioned or absolute source reference, a known upstream defect
+//!   (HeliosSoftware/hfs#2499), `#[ignore]`d until it is fixed. C7's four
+//!   scope rows are a gate that runs through a real `hfs`, in
 //!   `crates/hfs/tests/cassandra_milestone_a.rs` (#127 row 4d).
 //! - **C11, `_filter`:** refused by name in the backend with
 //!   `BackendError::UnsupportedCapability`, which REST maps to 501, for search
@@ -250,7 +250,6 @@ async fn has_code(
 
 /// C7: a `_has` whose terminal is served is answered, 200 with the patient.
 #[tokio::test]
-#[ignore = "token search answers 501 until 6a (#130)"]
 async fn c7_a_has_with_a_served_terminal_is_answered() {
     let Some(backend) = backend_or_skip("c7_a_has_with_a_served_terminal_is_answered").await else {
         return;
@@ -265,7 +264,7 @@ async fn c7_a_has_with_a_served_terminal_is_answered() {
 /// C7: the shared resolver should follow a versioned source reference
 /// (HeliosSoftware/hfs#2499); this row expects the fix.
 #[tokio::test]
-#[ignore = "token search answers 501 until 6a (#130); the resolver misses a versioned reference until HeliosSoftware/hfs#2499 is fixed"]
+#[ignore = "the resolver misses a versioned reference until HeliosSoftware/hfs#2499 is fixed"]
 async fn c7_a_has_follows_a_versioned_source_reference() {
     let Some(backend) = backend_or_skip("c7_a_has_follows_a_versioned_source_reference").await
     else {

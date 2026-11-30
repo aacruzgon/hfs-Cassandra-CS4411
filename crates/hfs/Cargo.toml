@@ -116,6 +116,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `tests/elasticsearch_startup.rs` talks HTTP to the `hfs` binary it starts
 # and to the Elasticsearch cluster under it.
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# `tests/cassandra_milestone_a.rs` signs RS256 tokens with `helios-auth`'s test
+# key for the `hfs` it starts with auth on (fork, Step 6 scope rows, #128).
+jsonwebtoken = "9"
 
 # The Elasticsearch container `tests/elasticsearch_startup.rs` runs `hfs` on.
 # `watchdog` (removes it on SIGINT/SIGTERM) pulls in `signal_hook::iterator`,

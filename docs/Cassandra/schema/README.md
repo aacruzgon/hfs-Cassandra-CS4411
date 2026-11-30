@@ -1,6 +1,6 @@
-# Cassandra schema: draft for the schema session
+# Cassandra schema
 
-**Status: signed off by Alan (ADR-aacruzgon-0028); four sign-offs pending, recorded against `67f9e0532` (PR #33's merge), roadmap item 1.4.** Each member records their sign-off, or objection, in their own ADR log against that commit; items 1.1 to 1.4 are done when all five are in. A later change to a table, key, column type or table option needs new sign-offs.
+**Status: signed off by Alan (ADR-aacruzgon-0028) and Anastasia (ADR-anastasiabryz-0010); three sign-offs pending, recorded against `67f9e0532` (PR #33's merge), roadmap item 1.4.** Each member records their sign-off, or objection, in their own ADR log against that commit; items 1.1 to 1.4 are done when all five are in. A later change to a table, key, column type or table option needs new sign-offs.
 
 **"The schema session"** in these files means the two team design sessions that roadmap Step 1 plans for week 1 (13 to 18 October), led by the owner of the shared files (**W**). The team decides there. Each member then records their sign-off, or objection, in their own ADR log (item 1.4). Rows 1.1 to 1.3 are marked done only after that.
 
@@ -25,11 +25,11 @@ docker compose -f docker/cassandra/docker-compose.yml exec cassandra cqlsh -k he
 
 `schema.cql` does not name a keyspace. It is applied with `-k`, so the backend and the tests can use any keyspace name, for example one per test run. Every statement is `IF NOT EXISTS`, so applying it twice changes nothing.
 
-## The checklist, as drafted
+## The checklist, as drafted for the schema session
 
-These are the items the roadmap's Step 1 checklist asks `schema.cql` to state. "As designed" means the draft copies the design document. "Accepted" means the draft chose something the design left open, and Alan accepted it (ADR-aacruzgon-0008 to 0011); the team reviews it at the session.
+These are the items the roadmap's Step 1 checklist asks `schema.cql` to state. "As designed" means the schema copies the design document. "Accepted" means the schema chose something the design left open, and Alan accepted it (ADR-aacruzgon-0008 to 0011); each member signs off on it with the rest of the schema (item 1.4).
 
-| Item | Draft | Why | |
+| Item | Schema | Why | |
 | --- | --- | --- | --- |
 | Keyspace | `helios`, `NetworkTopologyStrategy`, `'helios-dc1': 1` locally, `3` on the cluster. Kept in its own file. | The data-centre name matches `docker/cassandra`. A separate file means the replication factor and keyspace name are never baked into the table file. | Accepted |
 | Common types | `id text`, `version_id int`, timestamps in milliseconds, `fhir_version text` as `as_mime_param()`, `write_ts bigint` in microseconds and always `last_updated × 1000`, `write_id uuid` | As the checklist says; the `write_ts` rule is ADR-0016 | As designed |
@@ -45,9 +45,9 @@ These are the items the roadmap's Step 1 checklist asks `schema.cql` to state. "
 
 ### Compaction
 
-The Apache docs recommend UCS "for new workloads". They say tiered (`T`) settings suit write-heavy workloads and levelled (`L`) settings suit read-heavy ones "especially if bloom filters are not effective (e.g. with wide partitions)". The draft keeps `T4` everywhere until the measurements in roadmap section 7 say otherwise:
+The Apache docs recommend UCS "for new workloads". They say tiered (`T`) settings suit write-heavy workloads and levelled (`L`) settings suit read-heavy ones "especially if bloom filters are not effective (e.g. with wide partitions)". The schema keeps `T4` everywhere until the measurements in roadmap section 7 say otherwise:
 
-| Table | Workload | Draft | What would change it |
+| Table | Workload | Schema | What would change it |
 | --- | --- | --- | --- |
 | `resources` | One row per partition, overwritten on every version, read by full key, and scanned by partition key only when tombstones stop the SearchParameter reload's reads (ADR-aacruzgon-0075) | `T4`: bloom filters work well for single-row point reads | Point-read p95 above budget |
 | `resource_versions` | Append-only per partition | `T4` | Nothing expected |
@@ -110,7 +110,7 @@ ADR-aacruzgon-0027 records these. The walk-through's section 8 and `coverage.md`
 - **The intent row's `write_id` (G32).** It is kept as a diagnostic.
 - **`_profile`, `_source`, `_tag`, `_security` (C1).** In scope.
 - **`_id=sys|abc` and `_id=|abc` (C2).** Compared whole with the id, as SQLite and PostgreSQL do, so they match nothing.
-- **Pipe form on ContactPoint and boolean (C4).** Matched as SQLite and PostgreSQL do.
+- **Pipe form on ContactPoint and boolean (C4).** Matched as SQLite and PostgreSQL do; a ContactPoint's system is ignored, since the converter indexes it by its value alone (ADR-aacruzgon-0111).
 - **The AND driver (C5).** A fixed order, no statistics: `_id`; `system|code` and `|code`; identity URIs (a canonical resource's own `url`); code-only tokens, `_profile`, `_source` and other URIs; `system|`; `_lastUpdated` only when nothing else can drive. Ties by query order.
 - **`MaxPageSize` (C6).** REST's `HFS_MAX_PAGE_SIZE` (default 1000); no backend limit.
 - **Composite part count and `_has` (C7).** The 400s the shared code returns today, pinned by Step 6 tests. `_has` is served through the shared resolver when its terminal parameter is token, date or URI; a broad terminal is a Step 8 benchmark case. The resolver misses versioned and absolute source references, an upstream defect filed as HeliosSoftware/hfs#2499. Under a scope, `_has` and chains are confined in every hop since upstream fixed HeliosSoftware/hfs#2501 (HeliosSoftware/hfs#2666): four Step 6 rows are a gate and test upstream's behaviour, with no fork patch. A forward chain on Cassandra answers 200 empty when its terminal matches nothing, and 400 otherwise.
@@ -123,13 +123,13 @@ Nothing is open.
 
 ## What the Apache Cassandra 5.0 docs say
 
-Read for this draft. Each line was checked against the 5.0 documentation source.
+Read when the schema was drafted, for the schema session. Each line was checked against the 5.0 documentation source.
 
 - **Compaction.** UCS "is a good choice for most workloads and is recommended for new workloads" and "is designed to be able to handle both immutable time-series data and workloads with lots of updates and deletes" ([overview](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/compaction/overview.html)). Levelled settings are "preferable for read-heavy workloads, especially if bloom filters are not effective"; tiered settings are "preferable for write-heavy workloads" ([UCS](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/compaction/ucs.html)). "Setting any `compaction` sub-options will erase *ALL* previous `compaction` options" ([DDL](https://cassandra.apache.org/doc/5.0/cassandra/developing/cql/ddl.html)).
 - **Tombstones and repair.** A deleted row that comes back is a "zombie", and the grace period exists to prevent it ([tombstones](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/compaction/tombstones.html)). "At a minimum, repair should be run often enough that the gc grace period never expires on unrepaired data" ([repair](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/repair.html)). Hints are kept for `max_hint_window` (3 h) and "are best effort" ([hints](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/hints.html)).
 - **Batches.** The batchlog makes a logged batch all-or-nothing, but "operations are only isolated within a single partition", and a multi-partition batch has "a performance penalty". A logged batch to a single partition is converted to an unlogged one ([DML](https://cassandra.apache.org/doc/5.0/cassandra/developing/cql/dml.html)).
 - **Lightweight transactions.** `IF` conditions cost "a non-negligible performance cost, because Paxos is used" ([DML](https://cassandra.apache.org/doc/5.0/cassandra/developing/cql/dml.html)). The yaml reference marks `paxos_variant: v2` as recommended: two round trips per write against four for v1 ([cassandra.yaml](https://cassandra.apache.org/doc/5.0/cassandra/managing/configuration/cass_yaml_file.html)). The 5.0 source warns that mixing `SERIAL` and `LOCAL_SERIAL` is "the most likely source of linearizability violations"; we use `LOCAL_SERIAL` only.
-- **Where the docs are silent,** and this draft relies on our own node tests instead:
+- **Where the docs are silent,** and the schema relies on our own node tests instead:
   - what a failed CAS returns;
   - that a bound `null` writes a tombstone;
   - how results from several partitions are ordered (they come back partition by partition, so the backend merges them);
@@ -137,7 +137,7 @@ Read for this draft. Each line was checked against the 5.0 documentation source.
   - outbox or queue tables;
   - concurrent schema changes.
 
-## How this draft was checked
+## How the schema was checked, as drafted for the schema session
 
 All on Cassandra 5.0.9 nodes from `docker/cassandra`, each on its own Compose project and port, torn down afterwards:
 

@@ -1,7 +1,7 @@
 # ADR-aacruzgon-0103: Three upstream fixes run in the fork ahead of their upstream merge, by merging their PR heads
 
 - **Date:** 2026-11-26
-- **Status:** accepted
+- **Status:** accepted; its three fixes are upstream's own code since the sync of 2026-11-30: #3024 and #3043 merged unchanged, #3026 squash-merged and the fork's merge of its head reverted under this entry's rule ([ADR-aacruzgon-0111](../2026-11-29/0111-revert-3026-head-follow-upstream-contactpoint.md))
 - **Context:**
     - **The three fixes.** Alan filed three upstream issues from this project's work and opened a fix for each. All three are open upstream and awaiting review (`reviewDecision: REVIEW_REQUIRED` on 2026-11-26):
         - **HeliosSoftware/hfs#3024**, head `307d6151a68cfcfb03cf85ab6e12c4fca2755f0a`, one commit, fixing #3015. `/metadata` lists only the operations the deployment serves. Patient and Group `$export` are listed only when Bulk Data export is enabled and a job store is wired; Patient `$everything` only when the storage searches.

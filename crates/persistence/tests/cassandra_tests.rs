@@ -89,6 +89,12 @@ mod search_large_id_set;
 #[path = "cassandra/search_coverage_rows.rs"]
 mod search_coverage_rows;
 
+/// 6a (#130): copies of `token_code_system_suite.rs`, `token_system_only_suite.rs`
+/// and the token half of `meta_params_suite.rs`, the roadmap's own token
+/// cases, and their parity test.
+#[path = "cassandra/search_token.rs"]
+mod search_token;
+
 /// Roadmap row 6.5: grouped tenant counts and live-resource discovery.
 #[path = "cassandra/tenant_discovery.rs"]
 mod tenant_discovery;

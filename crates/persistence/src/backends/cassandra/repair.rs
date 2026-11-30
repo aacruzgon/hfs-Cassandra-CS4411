@@ -73,11 +73,13 @@
 //!   repair's own slot, so a stalled repair holds up no other, and a skip's
 //!   outcome never depends on a repair finishing.
 //! - **One deadline.** The whole repair phase is bounded by one request
-//!   deadline (`request_timeout_ms`), so a search waits at most that long
-//!   for its repairs. A repair unfinished by then is reported
-//!   [`WriteFailure::TriesExhausted`] and counted as failed; a later search's
-//!   repair repeats it, or the sweeper, if the write that left the stale rows
-//!   kept an intent.
+//!   deadline: what the search left of its own, given to
+//!   [`RepairContext::run_by`] and capped at `request_timeout_ms` (or the
+//!   whole `request_timeout_ms`, through the test-only `RepairContext::run`),
+//!   so a search waits at most that long for its repairs. A repair unfinished
+//!   by then is reported [`WriteFailure::TriesExhausted`] and counted as
+//!   failed; a later search's repair repeats it, or the sweeper, if the write
+//!   that left the stale rows kept an intent.
 //!
 //! Repair never writes `resources`, `resource_versions` or an intent row,
 //! and never sends a CAS or a serial read. Its only statements are the
@@ -88,12 +90,12 @@
 //! # Step 6's contract
 //!
 //! - Use one [`RepairContext`] per search request and call
-//!   [`RepairContext::run`] once per response (not per page), on success and
-//!   on `TooManyResults`, inside the request's task, never through
+//!   [`RepairContext::run_by`] once per response (not per page), on success
+//!   and on `TooManyResults`, inside the request's task, never through
 //!   `tokio::spawn`. Its result never fails the search. A filtered
-//!   `search_count` does not queue repairs. The phase's deadline is meant to
-//!   come out of the search's remaining time, capped at `request_timeout_ms`;
-//!   Step 6 adds that entry point.
+//!   `search_count` does not queue repairs. The phase's deadline comes out of
+//!   the search's remaining time, capped at `request_timeout_ms`: the search
+//!   calls [`RepairContext::run_by`] with its own deadline.
 //! - Queue every candidate the tag check hides for its tag: an index row
 //!   whose `version_id` is not R1's, a deleted R1, or no R1. Pass the tag
 //!   check's own R1. That R1 is `SELECT_RESOURCE`, which reads the row's
@@ -508,7 +510,7 @@ impl Budget {
 
 /// One search's repairs (RV5, RV6): queued during the page's tag checks, run once at its end.
 ///
-/// One context per search request, and [`RepairContext::run`] called once per
+/// One context per search request, and [`RepairContext::run_by`] called once per
 /// response, not once per page, so the budget of 32 repairs and 512 index
 /// rows is per response. A filtered `search_count` does not queue repairs.
 #[derive(Debug)]
@@ -581,7 +583,7 @@ impl RepairContext {
         }
     }
 
-    /// An index row the search could not decode, or that `StaleIndexRow::new` refused: logs `error` now, counted by `run`.
+    /// An index row the search could not decode, or that `StaleIndexRow::new` refused: logs `error` now, counted by `run_by`.
     /// `error` is logged as is, so it must name no indexed value (a token code or a URI can be an identifier).
     pub(crate) fn skip_undecodable(&mut self, table: &str, error: &str) {
         tracing::error!(
@@ -595,10 +597,9 @@ impl RepairContext {
 
     /// Plans, admits, writes; outcomes in queue order. Never fails.
     ///
-    /// Call it once per response (see [`RepairContext`]). The phase's
-    /// deadline is meant to come out of the search's remaining time, capped
-    /// at `request_timeout_ms`; Step 6 adds that entry point, so today `run`
-    /// always gives the whole `request_timeout_ms`.
+    /// Test-only: searches use [`Self::run_by`], which gives the phase what
+    /// is left of the search's own time. `run` always gives it the whole
+    /// `request_timeout_ms`.
     ///
     /// The whole phase gets one request deadline (`request_timeout_ms`, the
     /// budget a request's index phase gets), so a search waits at most that
@@ -606,12 +607,31 @@ impl RepairContext {
     /// reported [`WriteFailure::TriesExhausted`]: safe, since every repair
     /// write has a fixed timestamp and a later search's repair repeats it,
     /// or the sweeper, if the write that left the stale rows kept an intent.
+    #[cfg(test)]
     pub(crate) async fn run(self, backend: &CassandraBackend) -> Vec<RepairOutcome> {
         let deadline = phase_deadline(backend.config.request_timeout_ms);
         self.run_within(backend, deadline).await
     }
 
-    /// [`Self::run`] with the phase's deadline given, so a test can make it short.
+    /// Plans, admits, writes by `deadline`, the search's own: the phase gets
+    /// what is left until it, capped at `request_timeout_ms` ("Step 6's
+    /// contract"). A deadline already passed cuts every repair at its first
+    /// poll, as a zero deadline does (`drive_within`).
+    pub(crate) async fn run_by(
+        self,
+        backend: &CassandraBackend,
+        deadline: tokio::time::Instant,
+    ) -> Vec<RepairOutcome> {
+        let left = phase_deadline_by(
+            backend.config.request_timeout_ms,
+            deadline,
+            tokio::time::Instant::now(),
+        );
+        self.run_within(backend, left).await
+    }
+
+    /// The phase with its deadline given: [`Self::run_by`] gives what the
+    /// search has left, and a test can make it short.
     async fn run_within(
         self,
         backend: &CassandraBackend,
@@ -705,6 +725,19 @@ fn phase_deadline(request_timeout_ms: u64) -> Duration {
     Duration::from_millis(request_timeout_ms)
 }
 
+/// The repair phase's deadline by a search's `deadline`, at `now`: what is
+/// left until it, never more than [`phase_deadline`], and zero once it has
+/// passed.
+fn phase_deadline_by(
+    request_timeout_ms: u64,
+    deadline: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> Duration {
+    deadline
+        .saturating_duration_since(now)
+        .min(phase_deadline(request_timeout_ms))
+}
+
 /// The outcome of a repair the deadline cut: what it packed if it started
 /// (its batches may have been sent), nothing if it never started.
 fn cut_outcome(packed: Option<IndexWriteStats>) -> RepairOutcome {
@@ -724,7 +757,7 @@ struct Admitted<'a> {
     rows: usize,
 }
 
-/// What a repair leaves for `run` while it runs.
+/// What a repair leaves for `run_by` while it runs.
 #[derive(Debug, Default)]
 struct Slot {
     /// What it packed, set before its first send.
@@ -1436,10 +1469,11 @@ mod tests {
         );
     }
 
-    /// Compile-time: `run`'s future is `Send`, as the storage traits' futures must be.
+    /// Compile-time: `run_by`'s future, the one the search awaits, is `Send`,
+    /// as the storage traits' futures must be.
     fn run_is_send(context: RepairContext, backend: &CassandraBackend) {
         fn assert_send<T: Send>(_: T) {}
-        assert_send(context.run(backend));
+        assert_send(context.run_by(backend, tokio::time::Instant::now()));
     }
 
     #[test]
@@ -2686,6 +2720,32 @@ mod tests {
         assert_eq!(phase_deadline(0), Duration::ZERO);
     }
 
+    /// "Step 6's contract": by a search's deadline, the phase gets what is
+    /// left of it, capped at `request_timeout_ms`, and nothing once it has
+    /// passed.
+    #[test]
+    fn the_phase_deadline_by_a_search_is_what_is_left_capped_at_the_request_deadline() {
+        let then = tokio::time::Instant::now();
+        let now = then + Duration::from_secs(1);
+        let ms = Duration::from_millis;
+        for (deadline, expected) in [
+            (now + Duration::from_secs(3600), ms(1234)),
+            (now + ms(1235), ms(1234)),
+            (now + ms(1234), ms(1234)),
+            (now + ms(500), ms(500)),
+            (now + ms(1), ms(1)),
+            (now, Duration::ZERO),
+            (then, Duration::ZERO),
+        ] {
+            assert_eq!(
+                phase_deadline_by(1234, deadline, now),
+                expected,
+                "{:?} after now",
+                deadline.checked_duration_since(now)
+            );
+        }
+    }
+
     fn queued(id: &str, row: Option<ResourceRow>, stale: Vec<StaleIndexRow>) -> QueuedRepair {
         QueuedRepair {
             resource_type: "Patient".to_string(),
@@ -2939,6 +2999,53 @@ mod tests {
         assert_eq!((stats.queued, stats.failed, stats.repaired), (2, 2, 0));
 
         let outcomes = queue().run(&backend).await;
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o, RepairOutcome::Repaired { full: true, .. })),
+            "{outcomes:?}"
+        );
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// `run_by` with the search's deadline already passed cuts every
+    /// repair at its first poll, as a zero deadline does: `Failed`, counted.
+    /// With one an hour away, capped at `request_timeout_ms`, the same queue
+    /// is repaired ("Step 6's contract").
+    #[tokio::test]
+    async fn run_by_a_passed_deadline_cuts_every_repair() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let t = tenant_id("repair-run-by");
+        let tenant = context(&t);
+        let rows = [
+            ("p", updated(&backend, &tenant, &t, "p").await),
+            ("q", updated(&backend, &tenant, &t, "q").await),
+        ];
+        let queue = || {
+            let mut context = RepairContext::new(&t);
+            for (id, (row, stale)) in &rows {
+                context.queue("Patient", id, Some(row.clone()), stale.clone());
+            }
+            context
+        };
+
+        let before = backend.repair_stats();
+        let outcomes = queue().run_by(&backend, tokio::time::Instant::now()).await;
+        let stats = backend.repair_stats().since(&before);
+        assert_eq!(
+            outcomes,
+            [RepairOutcome::Failed {
+                failure: WriteFailure::TriesExhausted,
+                index: IndexWriteStats::default(),
+            }; 2]
+        );
+        assert_eq!((stats.queued, stats.failed, stats.repaired), (2, 2, 0));
+
+        let hour = tokio::time::Instant::now() + Duration::from_secs(3600);
+        let outcomes = queue().run_by(&backend, hour).await;
         assert!(
             outcomes
                 .iter()

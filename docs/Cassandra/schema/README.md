@@ -106,7 +106,7 @@ ADR-aacruzgon-0027 records these. The walk-through's section 8 and `coverage.md`
 - **The rewrite of row N (G40).** Written before the intent row and the compare-and-swap, so row N exists whenever a later compare-and-swap applied. A paused writer followed by a crashed successor no longer leaves orphans, and two crashes in a row no longer lose a version. One more round trip on update, delete and revive.
 - **A custom SearchParameter's `code` (G38).** A `param` over 1,024 bytes, or one that starts with `sha256:`, is written as its SHA-256 digest, as the index values are, so no key reaches Cassandra's limit and no SearchParameter is refused for its code's length (ADR-aacruzgon-0079, which retired the 128-byte refusal). Roadmap row 5.1 removed `check_search_parameter_code`, which answered 400 over 128 bytes until then, so a long code is now stored.
 - **The write that applied but was not indexed (G23).** It returns success, and the sweeper finishes it.
-- **Too costly (G27).** The error is 422 `SearchError::TooManyResults`; no search produces `too-costly`. The cap counts distinct candidates point-read.
+- **Too costly (G27).** The error is 422 `SearchError::TooManyResults`; no search produces `too-costly`. The cap counts distinct candidates point-read. A `_total` count past the cap leaves `Bundle.total` out and serves the page (ADR-aacruzgon-0108).
 - **The intent row's `write_id` (G32).** It is kept as a diagnostic.
 - **`_profile`, `_source`, `_tag`, `_security` (C1).** In scope.
 - **`_id=sys|abc` and `_id=|abc` (C2).** Compared whole with the id, as SQLite and PostgreSQL do, so they match nothing.

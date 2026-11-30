@@ -1274,6 +1274,7 @@ jobs:
           python3 .github/scripts/ci-report.py tests tests-step6-scope "Tests: Step 6 scope rows through hfs" "$logs/step6-scope.log"
           python3 .github/scripts/ci-report.py spec spec-step6-scope \
             "HL7 rows observed through hfs on Cassandra (Step 6 scope rows)" "$logs/step6-scope.log"
+          python3 .github/scripts/ci-report.py tests tests-step6-tenant-discovery "Tests: Row 6.5 tenant discovery through hfs" "$logs/step6-tenant-discovery.log"
           python3 .github/scripts/ci-report.py cas cas "CAS outcome counters" \
             "$logs/persistence-tests.log" "$logs/persistence-lib-tests.log" "$logs/latency-backend.log" \
             "$logs/step3-rest.log"

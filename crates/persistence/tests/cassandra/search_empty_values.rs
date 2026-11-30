@@ -22,9 +22,10 @@
 //! - **The positive controls are split.** Upstream waits until every control
 //!   matches before it trusts a rejection. Here `_id=ev-zzz` runs at once (the
 //!   framework serves it). The token and URI controls are their own test,
-//!   `#[ignore]`d until token (6a, #130) and URI (6c, #131) search answer. A
-//!   rejection here means the value, either way: `EmptyValue` and
-//!   `InvalidDateValue` come from the gate, before any module is reached.
+//!   `#[ignore]`d until URI search (6c, #131) answers; its token controls
+//!   already match (6a, #130). A rejection here means the value, either way:
+//!   `EmptyValue` and `InvalidDateValue` come from the gate, before any
+//!   module is reached.
 //!   Upstream's modifier controls (`gender:not`, `url:below` and the string
 //!   ones) are not copied: Cassandra refuses every modifier with 400 (#128,
 //!   row 6.1). Their empty-value rows stay, because the gate refuses an empty
@@ -315,7 +316,7 @@ async fn cassandra_empty_token_date_and_uri_values_are_rejected() {
 /// Upstream's token and URI positive controls: a value that is there is
 /// found, so a rejection above is the value's.
 #[tokio::test]
-#[ignore = "token and URI search answer 501 until 6a (#130) and 6c (#131)"]
+#[ignore = "URI search answers 501 until 6c (#131); the token controls pass since 6a (#130)"]
 async fn cassandra_token_and_uri_controls_match() {
     use SearchParamType::{Token, Uri};
 

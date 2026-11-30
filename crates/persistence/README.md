@@ -338,6 +338,19 @@ let query_with_include = SearchQuery::new("Observation")
     });
 ```
 
+### Token indexing and upgrading from a build before #2965
+
+What a token parameter indexes for each element (the same on every backend; the rows come from `ValueConverter::convert_to_token`):
+
+- An **Identifier with a system and no value**, and a **Coding with a system and no code**, are indexed by their system with an empty code. `[system]|`, `:missing` and `:not=[system]|` see them; no `code`, `|code` or `system|code` search can match an empty code. As the token component of a composite, `system|` matches them too (`code-value-quantity=http://loinc.org|$gt5`).
+- An Identifier's `type.text`, and the display of a **Coding that has only a display**, are searched by `:text`.
+- A **ContactPoint** (`telecom`, `phone`, `email`) is indexed by its value alone: FHIR does not use the `[system]|` portion for ContactPoints. `telecom=555-0100`, `telecom=|555-0100` and `telecom=phone|555-0100` match it; `telecom=phone|` does not. The converter reads schema-less JSON, so it takes an element whose `system` is a ContactPointSystem code (`phone`, `fax`, `email`, `pager`, `url`, `sms`, `other`) for a ContactPoint.
+- `:of-type` does not compare an empty part, on every backend: `system|MR|` is every Identifier of that type. A value with fewer than three parts matches nothing.
+
+**Upgrading from a build before #2965.** Index rows are written when a resource is written; an upgrade does not rewrite them. Until a resource is next written or reindexed, a search answers from its old rows: `[system]|` misses a value-less Identifier or code-less Coding, `:missing=true` still returns it, `:text` does not find an Identifier's `type.text` or a display-only Coding, and `telecom=phone|` still matches a ContactPoint. Run `POST /$reindex` once per tenant after upgrading (poll `GET /$reindex-status/{job_id}`) to bring every backend's index in line. Nothing is lost in the meantime, and resources written after the upgrade are indexed the new way at once.
+
+Searches that guard a write read the same index, so they change with it: a conditional create, update, patch or delete whose criteria use `[system]|`, `:missing` or `:not=[system]|` can now resolve to a resource it did not match before (or to more than one, which is a `412`).
+
 ## Backend Capability Matrix
 
 The matrix below shows which FHIR operations each backend supports. This reflects the actual implementation status, not aspirational goals.
@@ -550,7 +563,7 @@ The S3 backend is intentionally storage-focused (CRUD/version/history and the fu
 - **○ means no backend implements it today.** Unwired SQL generators for these topologies (shared-schema + RLS, schema-per-tenant `search_path`, database-per-tenant pools) once lived in `src/strategy/`; they were removed in issue #370. Do not read a `○` cell as a deployable isolation guarantee.
 - **✗ for PostgreSQL is a decision, not a gap.** Design discussion #28 chose shared-schema for PostgreSQL and declined the per-schema and per-database topologies; advertising them anyway was the defect issue #369 corrected.
 - **— Neo4j has no backend in this tree** (`src/backends/mod.rs`), so it has no tenant placement to report. **Cassandra** declares exactly one placement, *Shared Schema*: every table's partition key starts with `tenant_id` (`docs/Cassandra/schema/schema.cql`), and the keyspace is shared by all tenants.
-- **✓ Versioning on Cassandra** means `vread`, `list_versions` and `delete_with_match` (roadmap Step 3) and `update_with_match` (Step 4) are real, and upstream's versioning tests run on Cassandra as an adapted copy, without the history tests (`docs/Cassandra/development-roadmap.md`, row 4.1). Search answers the unfiltered search, `_id`, `_lastUpdated`, date parameters and counts; token and URI parameters answer `501` until Steps 6a and 6c (#130, #131), and every other parameter type `400` (ADR-aacruzgon-0106). History, transactions and conditional create, update, delete and patch (`PATCH [type]?criteria`) answer `501` until their step, or for good where the column says ✗; conditional read (`If-None-Match`, `If-Modified-Since`) works. `/metadata` says so: `InstanceHistoryProvider::supports_history` is `false`, so it lists no `history-instance`, `history-type` or `history-system`, and `SearchProvider::supports_search` follows the undeclared `BasicSearch`, as on S3, so it lists no `search-type`, `searchParam`, `searchInclude` or `searchRevInclude` until Step 7's phase 4, with Step 6's last commit (ADR-aacruzgon-0085, 0104); it lists no `transaction`; `vread`, `versioning: versioned`, `readHistory: true` and `conditionalRead: full-support` stay; and `conditionalCreate` and `conditionalUpdate` are `false` and `conditionalDelete` is `not-supported`, with `conditionalPatch` `false` from R5 (ADR-aacruzgon-0025, 0085).
+- **✓ Versioning on Cassandra** means `vread`, `list_versions` and `delete_with_match` (roadmap Step 3) and `update_with_match` (Step 4) are real, and upstream's versioning tests run on Cassandra as an adapted copy, without the history tests (`docs/Cassandra/development-roadmap.md`, row 4.1). Search answers the unfiltered search, `_id`, `_lastUpdated`, date and token parameters and counts; URI parameters answer `501` until Step 6c (#131), and every other parameter type `400` (ADR-aacruzgon-0106), but `_text` and `_content` answer `501` (`TextSearchNotAvailable`), as do `_filter` and `_contained=true|both` (`not-supported`). History, transactions and conditional create, update, delete and patch (`PATCH [type]?criteria`) answer `501` until their step, or for good where the column says ✗; conditional read (`If-None-Match`, `If-Modified-Since`) works. `/metadata` says so: `InstanceHistoryProvider::supports_history` is `false`, so it lists no `history-instance`, `history-type` or `history-system`, and `SearchProvider::supports_search` follows the undeclared `BasicSearch`, as on S3, so it lists no `search-type`, `searchParam`, `searchInclude` or `searchRevInclude` until Step 7's phase 4, with Step 6's last commit (ADR-aacruzgon-0085, 0104); it lists no `transaction`; `vread`, `versioning: versioned`, `readHistory: true` and `conditionalRead: full-support` stay; and `conditionalCreate` and `conditionalUpdate` are `false` and `conditionalDelete` is `not-supported`, with `conditionalPatch` `false` from R5 (ADR-aacruzgon-0025, 0085).
 - **Row-Level Security has no `BackendCapability` counterpart**, so the contract test cannot police it. PostgreSQL is `○` because no backend issues `ALTER TABLE … ENABLE ROW LEVEL SECURITY`; a database-enforced layer is tracked in [#381](https://github.com/HeliosSoftware/hfs/issues/381).
 
 ### Polling `_history` with `_since`
@@ -1986,7 +1999,7 @@ let composite = CompositeStorage::new(composite_config, backends)?
 
 ### Cassandra
 
-In development: create, read, update, delete (soft, with revive), PATCH, vread, conditional read (`If-None-Match`, `If-Modified-Since`) and batch work, and every write is a compare-and-swap. Search answers the unfiltered search, `_id`, `_lastUpdated`, date parameters and counts; token and URI parameters answer `501` until Steps 6a and 6c (#130, #131), and every other parameter type `400` (ADR-aacruzgon-0106). History, transactions and conditional create, update, delete and patch (`PATCH [type]?criteria`) answer `501`. `/metadata` lists no search, history or `transaction` interaction, search until Step 7's phase 4 (ADR-aacruzgon-0085, 0104); it keeps `vread`, `readHistory: true`, `versioning: versioned` and `conditionalRead: full-support`, and gives `conditionalCreate` and `conditionalUpdate` `false` and `conditionalDelete` `not-supported`, with `conditionalPatch` `false` from R5 (`docs/Cassandra/development-roadmap.md`, Step 7). It lists no operation the backend cannot serve (HeliosSoftware/hfs#3015): no Patient or Group `$export`, Patient `$everything`, system `$export`, `$bulk-submit`, `$bulk-submit-status` or `$sql-run`, and no bulk-data `instantiates`; the system level keeps `$meta`, `$meta-add`, `$meta-delete`, `$validate` and `$versions`. Standalone only; there is no Cassandra + Elasticsearch mode.
+In development: create, read, update, delete (soft, with revive), PATCH, vread, conditional read (`If-None-Match`, `If-Modified-Since`) and batch work, and every write is a compare-and-swap. Search answers the unfiltered search, `_id`, `_lastUpdated`, date and token parameters and counts; URI parameters answer `501` until Step 6c (#131), and every other parameter type `400` (ADR-aacruzgon-0106), but `_text` and `_content` answer `501` (`TextSearchNotAvailable`), as do `_filter` and `_contained=true|both` (`not-supported`). History, transactions and conditional create, update, delete and patch (`PATCH [type]?criteria`) answer `501`. `/metadata` lists no history or `transaction` interaction, and no search until Step 6's last commit (Step 7's phase 4; ADR-aacruzgon-0085, 0104); it keeps `vread`, `readHistory: true`, `versioning: versioned` and `conditionalRead: full-support`, and gives `conditionalCreate` and `conditionalUpdate` `false` and `conditionalDelete` `not-supported`, with `conditionalPatch` `false` from R5 (`docs/Cassandra/development-roadmap.md`, Step 7). It lists no operation the backend cannot serve (HeliosSoftware/hfs#3015): no Patient or Group `$export`, Patient `$everything`, system `$export`, `$bulk-submit`, `$bulk-submit-status` or `$sql-run`, and no bulk-data `instantiates`; the system level keeps `$meta`, `$meta-add`, `$meta-delete`, `$validate` and `$versions`. Standalone only; there is no Cassandra + Elasticsearch mode.
 
 ```bash
 # Build with Cassandra support
@@ -2008,7 +2021,7 @@ HFS_CASSANDRA_CONTACT_POINTS=127.0.0.1:9042 \
 **Keyspaces written before the fixes for HeliosSoftware/hfs#2962 and #2965 (PR #136).** Two kinds of index row changed with them, and rows stored before are not rewritten:
 
 - **`instant` values (#2962).** An `instant` value is now indexed as the point `[t, t + 1 ms)` in `date_index` and `date_index_by_end` (ADR-aacruzgon-0092; "Date prefix semantics" below). A row written before keeps one unit of the value's written precision: `2020-01-01T10:00:00Z` stays `[10:00:00.000, 10:00:01.000)`.
-- **System-only tokens (#2965).** An Identifier with a system and no value, or a Coding with a system and no code, now gets a `token_system_index` row with code `''` (ADR-aacruzgon-0091). One written before has no such row, so a `system|` search would miss it once Step 6 serves token search.
+- **System-only tokens (#2965).** An Identifier with a system and no value, or a Coding with a system and no code, now gets a `token_system_index` row with code `''` (ADR-aacruzgon-0091). One written before has no such row, so a `system|` search misses it.
 
 The next write of the resource fixes its index rows. Cassandra has no `$reindex`, so reload such a keyspace as above. The tests' consistency check (`consistency.rs`, RV13) compares the stored keys with a fresh extraction, so it reports each such row as drift. A rewrite does not clear that, because the check also re-extracts the older versions, which keep their old key sets; only a reload does.
 
@@ -3107,6 +3120,13 @@ and resolves every Quantity-typed parameter from the search-parameter registry
 (`onset-age`, `abatement-age`, `context-quantity`, `component-value-quantity`,
 custom ones); a builder without a registry falls back to the spec's quantity
 names.
+
+SQLite bounds a `_filter`. A search is refused with `400` when one expression
+is longer than 64 KiB, nests `( … )` groups deeper than 32, or holds more than
+256 comparisons, and when the `_filter` expressions of the search hold more
+than 256 comparisons together (a value is split at unescaped commas, and the
+parameter can repeat). The limits are `MAX_FILTER_LEN`, `MAX_FILTER_DEPTH` and
+`MAX_FILTER_COMPARISONS` in `backends/sqlite/search/filter_parser.rs`.
 
 **Upgrading from a build before #2602.** Each backend gains a high bound on the
 quantity row (SQLite schema 49 and PostgreSQL schema 56 migrate and backfill

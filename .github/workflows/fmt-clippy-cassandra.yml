@@ -968,6 +968,39 @@ jobs:
           grep -Eq '^test result: ok\. 1 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log") \
             || { echo "::error title=Step 6 REST test::step6_search_rejections_through_rest did not run exactly once"; exit 1; }
 
+      # Step 6's scope rows through REST (#128, C7; #127 rows 4c and 4d): hfs
+      # with auth on, against a JWKS the test serves, and tokens it signs with
+      # helios-auth's test key. A user/Patient.rs token's _has through
+      # Observation is 403, the same token still reads Patient?_id=p1, and no
+      # token is 401. The rows that need token search are ignored until 6a
+      # (#130), and --exact doesn't run them; when 6a lands they move into
+      # this test, so the step stays as it is. In the Milestone A binary built
+      # above, so no new build. It writes three resources under its own test-
+      # tenant, which the post-suite check then covers, as it does Step 3's.
+      # Before the readiness test, which stays last (ADR-aacruzgon-0042). It
+      # must run exactly once: --exact on a name that matches nothing would
+      # pass with 0 tests, so a missing test fails the step. Like the other
+      # REST steps, it runs when the round trip passed.
+      - name: Step 6 scope rows through hfs against this node
+        id: step6-scope
+        if: ${{ !cancelled() && steps.round-trip.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/ci-report/logs"
+          log="$RUNNER_TEMP/ci-report/logs/step6-scope.log"
+          if ! grep -q 'fn step6_scope_rows_through_rest' crates/hfs/tests/cassandra_milestone_a.rs; then
+            echo "::error title=Step 6 scope test::step6_scope_rows_through_rest is not in crates/hfs/tests/cassandra_milestone_a.rs"
+            exit 1
+          fi
+          HFS_TEST_CASSANDRA_URL="127.0.0.1:$CASSANDRA_HOST_PORT" \
+            cargo test -p helios-hfs --no-default-features --features R4,cassandra \
+              --test cassandra_milestone_a -- --exact step6_scope_rows_through_rest \
+              --show-output 2>&1 \
+            | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log") \
+            || { echo "::error title=Step 6 scope test::step6_scope_rows_through_rest did not run exactly once"; exit 1; }
+
       # Roadmap item 2.6: three boots of hfs with the conformance seed, each on
       # a fresh tenant, then a warm boot, against this node. Report only: a
       # seed over the provisional 10 s budget (roadmap section 7) is a
@@ -1216,6 +1249,9 @@ jobs:
           python3 .github/scripts/ci-report.py tests tests-step6 "Tests: Step 6 search rejections through hfs" "$logs/step6-rest.log"
           python3 .github/scripts/ci-report.py spec spec-step6 \
             "HL7 rows observed through hfs on Cassandra (Step 6 rejections)" "$logs/step6-rest.log"
+          python3 .github/scripts/ci-report.py tests tests-step6-scope "Tests: Step 6 scope rows through hfs" "$logs/step6-scope.log"
+          python3 .github/scripts/ci-report.py spec spec-step6-scope \
+            "HL7 rows observed through hfs on Cassandra (Step 6 scope rows)" "$logs/step6-scope.log"
           python3 .github/scripts/ci-report.py cas cas "CAS outcome counters" \
             "$logs/persistence-tests.log" "$logs/persistence-lib-tests.log" "$logs/latency-backend.log" \
             "$logs/step3-rest.log"

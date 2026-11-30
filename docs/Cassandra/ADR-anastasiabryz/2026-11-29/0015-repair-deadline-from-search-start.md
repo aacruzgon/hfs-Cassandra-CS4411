@@ -21,7 +21,7 @@
     - **Start the clock in `type_search` and `plan_search`.** Not chosen: the start would come after `validate` and planning. They don't wait, but "the search's time" starts when the search is called.
     - **Make `run_within` `pub(crate)`.** Not chosen: it takes a `Duration`, so each caller would have to cap it at `request_timeout_ms` itself.
 - **Consequences:**
-    - A search now waits at most about `request_timeout_ms` (10 s by default) for its page and its repairs together, before any `_total` count.
+    - The deadline cuts a search's repairs, not its page. A search now waits at most about `max(page time, request_timeout_ms)` (10 s by default) for its page and its repairs, before any `_total` count: a page that takes 14.3 s, as below, is answered after 14.3 s with no repairs.
     - **`request_timeout_ms` now has two jobs.** It is documented as a per-statement timeout: "The backend's own deadline for one statement" (`C/config.rs:21` and `:89`; `crates/persistence/README.md:2025`; `book/src/configuration/storage-backends.md:131`). It now also bounds a search's repairs, from the search's start. Raising it for slow statements also gives repairs more time.
     - A page that takes `request_timeout_ms` or longer leaves no time for repairs. Every queued repair is then cut, counted `failed` and logged, and a later search or the sweeper does it.
         - On Alan's three-node figures (#133, ADR 0005), a page near 100,000 candidates took 5.6 to 14.3 s with 32 reads in flight, so near the cap repairs get 4.4 s down to nothing.

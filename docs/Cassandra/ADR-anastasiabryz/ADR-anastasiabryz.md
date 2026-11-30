@@ -43,7 +43,7 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 | ADR | Date | Title | Status |
 | --- | --- | --- | --- |
 | [0001](2026-11-26/0001-search-module-interface.md) | 2026-11-26 | The Cassandra search modules implement one `ParamPlan` trait; the framework plans, intersects and counts, and only `paging.rs` touches cursors | accepted |
-| [0002](2026-11-26/0002-candidate-cap-value-and-setting.md) | 2026-11-26 | The candidate cap is `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES`, default 100,000 distinct R1 reads per page or count | accepted |
+| [0002](2026-11-26/0002-candidate-cap-value-and-setting.md) | 2026-11-26 | The candidate cap is `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES`, default 100,000 distinct R1 reads per page or count | accepted; Consequences narrowed by ADR-aacruzgon-0108 |
 | [0003](2026-11-26/0003-declare-date-and-cursor-with-basic-search.md) | 2026-11-26 | `DateSearch` and `CursorPagination` are declared in Step 6's last commit, with `BasicSearch`, not at 6b and 6d | accepted |
 | [0004](2026-11-27/0004-cursor-decode-accepts-only-minted-cursors.md) | 2026-11-27 | `paging::decode` accepts only the positions `mint` writes: forward, with a `null` bucket slot and the instant written exactly as `mint` writes it | accepted |
 | [0005](2026-11-27/0005-reads-in-flight-per-search.md) | 2026-11-27 | A search keeps up to 32 reads in flight, for its R1 reads and for its AND checks, fed from one stream across batches and slices; amends 0002 | accepted |

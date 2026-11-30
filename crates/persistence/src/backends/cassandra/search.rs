@@ -798,7 +798,7 @@ impl CassandraBackend {
     /// search began, so the phase gets only what the search left of it
     /// (`repair.rs`, "Step 6's contract"; [`RepairContext::run_by`] caps it
     /// at `request_timeout_ms` again). Read once, at `search`'s entry. In a
-    /// test, [`TEST_SEARCH_STARTED_AGO`] moves the start back, as if the
+    /// test, `TEST_SEARCH_STARTED_AGO` moves the start back, as if the
     /// search had already run that long.
     fn search_deadline(&self) -> tokio::time::Instant {
         let started = tokio::time::Instant::now();

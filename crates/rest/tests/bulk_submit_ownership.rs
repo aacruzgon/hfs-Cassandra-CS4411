@@ -67,6 +67,7 @@ struct NoFetcher;
 impl SubmitInputFetcher for NoFetcher {
     async fn fetch_manifest(
         &self,
+        _tenant: &helios_persistence::TenantId,
         _url: &str,
         _headers: &[(String, String)],
         _oauth: &[String],
@@ -77,6 +78,7 @@ impl SubmitInputFetcher for NoFetcher {
 
     async fn open_file_stream(
         &self,
+        _tenant: &helios_persistence::TenantId,
         _url: &str,
         _headers: &[(String, String)],
         _requires_access_token: bool,
@@ -126,6 +128,7 @@ fn server() -> (TestServer, tempfile::TempDir) {
         audit_exclusion_filter: ExclusionFilter::new(vec![]),
         tenant_url_routing: false,
         sessions: None,
+        public_base_url: "http://localhost:8080".to_string(),
     });
     let app = routes
         .layer(axum::middleware::from_fn_with_state(

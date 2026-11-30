@@ -110,7 +110,7 @@ ADR-aacruzgon-0027 records these. The walk-through's section 8 and `coverage.md`
 - **The intent row's `write_id` (G32).** It is kept as a diagnostic.
 - **`_profile`, `_source`, `_tag`, `_security` (C1).** In scope.
 - **`_id=sys|abc` and `_id=|abc` (C2).** Compared whole with the id, as SQLite and PostgreSQL do, so they match nothing.
-- **Pipe form on ContactPoint and boolean (C4).** Matched as SQLite and PostgreSQL do.
+- **Pipe form on ContactPoint and boolean (C4).** Matched as SQLite and PostgreSQL do; a ContactPoint's system is ignored, since the converter indexes it by its value alone (ADR-aacruzgon-0111).
 - **The AND driver (C5).** A fixed order, no statistics: `_id`; `system|code` and `|code`; identity URIs (a canonical resource's own `url`); code-only tokens, `_profile`, `_source` and other URIs; `system|`; `_lastUpdated` only when nothing else can drive. Ties by query order.
 - **`MaxPageSize` (C6).** REST's `HFS_MAX_PAGE_SIZE` (default 1000); no backend limit.
 - **Composite part count and `_has` (C7).** The 400s the shared code returns today, pinned by Step 6 tests. `_has` is served through the shared resolver when its terminal parameter is token, date or URI; a broad terminal is a Step 8 benchmark case. The resolver misses versioned and absolute source references, an upstream defect filed as HeliosSoftware/hfs#2499. Under a scope, `_has` and chains are confined in every hop since upstream fixed HeliosSoftware/hfs#2501 (HeliosSoftware/hfs#2666): four Step 6 rows are a gate and test upstream's behaviour, with no fork patch. A forward chain on Cassandra answers 200 empty when its terminal matches nothing, and 400 otherwise.

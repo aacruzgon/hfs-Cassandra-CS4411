@@ -1,0 +1,65 @@
+# ADR-aacruzgon-0111: The fork's merge of HeliosSoftware/hfs#3026's head is reverted, and upstream's squash-merge brings its ContactPoint rule: a ContactPoint is indexed by its value alone (follows ADR-aacruzgon-0103; amends the premises of ADR-aacruzgon-0027 C4 and ADR-aacruzgon-0091)
+
+- **Date:** 2026-11-30
+- **Status:** accepted (Alan decided on 2026-11-29 and 2026-11-30)
+- **Context:**
+    - **The rule being followed.** ADR-aacruzgon-0103 merged three upstream PR heads into the fork ahead of upstream (#136). Its rule for the next sync (`0103-upstream-fixes-ahead-of-merge.md:41`): "squash-merged or rejected: revert this fork's merge of that head".
+    - **What upstream did** (checked with `gh pr view` and `git merge-base --is-ancestor` on 2026-11-30):
+        - HeliosSoftware/hfs#3024 merged as `112e56e18`, and #3043 as `1dc2ebcfd`. Both heads, `307d6151a` and `6934438ca`, are ancestors of `upstream/main` `a5adb75d5`, so nothing is reverted for them.
+        - #3026 was squash-merged as `119df2156` on 2026-11-29, from its final head `052d753fc`, six commits after the head the fork merged (`ae3e4ef4c`, fork merge `4c72b0cb3`). `ae3e4ef4c` is not an ancestor of `upstream/main`.
+    - **What the extra commits change.** One of them, "index ContactPoints by value, Identifier.type.text and display-only Codings", changes what the shared converter (`crates/persistence/src/search/converters.rs`) emits:
+        - A ContactPoint is indexed by its value alone, as `IndexValue::token_implicit_system(value)` (`converters.rs:626-643`; `is_contact_point_system`, `:921-931`); its `system` (`phone`, `email`, …) is no longer the row's system. One with no value, or `"value": ""`, gets no row. Before, it got a `(phone, value)` token, and two on a Patient (`phone` and `telecom`).
+        - An Identifier's `type.text` is the row's display, and a Coding with only a display keeps a display-only row, both for `:text`.
+    - **What the spec says** (search.html#token, each version's page opened on 2026-11-30):
+        - R4, https://hl7.org/fhir/R4/search.html#token: "Tokens are also used against other fields where exact matches are required - uris, booleans, and ContactPoints. In these cases, the URI portion is not used." (descriptive); "For token parameters on elements of type ContactPoint, uri, or boolean, the presence of the pipe symbol SHALL NOT be used - only the [parameter]=[code] form is allowed" (SHALL NOT, on the request); the ContactPoint row: "At the discretion of the server, token searches on ContactPoint may use special handling, such as ignoring punctuation, performing partial searches etc." (the server's choice).
+        - R4B, https://hl7.org/fhir/R4B/search.html#token: the same three sentences, word for word.
+        - R5, https://hl7.org/fhir/R5/search.html#token: "Tokens are also used against other fields where exact matches are required - uris, booleans, ContactPoints, and ids. In these cases the URI portion ([system]|) is not used (only the [code] portion)."; "For token parameters on elements of type id, ContactPoint, uri, or boolean, the pipe symbol SHALL NOT be used - only the [parameter]=[code] form is allowed"; the same discretion sentence.
+        - No version says what a server SHALL do when it receives the pipe form on a ContactPoint, so the old answers and the new ones are both server choices, not violations. Upstream's rule follows "the URI portion is not used"; the fork's old rule matched the ContactPoint's own `system` as if it were a URI portion.
+    - **What changes through REST.**
+        - Validated before the sync (`validate-156`, F1, L3, Cassandra and SQLite, R4): with upstream's converter, `Patient?phone=email|555-0100` and `Patient?phone=|555-0100` find a Patient whose phone is `555-0100`, where they found nothing, and `Patient?email=email|` finds nothing, where it found every Patient with an email.
+        - Observed on the sync branch through a real `hfs` on a 5.0.9 node, base `e09604432` against head `6237b54d0` (the sync report's verification table), and reproduced independently by the #160 audit on Cassandra in R4, R4B and R5 and on SQLite in R4, R4B and R5, with five ContactPoint and three Identifier controls unchanged (`pr160-audit`, S1, L3).
+    - **What made it a decision.** The fork could have kept its ContactPoint rule as a fork change to `converters.rs`, an upstream file, or followed upstream.
+- **Decision:**
+    - Alan decided on 2026-11-29 to follow upstream's ContactPoint rule.
+    - **The order on `sync/upstream-2026-11-30`** (#160, merged into `main` as `931b6f431`):
+        - `d656830d2`: `git revert -m 1 4c72b0cb3`, signed. It applied without conflict.
+        - `2dec92e3f`: the signed merge of `upstream/main` `a5adb75d5`.
+        - Revert first, then merge, because the merge then met none of #3026's files: its two conflicts were `crates/hfs/src/main.rs` and `crates/rest/src/config.rs`, neither one of #3026's. Merging first conflicts in five files (`git merge-tree` of `origin/main` with `a5adb75d5`, the same five the nightly canary, issue #144, reported): those two and three of #3026's own, `converters.rs`, `token_system_only_suite.rs` and `crates/rest/tests/token_system_only.rs`, whose hunks would each be resolved to upstream's, after which the revert of `4c72b0cb3` conflicts again in the same three files. The end tree is the same: every file #3026 changes is upstream's byte for byte after the merge.
+    - **The Cassandra code is unchanged by it.** `index_keys_from` already drops `IMPLICIT` rows from `token_system_index` and drops display-only tokens (G18, ADR-aacruzgon-0027), so a ContactPoint now writes `token_code_index (param, value)` and `token_system_code_index (param, IMPLICIT, value)`, and the two `:text` additions write nothing. The search code already matches `sys|code` and `|code` against the marker and never matches `sys|` against it (`coverage.md` §2).
+    - **C4 stands:** the pipe form on a ContactPoint or a boolean is not refused, and is matched by the general token rules. Only its premise changes: "The converter stores a ContactPoint's own `system`" (`coverage.md:227`) is no longer true.
+    - **ADR-aacruzgon-0091's rule stands** for Identifiers and Codings. Its ContactPoint sentences (`0091-system-only-token-keeps-system-row.md:27`, `:39`) no longer hold: a ContactPoint with `"value": ""` gets no token, and no ContactPoint gets a `TokenSystem` key, so `telecom=phone|` matches nothing.
+- **Alternatives considered:**
+    - **Keep the fork's old ContactPoint rule** by patching `converters.rs` in the fork. Lost: a fork change to an upstream file that upstream has just decided against, against roadmap §1's upstream-shaped rule, and a lasting conflict at every sync; and the old rule reads a ContactPoint's `system` as the URI portion the spec says is not used.
+    - **Merge then revert.** Lost: more conflicts for the same end tree (Decision).
+    - **Refuse the pipe form on a ContactPoint with a 400.** Lost: no other backend refuses it, and C4 decided against it; the spec leaves ContactPoint handling to the server.
+- **Consequences:**
+    - **Answers that change** on Cassandra and every other backend: the three requests above. `Patient?phone=555-0100` and `Patient?phone=phone|555-0100` are unchanged.
+    - **Rows written before the sync** keep the old rule until the resource is written again or the keyspace is reloaded: `(phone, value)` or `(email, value)` in `token_system_index` and `token_system_code_index`, and no `IMPLICIT` row. Until then `phone=email|555-0100` and `phone=|555-0100` miss a phone ContactPoint written before, an email ContactPoint written before still matches `email=email|`, and RV13 reports them as drift.
+        - Observed through REST on Cassandra (R4) by the #160 audit (`pr160-audit`, F2, L2): after the base `hfs` writes, the head `hfs` reading the same tenant answers `phone=email|555-0100` → `[]`, `phone=|555-0100` → `[]` and `email=email|` → both Patients; after a rewrite through the head, `[pa]`, `[pa]` and `[]`.
+        - Upstream's README section "Token indexing and upgrading from a build before #2965" says to run `POST /$reindex`. Cassandra has none, so the Cassandra section's note on keyspaces written before #136's fixes gains a ContactPoint bullet and says to reload instead.
+    - **Tests.** A test that asserts the old answers flips to upstream's in its own commit. On `main` none does. #156's `search_token::cassandra_coverage_token_rows` does (`validate-156`, F1: its rows `phone=email|555-0100` and `email=email|`), and flips when #156 merges `main` after this sync.
+    - **The design documents and the roadmap** change in the same commit as this entry, on top of #157's and #159's wording:
+        - `coverage.md`: `:23` (the `IMPLICIT` marker's definition), the "Stored system" cells of the `email`, `phone` and `telecom` rows (`:29-31`), the "pipe on ContactPoint or boolean" row (`:78`) and C4 (`:227`);
+        - `cassandra-discussion.md:145`, the Tokens bullet's pipe sentence;
+        - `walkthrough.md:959`, G18's empty-code bullet;
+        - `schema/README.md:113`;
+        - the roadmap: rows 6a (`:100`) and §6 6a (`:516`), §8's "Carried ahead of upstream since #136" entry (`:690`), and a new §8 line for `crates/hfs/src/env_names.rs` (`:682`);
+        - `crates/persistence/README.md`'s "Keyspaces written before the fixes for HeliosSoftware/hfs#2962 and #2965" note.
+    - ADR-aacruzgon-0103's and 0091's Status lines and index cells point here.
+    - **Not part of this entry:** `crates/hfs/src/env_names.rs` (HeliosSoftware/hfs#2851, for #2707) arrived with the same sync, and `6237b54d0` adds the eleven `HFS_CASSANDRA_*` variables to its `KNOWN` list. That is an adaptation, not a decision; its touch-list line is in this entry's commit only because §8 lists every upstream file the fork changes.
+- **AI involvement:**
+    - **Tools:** Claude Code (Claude Opus 5.5): the orchestrating session; the `sync-upstream-1130` worker, which made the revert and the merge (#160) and drafted this entry and the doc edits; the `pr160-audit` worker, which audited #160 independently (its F1–F7); and the `docs-0111-sync` worker, which re-checked every edit against `main` `820ce0ee3`, read the spec pages again itself, and made this commit.
+    - **What the AI proposed:** following upstream's ContactPoint rule (from the `validate-156` findings), the revert-then-merge order, and the doc edits (the sync run's `docs-list.md`, D1–D12). The audit added `coverage.md:29-31` (F1), the order of building on #157's and #159's wording (F5), the email wording for rows written before the sync (F6), and the corrected merge-first sentence (F3).
+    - **What the human changed:** on 2026-11-29, Alan chose to follow upstream's rule rather than keep the fork's. On 2026-11-30 he decided to add F1 and list it here, to write the edits on top of #157's and #159's text now in `main` (F5), and to say an *email* ContactPoint, not a phone one, still matches `email=email|` (F6). The brief he authorised for this commit (2026-11-30) changes only the Status lines of ADR-0091 and ADR-0103, and their index cells, rather than adding correction lines inside those entries (the sync run's D3 offered both).
+    - **What was verified, and how:**
+        - the spec sentences, per version, from each version's own page (R4, R4B and R5 search.html#token, fetched on 2026-11-30);
+        - the converter's lines on `main` (`converters.rs:626-643`, `:921-931`), and that `converters.rs` on `main` equals `a5adb75d5`'s;
+        - the three REST answers and their controls through a real `hfs` on a fresh 5.0.9 node (sync report), reproduced by the audit on Cassandra and SQLite in R4, R4B and R5;
+        - the old-rows answers through REST (audit F2);
+        - that 25 of the 27 files the three upstream PRs change equal `a5adb75d5` on `main`, the other two being `crates/persistence/README.md` and `crates/rest/src/handlers/capabilities.rs` (`git diff --quiet` per file).
+    - **Not verified:** PostgreSQL's and MongoDB's answers (code only); the old-rows answers in R4B and R5.
+- **Links:**
+    - ADR-aacruzgon-0103 (its rule, followed); 0027 C4 and 0091 (premises amended); 0093 and 0110 (ContactPoint matched exactly, unchanged).
+    - HeliosSoftware/hfs#2965, #3026 (`119df2156`); the fork's merge `4c72b0cb3`, its revert `d656830d2`; the sync merge `2dec92e3f`; sync PR #160 (`931b6f431`); #157 and #159.
+    - `coverage.md` §1, §2 and §5 (C4); `cassandra-discussion.md` "Shared helpers", Tokens; `walkthrough.md` G18; roadmap §6 6a and §8; `crates/persistence/README.md`, Cassandra section.
+    - Evidence: `~/.claude/rex-agent/runs/validate-156/report.md` (F1); `~/.claude/rex-agent/runs/sync-upstream-1130/report.md`; `~/.claude/rex-agent/runs/pr160-audit/report.md` (F1–F7, S1) and its `evidence/debian/logs/upgrade.out`.

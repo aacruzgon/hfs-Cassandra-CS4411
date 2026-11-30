@@ -38,11 +38,13 @@
 //!   skips by prefix (ADR-sam-michaels-0008, pull request 8).
 //! - **[`cassandra_system_only_tokens_match_system_pipe`]**, from
 //!   `search/token_system_only_suite.rs` (in the fork since #136,
-//!   ADR-aacruzgon-0103): its fixture, its four controls and the 9 of its 17
-//!   rows Cassandra serves. Not its `:not` (lines 103-116), `:missing`
-//!   (118-131, 147-153) and composite (345-378) rows, which Cassandra
-//!   refuses (row 6.1). `ob-tag-empty`'s `"code": ""` reaches the index as
-//!   ADR-aacruzgon-0091's system-only row.
+//!   ADR-aacruzgon-0103; its ContactPoint, `:text` and Condition cases came
+//!   with the 2026-11-30 upstream sync, #160, ADR-aacruzgon-0111): its
+//!   fixture, its six controls and the 12 of its 25 rows Cassandra serves.
+//!   Not its `:not` (lines 110-123), `:missing` (125-138, 154-160, 200-206,
+//!   230-236), `:text` (208-229) and composite (449-485) rows, which
+//!   Cassandra refuses (row 6.1). `ob-tag-empty`'s `"code": ""` reaches the
+//!   index as ADR-aacruzgon-0091's system-only row.
 //! - **[`cassandra_tag_and_security_match_only_their_carrier`]**, the token
 //!   half of `search/meta_params_suite.rs`, with upstream's whole fixture:
 //!   `_tag` and `_security`, a hit and a miss each, with its unfiltered
@@ -669,6 +671,43 @@ async fn cassandra_system_only_tokens_match_system_pipe() {
                 "Observation",
                 quantified("ob-cq-coded", json!({"system": COMPOSITE, "code": "c1"})),
             ),
+            (
+                "Practitioner",
+                json!({
+                    "id": "pr-phone",
+                    "telecom": [{"system": "phone", "value": "555-0100"}],
+                    "identifier": [{
+                        "type": {
+                            "coding": [{
+                                "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                                "code": "MR"
+                            }],
+                            "text": "Medical record number"
+                        },
+                        "system": MRN,
+                        "value": "77"
+                    }],
+                }),
+            ),
+            (
+                "Practitioner",
+                json!({"id": "pr-phone-empty", "telecom": [{"system": "phone"}]}),
+            ),
+            (
+                "Practitioner",
+                json!({
+                    "id": "pr-typed-sysonly",
+                    "identifier": [{"type": {"text": "Employee badge"}, "system": OTHER}],
+                }),
+            ),
+            (
+                "Condition",
+                json!({"id": "cd-display", "code": {"coding": [{"display": "Heart murmur"}]}}),
+            ),
+            (
+                "Condition",
+                json!({"id": "cd-coded", "code": {"coding": [{"system": LOINC, "code": "c-coded"}]}}),
+            ),
         ],
     )
     .await;
@@ -684,6 +723,8 @@ async fn cassandra_system_only_tokens_match_system_pipe() {
         ),
         ("Observation", "code", "1234-5", &["ob-coded"][..]),
         ("Observation", "code", "c1", &["ob-cq-coded"][..]),
+        ("Practitioner", "identifier", "77", &["pr-phone"][..]),
+        ("Condition", "code", "c-coded", &["cd-coded"][..]),
         (
             "Observation",
             "_tag",
@@ -702,9 +743,9 @@ async fn cassandra_system_only_tokens_match_system_pipe() {
         );
     }
 
-    // Upstream's `cases()` without its `:not` (lines 103-116) and `:missing`
-    // (118-131, 147-153) rows, in its order; its composite rows (345-378)
-    // are left out too.
+    // Upstream's `cases()` without its `:not` (lines 110-123), `:missing`
+    // (125-138, 154-160, 200-206, 230-236) and `:text` (208-229) rows, in its
+    // order; its composite rows (449-485) are left out too.
     let rows: Vec<(&str, &str, String, &[&str])> = vec![
         // Identifier.
         (
@@ -754,6 +795,17 @@ async fn cassandra_system_only_tokens_match_system_pipe() {
             format!("{TAGS}|t1"),
             &["ob-tag-coded"],
         ),
+        // A ContactPoint: the `[system]|` portion is not used, so it is
+        // matched by its value whatever system the search names, and never by
+        // `phone|` alone. One with no value has nothing to match.
+        ("Practitioner", "telecom", "555-0100".into(), &["pr-phone"]),
+        (
+            "Practitioner",
+            "telecom",
+            "phone|555-0100".into(),
+            &["pr-phone"],
+        ),
+        ("Practitioner", "telecom", "phone|".into(), &[]),
     ];
     run_rows(
         &backend,
@@ -927,8 +979,12 @@ async fn cassandra_a_code_under_two_systems_comes_back_once() {
 /// The others are exact too: `lot-number` (`Medication.batch.lotNumber`, or
 /// `Medication.instance.lotNumber` in R6, a `string`), an Identifier, a
 /// Coding of a system not known to be case-sensitive, and a ContactPoint
-/// (left to the server). For the first three that is the documented
-/// deviation, as on every Helios backend.
+/// (left to the server). For `lot-number` and the Coding that is the
+/// documented deviation, as on every Helios backend; for the Identifier it is
+/// the spec's default: `Identifier.value` "is to be treated as case
+/// sensitive unless knowledge of the Identifier.system allows the processer
+/// to be confident that non-case-sensitive processing is safe"
+/// (datatypes.html#Identifier, R4, R4B and R5; ADR-aacruzgon-0110).
 #[tokio::test]
 async fn cassandra_token_case_rule() {
     let Some(backend) = backend_or_skip("cassandra_token_case_rule").await else {
@@ -1002,7 +1058,7 @@ async fn cassandra_token_case_rule() {
                 &["pt-case"],
             ),
             (
-                "identifier=ab1 (documented deviation)".into(),
+                "identifier=ab1 (exact, the Identifier default)".into(),
                 token("Patient", "identifier", "ab1"),
                 &[],
             ),
@@ -1143,8 +1199,11 @@ async fn cassandra_long_token_values_are_hashed_and_found() {
 
 /// The token rows of `coverage.md` sections 2 and 5 that the tests above do
 /// not cover: boolean and ContactPoint (#token's table), the pipe on them,
-/// which the spec says clients SHALL NOT send and the server matches by the
-/// general rules (C4, as SQLite and PostgreSQL do), `|code` on an Identifier
+/// which the spec says clients SHALL NOT send (C4): a ContactPoint is
+/// indexed by its value alone, so "the URI portion is not used" (#token,
+/// R4 and R4B) and any system, or none, matches it by value, while `system|` alone
+/// finds nothing (upstream's rule since the 2026-11-30 sync, #160,
+/// ADR-aacruzgon-0111), `|code` on an Identifier
 /// with no system (the `''` partition), and OR within a parameter
 /// (#combining: a comma list is OR, each resource once).
 #[tokio::test]
@@ -1234,9 +1293,14 @@ async fn cassandra_coverage_token_rows() {
                 &["pt-a"],
             ),
             (
-                "Patient?phone=email|555-0100 (the ContactPoint's system is compared)".into(),
+                "Patient?phone=email|555-0100 (the URI portion is not used)".into(),
                 token("Patient", "phone", "email|555-0100"),
-                &[],
+                &["pt-a"],
+            ),
+            (
+                "Patient?phone=|555-0100 (the URI portion is not used)".into(),
+                token("Patient", "phone", "|555-0100"),
+                &["pt-a"],
             ),
             (
                 "Patient?active=|true".into(),
@@ -1244,9 +1308,9 @@ async fn cassandra_coverage_token_rows() {
                 &["pt-a"],
             ),
             (
-                "Patient?email=email|".into(),
+                "Patient?email=email| (no system-only row for a ContactPoint)".into(),
                 token("Patient", "email", "email|"),
-                &["pt-a"],
+                &[],
             ),
             // Section 2, `|code` on an Identifier: no system only.
             (
@@ -1359,7 +1423,9 @@ pub mod parity {
     /// read as `\n` (the same hash as `search_empty_values.rs`'s). A changed
     /// file fails here until this copy follows it: bring the change into the
     /// tests above (or check the scope still holds), then update the hash.
-    /// Baseline: the three files as of `main` at `3fb4f2712`.
+    /// Baseline: the three files as of `main` at `820ce0ee3`;
+    /// `token_system_only_suite.rs` changed in the 2026-11-30 upstream sync
+    /// (#160), the other two are as at `3fb4f2712`.
     const UPSTREAM: [(&str, u64); 3] = [
         (
             "tests/search/token_code_system_suite.rs",
@@ -1367,7 +1433,7 @@ pub mod parity {
         ),
         (
             "tests/search/token_system_only_suite.rs",
-            0x9d2f_5818_e03b_6eaa,
+            0xc6d5_8abe_9a57_fd42,
         ),
         ("tests/search/meta_params_suite.rs", 0x2073_6bfd_5742_e647),
     ];

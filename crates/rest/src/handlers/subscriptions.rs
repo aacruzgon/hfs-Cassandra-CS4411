@@ -17,11 +17,6 @@ use crate::error::{RestError, RestResult};
 use crate::extractors::TenantExtractor;
 use crate::state::AppState;
 
-/// Handler for the `$status` operation on Subscription resources.
-///
-/// Returns a `SubscriptionStatus` (R4B/R5/R6) or `Parameters` (R4 backport)
-/// resource reflecting the subscription's current runtime state.
-///
 /// The three Subscription operations are mounted under a wildcard
 /// `/{resource_type}/{id}/$op` route, and the authorization middleware judges
 /// the scope on that first segment. They exist on `Subscription` only: any
@@ -39,6 +34,11 @@ fn require_subscription_route(resource_type: &str, id: &str) -> RestResult<()> {
     }
 }
 
+/// Handler for the `$status` operation on Subscription resources.
+///
+/// Returns a `SubscriptionStatus` (R4B/R5/R6) or `Parameters` (R4 backport)
+/// resource reflecting the subscription's current runtime state.
+///
 /// # HTTP Request
 ///
 /// `GET [base]/Subscription/{id}/$status`
@@ -323,9 +323,17 @@ where
     }
 
     // Generate binding token.
-    let (token, expiration) = engine
-        .ws_token_manager()
-        .generate_token(tenant.tenant_id(), &id);
+    let tokens = engine.ws_token_manager();
+    let Some((token, expiration)) = tokens.generate_token(tenant.tenant_id(), &id) else {
+        return Err(RestError::TooManyRequests {
+            message: format!(
+                "this subscription already has {} unused binding tokens; use one or let it \
+                 expire",
+                helios_subscriptions::channels::ws_token::MAX_PENDING_TOKENS_PER_SUBSCRIPTION
+            ),
+            retry_after_secs: Some(tokens.token_lifetime_secs().max(1) as u64),
+        });
+    };
 
     // Build WebSocket URL from the base URL.
     let ws_http_url = state.public_url_for_request(&tenant, ["ws", "subscriptions", "bind"]);

@@ -1,21 +1,21 @@
 # ADR-aacruzgon-0110: Exact (case-sensitive) Identifier matching is the spec's default, not a documented deviation; a Coding or `code` element whose system has no known case rule stays a deviation (narrows ADR-aacruzgon-0093)
 
-- **Date:** 2026-11-30
+- **Date:** 2026-11-29
 - **Status:** accepted (Alan decided on 2026-11-29)
 - **Context:**
     - **The question.** The review of Sara's #156 (its F2) and an independent validation of that review (`validate-156`, its F2) found that ADR-aacruzgon-0093 files exact Identifier matching under the wrong heading.
         - ADR-0093's decision (`0093-token-case-rule-string-deviation.md:27`) reads: "**A Coding, CodeableConcept or `code` element whose system is not known to be case-sensitive, and an Identifier:** matched exactly, which is a **documented deviation** from "unless the underlying semantics … indicate" and from "When in doubt, servers SHOULD treat tokens in a case-insensitive manner"." Its title (`:1`) and its first rejected alternative (`:42`) say the same of Identifiers.
-        - ADR-0093's context (`:10-17`) quotes search.html only. It never cites datatypes.html.
+        - ADR-0093's context (`:10-17`) quotes search.html, codesystem-definitions.html (`CodeSystem.caseSensitive`) and RFCs 2045 and 5646. It never cites datatypes.html.
         - The same reading is in the design: `cassandra-discussion.md:75` ("…and for Identifiers (see "Tokens" below, ADR-aacruzgon-0093)"), `:145` ("…and an Identifier, are also matched exactly, a documented deviation from that sentence…") and `coverage.md:74` ("…and an Identifier, are matched exactly too, a documented deviation").
     - **What the spec says about Identifiers** (datatypes.html#Identifier, read on each version's own page on 2026-11-29):
         - R4, https://hl7.org/fhir/R4/datatypes.html#Identifier: "The value SHALL be unique within the defined system and have a consistent meaning wherever it appears. Identifier.system is always case sensitive. Identifier.value is to be treated as case sensitive unless knowledge of the Identifier.system allows the processer to be confident that non-case-sensitive processing is safe."
         - R4B, https://hl7.org/fhir/R4B/datatypes.html#Identifier: the same text.
         - R5, https://hl7.org/fhir/R5/datatypes.html#Identifier: the same text.
-        - Level: descriptive ("is always", "is to be treated"), not SHALL, SHOULD or MAY. It makes case-sensitive the default for `Identifier.value`, and allows case-insensitive processing only on knowledge of the system. `Identifier.system` is always case-sensitive.
+        - Level: the two case sentences are descriptive ("is always", "is to be treated"), not SHALL, SHOULD or MAY; the passage's one SHALL is about uniqueness, not case. It makes case-sensitive the default for `Identifier.value`, and allows case-insensitive processing only on knowledge of the system. `Identifier.system` is always case-sensitive.
     - **What search.html says** (#token, R4 https://hl7.org/fhir/R4/search.html#token, R4B https://hl7.org/fhir/R4B/search.html#token, R5 https://hl7.org/fhir/R5/search.html#token): "Match is case sensitive unless the underlying semantics for the context indicate that the token should be interpreted case-insensitively (see, e.g. CodeSystem.caseSensitive)." The note under it: "For many code systems, it's ambiguous. Other kinds of values are also ambiguous. When in doubt, servers SHOULD treat tokens in a case-insensitive manner". The wording is the same in all three versions, apart from R5's "datatype" for "data type" in the sentence on `string`.
         - For an Identifier, the underlying semantics are datatypes.html's sentence, and they indicate case-sensitive. So the Identifier is not "in doubt", and exact matching is the spec's rule in R4, R4B and R5. HFS has no knowledge of any `Identifier.system` that would make case-insensitive processing safe.
         - Under the validation standard's three classes, ADR-0093's Identifier half is "not grounded in the spec": it missed the datatypes clause.
-    - **What datatypes.html says about Codings** (#Coding, R4 https://hl7.org/fhir/R4/datatypes.html#Coding, R4B https://hl7.org/fhir/R4B/datatypes.html#Coding, R5 https://hl7.org/fhir/R5/datatypes.html#Coding; the same text in all three, in the notes on `Coding.code`): "Note that codes are case sensitive unless specified otherwise by the code system." Descriptive.
+    - **What datatypes.html says about Codings** (#Coding, R4 https://hl7.org/fhir/R4/datatypes.html#Coding, R4B https://hl7.org/fhir/R4B/datatypes.html#Coding, R5 https://hl7.org/fhir/R5/datatypes.html#Coding; the same text in all three, in the Coding section's notes, in the paragraph on the code): "Note that codes are case sensitive unless specified otherwise by the code system." Descriptive.
         - That makes exact the datatype's default for a code system that says nothing, which bears on ADR-0093's third case, a system that "has no known case rule" (`:30`).
         - search.html's note pulls the other way for the same case: "For many code systems, it's ambiguous. … When in doubt, servers SHOULD treat tokens in a case-insensitive manner". The two texts disagree, so ADR-0093's third case is arguable, not clearly wrong.
     - **What the backends do** (no behaviour changes with this entry):
@@ -24,7 +24,7 @@
         - No ADR in any member's log addresses Identifier case apart from ADR-0093 (`grep -rl` over `docs/Cassandra/ADR-*/`).
 - **Decision:**
     - **An Identifier is matched exactly** (its `system` and its `value`). That is the spec's default in R4, R4B and R5 (datatypes.html#Identifier, read with search.html#token's "unless the underlying semantics for the context indicate"), not a deviation.
-    - **It narrows ADR-aacruzgon-0093.** Its decision bullet `:27`, its title and its alternative `:42` now cover only a Coding, CodeableConcept or `code` element whose system is not known to be case-sensitive; Identifiers move out of that category. ADR-0093 itself is not rewritten (the log is append-only); only its Status line and index cell point here.
+    - **It narrows ADR-aacruzgon-0093.** Identifiers drop out of its decision bullet `:27`, its title (`:1`) and its alternative `:42`; the rest of each stands, the `string` case included. ADR-0093 itself is not rewritten (the log is append-only); only its Status line and index cell point here.
     - **A Coding or `code` element whose system has no known case rule stays a documented deviation**, as ADR-0093 `:30` says. It departs from search.html's "When in doubt, servers SHOULD treat tokens in a case-insensitive manner"; datatypes.html's Coding note ("codes are case sensitive unless specified otherwise by the code system") is the text in its favour, and is recorded here as context.
     - **Unchanged:** ADR-0093's other two cases (a system that is `caseSensitive: false`; a system that is case-insensitive by its own definition, MIME types and BCP 47 language tags), the `string` deviation, ContactPoint (the server's choice), and the spec's rule for `_id`, `code` elements bound to a case-sensitive code system, `uri`, `id` and `boolean`.
     - **The design-document edits** are in this entry's commit: `cassandra-discussion.md:75` and `:145`, and `coverage.md:74` (the "case" row).
@@ -35,7 +35,7 @@
     - **Also move "no known case rule" to the spec's default**, on datatypes.html's Coding note. Lost: search.html's note calls many code systems ambiguous and asks servers to match case-insensitively when in doubt. With the two texts disagreeing, a documented deviation names the SHOULD that HFS doesn't follow.
     - **Match Identifiers case-insensitively** (the "When in doubt" SHOULD). Lost: datatypes.html removes the doubt for Identifiers, every Helios backend matches them exactly, and it would need a case-folded value in the token tables.
 - **Consequences:**
-    - **Easier:** the design's list of deviations is shorter and each entry on it is one the spec actually departs from. #156's test can label the Identifier case as the spec's default.
+    - **Easier:** the design's list of deviations no longer has the Identifier, which the spec's own text makes case-sensitive. #156's test can label the Identifier case as the spec's default.
     - **Harder:** nothing in the code, the schema or any test's expected result changes.
     - **To revisit:** if HFS ever gains per-system case knowledge (for example from HTS), an Identifier system known to be case-insensitive could be folded under datatypes.html's "unless knowledge of the Identifier.system", as could Codings of `caseSensitive: false` systems under ADR-0093.
 - **AI involvement:**
@@ -48,4 +48,4 @@
     - ADR-aacruzgon-0093 (`:1`, `:27`, `:30`, `:42`);
     - #156 (`search_token.rs:1005`, `:929-931`), Alan's comment 7269058126;
     - R4, R4B and R5 datatypes.html #Identifier and #Coding; R4, R4B and R5 search.html #token;
-    - this entry's commit: `cassandra-discussion.md:75` (the spec table's Token row), `:145` (the "Tokens" paragraph), `coverage.md:74` (the "case" row).
+    - #159; this entry's commit: `cassandra-discussion.md:75` (the spec table's Token row), `:145` (the "Tokens" paragraph), `coverage.md:74` (the "case" row).

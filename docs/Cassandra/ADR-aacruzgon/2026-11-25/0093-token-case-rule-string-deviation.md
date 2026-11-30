@@ -1,7 +1,7 @@
 # ADR-aacruzgon-0093: Token matching stays case-sensitive; for a token on a `string` element, a Coding or a `code` element whose system is not known to be case-sensitive, or an Identifier, that is a documented deviation from the spec, not "the spec default"
 
 - **Date:** 2026-11-25
-- **Status:** accepted; narrowed by [ADR-aacruzgon-0110](../2026-11-30/0110-identifier-exact-match-is-spec-default.md) (exact Identifier matching is the spec's default, not a deviation)
+- **Status:** accepted; narrowed by [ADR-aacruzgon-0110](../2026-11-29/0110-identifier-exact-match-is-spec-default.md) (exact Identifier matching is the spec's default, not a deviation)
 - **Context:**
     - **The rule being restated.** `docs/Cassandra/cassandra-discussion.md:145` says: "**Decision: token matching is case-sensitive.** That is the spec default (case-insensitive matching is a SHOULD only when the code system's case rules are unknown) and it is what PostgreSQL and MongoDB do, so all backends agree."
         - `:75` (the spec table's Token row) says: "Matching is literal (no subsumption) and case-sensitive unless the context says otherwise; `_id` is always case-sensitive; only when it is ambiguous SHOULD servers match case-insensitively."

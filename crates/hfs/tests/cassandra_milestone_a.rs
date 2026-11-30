@@ -1311,13 +1311,19 @@ async fn step6_tenant_discovery_through_rest() {
     };
 
     let base = unique_tenant("step6-tenant-discovery");
-    let [a, b, c, short, long] =
-        ["a", "b", "c", "dat", "a-x"].map(|suffix| format!("{base}-{suffix}"));
+    let [data, b, c, short, long] =
+        ["data", "b", "c", "dat", "data-x"].map(|suffix| format!("{base}-{suffix}"));
     let mut hfs = Hfs::start(&contact_point, &base, false);
     hfs.wait_until_serving().await;
     let rest = Rest::new(&hfs);
 
-    for (tenant, id) in [(&a, "p1"), (&a, "p2"), (&a, "p3"), (&b, "p1"), (&c, "p1")] {
+    for (tenant, id) in [
+        (&data, "p1"),
+        (&data, "p2"),
+        (&data, "p3"),
+        (&b, "p1"),
+        (&c, "p1"),
+    ] {
         let created = rest
             .put(
                 &format!("Patient/{id}"),
@@ -1345,7 +1351,7 @@ async fn step6_tenant_discovery_through_rest() {
         assert!(matching.next().is_none(), "duplicate rows for tenant {id}");
         row.map(|row| row["resources"].as_u64().expect("a live resource count"))
     };
-    assert_eq!(resources_for(&a), Some(3), "tenant {a}");
+    assert_eq!(resources_for(&data), Some(3), "tenant {data}");
     assert_eq!(resources_for(&b), Some(1), "tenant {b}");
     assert!(matches!(resources_for(&c), None | Some(0)), "tenant {c}");
     assert_eq!(resources_for(&short), None, "look-alike tenant {short}");

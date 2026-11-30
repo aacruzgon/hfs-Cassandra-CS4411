@@ -1897,7 +1897,13 @@ mod validation_tests {
 
     #[test]
     fn filter_is_501_unsupported_capability_before_the_type_check() {
-        for param_type in TEXT_AND_FILTER_TYPES {
+        // R4B's spec bundle (`data/search-parameters-r4b.json`,
+        // `Resource-filter`) types `_filter` as token, which Cassandra
+        // serves, so only the name check keeps it out of token search.
+        let types = TEXT_AND_FILTER_TYPES
+            .into_iter()
+            .chain([SearchParamType::Token]);
+        for param_type in types {
             let filter = param("_filter", param_type, "name eq smith");
             assert!(
                 matches!(

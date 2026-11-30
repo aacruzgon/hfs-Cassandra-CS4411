@@ -540,9 +540,14 @@ impl SearchProvider for CassandraBackend {
             }
         };
         // The page as usual, plus one `search_count` of the same query
-        // (walkthrough 5.9); `_total=none` or absent computes none.
-        if count_only || query.wants_total() {
+        // (walkthrough 5.9); `_total=none` or absent computes none. For
+        // `_count=0` and `_summary=count` the count is the answer, so its
+        // error is the search's; for `_total`, a count past the cap leaves
+        // the total out (ADR-aacruzgon-0108).
+        if count_only {
             result.total = Some(self.search_count(tenant, query).await?);
+        } else if query.wants_total() {
+            result.total = total_unless_past_the_cap(self.search_count(tenant, query).await)?;
         }
         Ok(result)
     }
@@ -743,6 +748,40 @@ mod tests {
         assert!(matches!(
             error,
             SearchError::TooManyResults { count: 3, max: 2 }
+        ));
+    }
+
+    /// Only the cap's error leaves the total out (ADR-aacruzgon-0108): a
+    /// timeout, `Unavailable` (which `READ_TOO_MANY_TOMBSTONES` maps to,
+    /// `errors.rs`) or any other error still fails the search.
+    #[test]
+    fn a_total_past_the_cap_is_left_out_and_other_errors_still_fail() {
+        assert_eq!(total_unless_past_the_cap(Ok(7)).unwrap(), Some(7));
+        let past = StorageError::Search(SearchError::TooManyResults { count: 4, max: 3 });
+        assert_eq!(total_unless_past_the_cap(Err(past)).unwrap(), None);
+
+        let timeout = StorageError::Backend(BackendError::Timeout {
+            backend_name: BACKEND_NAME.to_string(),
+            message: "read timed out".to_string(),
+        });
+        assert!(matches!(
+            total_unless_past_the_cap(Err(timeout)),
+            Err(StorageError::Backend(BackendError::Timeout { .. }))
+        ));
+        let unavailable = StorageError::Backend(BackendError::Unavailable {
+            backend_name: BACKEND_NAME.to_string(),
+            message: "too many tombstones".to_string(),
+        });
+        assert!(matches!(
+            total_unless_past_the_cap(Err(unavailable)),
+            Err(StorageError::Backend(BackendError::Unavailable { .. }))
+        ));
+        let cursor = StorageError::Search(SearchError::InvalidCursor {
+            cursor: "x".to_string(),
+        });
+        assert!(matches!(
+            total_unless_past_the_cap(Err(cursor)),
+            Err(StorageError::Search(SearchError::InvalidCursor { .. }))
         ));
     }
 
@@ -1550,6 +1589,25 @@ impl CassandraBackend {
             .live_by_id(tenant, query, ids, checks, &filter, &budget)
             .await?;
         Ok(found.len() as u64)
+    }
+}
+
+/// The total behind `_total=accurate` or `estimate`: the count, or none when
+/// the count passes the candidate cap, so the page is served without
+/// `Bundle.total` (ADR-aacruzgon-0108). Every other error still fails the
+/// search: a timeout or `Unavailable` is a fault a retry may clear.
+fn total_unless_past_the_cap(count: StorageResult<u64>) -> StorageResult<Option<u64>> {
+    match count {
+        Ok(total) => Ok(Some(total)),
+        Err(StorageError::Search(SearchError::TooManyResults { count, max })) => {
+            tracing::debug!(
+                count,
+                max,
+                "the count behind _total passed the candidate cap; no total"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -3766,6 +3824,177 @@ mod node_tests {
             3,
             2
         ));
+    }
+
+    /// With `_total=accurate` or `estimate`, a page that fits under the cap
+    /// is served without `Bundle.total` when its count passes the cap
+    /// (ADR-aacruzgon-0108; R4 search.html#total: `_total` is "just an
+    /// optimization hint"). A page past the cap is still 422.
+    #[tokio::test]
+    async fn a_total_past_the_cap_serves_the_page_without_it() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-cap-total");
+        create_patients(&backend, &tenant, 6).await;
+        let with_total = |count: u32, total: crate::types::TotalMode| {
+            let mut query = last_updated(&[&["ge2000-01-01".to_string()]]).with_count(count);
+            query.total = Some(total);
+            query
+        };
+        let cap = TestCap::set(3);
+
+        for total in [
+            crate::types::TotalMode::Accurate,
+            crate::types::TotalMode::Estimate,
+        ] {
+            // 2 kept and 1 more to decide `next`: 3 point reads, at the cap;
+            // the count's 4th is past it.
+            let page = backend
+                .search(&tenant, &with_total(2, total))
+                .await
+                .unwrap();
+            assert_eq!(page.resources.len(), 2, "{total:?}: the page as usual");
+            assert!(page.resources.page_info.next_cursor.is_some(), "{total:?}");
+            assert_eq!(page.total, None, "{total:?}: no total past the cap");
+        }
+        assert!(
+            is_too_many(
+                &backend
+                    .search(&tenant, &with_total(10, crate::types::TotalMode::Accurate))
+                    .await,
+                4,
+                3
+            ),
+            "a page past the cap is still 422"
+        );
+
+        drop(cap);
+        let _cap = TestCap::set(10);
+        let page = backend
+            .search(&tenant, &with_total(2, crate::types::TotalMode::Accurate))
+            .await
+            .unwrap();
+        assert_eq!(page.total, Some(6), "under the cap the total is there");
+    }
+
+    /// The same in a compartment: `GET /Patient/p1/Observation?_total=accurate`
+    /// gets its page and no total when the count passes the cap. Cap 5: the
+    /// page keeps 1 member and reads 1 more to decide `next`, and with 3
+    /// members among 6 Observations the 2nd member is at most the 5th read,
+    /// whatever the order of creates in the same millisecond.
+    #[tokio::test]
+    async fn a_compartment_total_past_the_cap_serves_the_page_without_it() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-cap-compartment-total");
+        create_observations(&backend, &tenant).await;
+        let mut query = in_p1(SearchQuery::new("Observation")).with_count(1);
+        query.total = Some(crate::types::TotalMode::Accurate);
+        let cap = TestCap::set(5);
+
+        let page = backend.search(&tenant, &query).await.unwrap();
+        assert_eq!(page.resources.len(), 1);
+        assert!(page.resources.page_info.next_cursor.is_some());
+        assert_eq!(page.total, None, "the count reads all 6, past 5");
+
+        drop(cap);
+        let _cap = TestCap::set(10);
+        let page = backend.search(&tenant, &query).await.unwrap();
+        assert_eq!(page.total, Some(3), "under the cap: p1's 3 members");
+    }
+
+    /// The same through a token plan (`status=final`, #130), so the page is
+    /// `plan_search`'s and the count `plan_count`'s (`search/engine.rs`).
+    #[tokio::test]
+    async fn a_token_total_past_the_cap_serves_the_page_without_it() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-cap-token-total");
+        create_observations(&backend, &tenant).await;
+        let final_with_total = |count: u32| {
+            let mut query = status_final().with_count(count);
+            query.total = Some(crate::types::TotalMode::Accurate);
+            query
+        };
+        let cap = TestCap::set(3);
+
+        let page = backend.search(&tenant, &final_with_total(2)).await.unwrap();
+        assert_eq!(page.resources.len(), 2);
+        assert!(page.resources.page_info.next_cursor.is_some());
+        assert_eq!(page.total, None, "the count reads all 6, past 3");
+        assert!(
+            is_too_many(&backend.search(&tenant, &final_with_total(10)).await, 4, 3),
+            "a page past the cap is still 422"
+        );
+
+        drop(cap);
+        let _cap = TestCap::set(10);
+        let page = backend.search(&tenant, &final_with_total(2)).await.unwrap();
+        assert_eq!(page.total, Some(6), "under the cap: all 6 are final");
+    }
+
+    /// `_count=0` and `_summary=count` keep the 422 past the cap, with
+    /// `_total=accurate` or `estimate` as well: there the count is the
+    /// answer (ADR-aacruzgon-0108; R4 search.html#count). For the type scan,
+    /// the compartment and the token plan.
+    #[tokio::test]
+    async fn a_count_only_search_past_the_cap_stays_too_many_results_with_total() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let patients = fresh_tenant("test-search-cap-count-only");
+        create_patients(&backend, &patients, 6).await;
+        let observations = fresh_tenant("test-search-cap-count-only-obs");
+        create_observations(&backend, &observations).await;
+        let _cap = TestCap::set(3);
+
+        for (case, tenant, query) in [
+            (
+                "_lastUpdated",
+                &patients,
+                last_updated(&[&["ge2000-01-01".to_string()]]),
+            ),
+            (
+                "compartment",
+                &observations,
+                in_p1(SearchQuery::new("Observation")),
+            ),
+            ("status=final", &observations, status_final()),
+        ] {
+            for total in [
+                crate::types::TotalMode::Accurate,
+                crate::types::TotalMode::Estimate,
+            ] {
+                let mut count_zero = query.clone().with_count(0);
+                count_zero.total = Some(total);
+                let mut summary_count = query.clone();
+                summary_count.summary = Some(SummaryMode::Count);
+                summary_count.total = Some(total);
+                for (how, query) in [("_count=0", count_zero), ("_summary=count", summary_count)] {
+                    let result = backend.search(tenant, &query).await;
+                    assert!(
+                        is_too_many(&result, 4, 3),
+                        "{case}, {how}, {total:?}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn status_final() -> SearchQuery {
+        SearchQuery::new("Observation").with_parameter(crate::types::SearchParameter {
+            name: "status".to_string(),
+            param_type: SearchParamType::Token,
+            values: vec![crate::types::SearchValue::eq("final")],
+            ..Default::default()
+        })
     }
 
     /// The repairs a search queued run on `TooManyResults` as on success

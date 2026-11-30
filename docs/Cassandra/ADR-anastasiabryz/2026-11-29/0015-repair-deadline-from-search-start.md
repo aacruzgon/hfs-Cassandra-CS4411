@@ -1,0 +1,33 @@
+# ADR-anastasiabryz-0015: A search's repair phase ends `request_timeout_ms` after the search began, through `RepairContext::run_by`
+
+- **Date:** 2026-11-29
+- **Status:** accepted
+- **Context:**
+    - "Step 6's contract" in `C/repair.rs` (ADR-sam-michaels-0008, PR 7 item 8) says the repair phase's deadline should "come out of the search's remaining time, capped at `request_timeout_ms`".
+    - Until now `run` gave the phase a whole `request_timeout_ms`, starting when the page was done. So a search could wait its page's time plus up to `request_timeout_ms` more.
+    - No document defines a search's own time budget inside the backend. Walkthrough 5.9 gives no time rule. `request_timeout_ms` is the backend's request deadline (`C/errors.rs:15`) and the index phase's budget. REST's `HFS_REQUEST_TIMEOUT` (30 s, `crates/rest/src/config.rs:1418-1419`) never reaches the backend.
+    - I asked Sam for the entry point (#128, comment 7230208693, item 2), then did it myself with Alan's OK, and asked Alan on #152 which rule he wanted. `C/` is `crates/persistence/src/backends/cassandra/`.
+    - **Alan's answer** (#152, comment 7261431300): keep this rule. His reasons:
+        - No backend sees a deadline from REST today: the search trait and `TenantContext` carry none, and REST's timeout drops the request and answers 408 (`crates/rest/src/lib.rs:1146-1147`).
+        - The only REST-derived budget is MongoDB's writes, `HFS_REQUEST_TIMEOUT` less 2 s (`crates/hfs/src/main.rs:880-882`, set at `:962-964`). The alternative would need a change there.
+        - The rule bounds the time repairs add to a search. A cut repair is counted, logged and left to the sweeper or the next search; the page's answer doesn't change.
+- **Decision:**
+    - `RepairContext::run_by(backend, deadline)` (`C/repair.rs:620`) gives the phase `min(deadline − now, request_timeout_ms)` (`phase_deadline_by`, `:731`), and zero once the deadline has passed.
+    - A search's deadline is when `search()` was entered, plus `request_timeout_ms` (`C/search.rs:501`, `search_deadline` at `:796`). `type_search` (`C/search.rs:1075`) and `plan_search` (`C/search/engine.rs:96`) pass it to `run_by`, once per response, on success and on `TooManyResults`.
+    - The candidate cap now reads `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` from `C/config.rs`, as ADR-anastasiabryz-0002 planned (`C/search.rs:782-787`). Only `0` is refused; the 70,003 floor is documented in the setting's table row. This makes 0005's correction true as 0002 first wrote it: tests can lower the cap through `CassandraConfig`.
+- **Alternatives considered:**
+    - **The search's deadline from REST's `HFS_REQUEST_TIMEOUT`.** It matches "capped at `request_timeout_ms`" better, since that budget (30 s) is longer than the cap (10 s). Not chosen: the backend doesn't receive it, and passing it would change `SearchProvider` or `SearchQuery`, which are upstream's, as well as `crates/hfs/src/main.rs`.
+    - **Keep `run`, a whole `request_timeout_ms` after the page.** Lost because it's what the contract asked to replace: a slow page plus slow repairs can pass the client's timeout.
+    - **Start the clock in `type_search` and `plan_search`.** Not chosen: the start would come after `validate` and planning. They don't wait, but "the search's time" starts when the search is called.
+    - **Make `run_within` `pub(crate)`.** Not chosen: it takes a `Duration`, so each caller would have to cap it at `request_timeout_ms` itself.
+- **Consequences:**
+    - The deadline cuts a search's repairs, not its page. A search now waits at most about `max(page time, request_timeout_ms)` (10 s by default) for its page and its repairs, before any `_total` count: a page that takes 14.3 s, as below, is answered after 14.3 s with no repairs.
+    - **`request_timeout_ms` now has two jobs.** It is documented as a per-statement timeout: "The backend's own deadline for one statement" (`C/config.rs:21` and `:89`; `crates/persistence/README.md:2025`; `book/src/configuration/storage-backends.md:131`). It now also bounds a search's repairs, from the search's start. Raising it for slow statements also gives repairs more time.
+    - A page that takes `request_timeout_ms` or longer leaves no time for repairs. Every queued repair is then cut, counted `failed` and logged, and a later search or the sweeper does it.
+        - On Alan's three-node figures (#133, ADR 0005), a page near 100,000 candidates took 5.6 to 14.3 s with 32 reads in flight, so near the cap repairs get 4.4 s down to nothing.
+        - The page's answer doesn't change.
+    - **Revisit at Step 8**, when the cluster timings show how often repairs are cut: count `repair_stats().failed` (`C/backend.rs:527`) against the searches run. If cuts are common near the cap, reopen the budget (Alan, 7261431300).
+    - With this rule, the cap at `request_timeout_ms` in `run_by` never binds for the search: what's left can't be longer. It holds for any later caller with a longer deadline.
+    - `run` had only test callers left, so it is `#[cfg(test)]` now (`C/repair.rs:610-611`, `ebf898cd6`; Alan's item 2, my choice, Sam's file). Its doc says searches use `run_by`. With `repair.rs`'s `#![allow(dead_code)]` removed, `cargo check -p helios-persistence --features cassandra --lib` reports only the items the allow's comment names, so the allow can go when they're used.
+- **AI involvement:** Claude Code (Claude Opus 5.5) wrote the setting, `run_by`, the search's deadline and `run`'s `#[cfg(test)]`, took start plus `request_timeout_ms` from the task's suggestion because no document defines a search budget in the backend, wrote six tests and checked them with nine reverted mutations against the single node, and drafted this entry; reviewed and accepted by me (Anastasia Bryzgalova) on 2026-11-29.
+- **Links:** #128; #152; comments 7230208693 (items 1 and 2) and 7261431300 (Alan's review and answer); ADR-anastasiabryz-0002, 0005; ADR-sam-michaels-0006 (RV5), 0008 (PR 7 item 8); `C/repair.rs` ("Step 6's contract"); walkthrough 5.9; commits `7ff76ed3a`, `654cdfeea`, `54a6e075d`, `ebf898cd6`.

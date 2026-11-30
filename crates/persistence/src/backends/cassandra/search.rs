@@ -363,7 +363,8 @@ fn special_params() -> Vec<SpecialSearchParam> {
 /// 2. `_text` and `_content` (501 `TextSearchNotAvailable`), `_filter`, and
 ///    `_contained=true|both` (501 `UnsupportedCapability`), by name and
 ///    before the type check, which would otherwise answer 400 for R4's
-///    string-typed `_text` and `_content` (C10, C11). `_contained` gets the
+///    string-typed `_text` and `_content` and R5's special-typed `_content`
+///    and `_filter` (C10, C11). `_contained` gets the
 ///    501 and issue `not-supported` that REST gives first for a backend
 ///    without `supports_contained_search` (`rest/src/handlers/search.rs`,
 ///    and the compartment handler's `validate_out_of_band`). `_containedType`
@@ -1869,29 +1870,44 @@ mod validation_tests {
         ));
     }
 
+    /// The types the refusals by name must hold for. R4 and R4B type `_text`
+    /// and `_content` as string (search.html#table); R5 types `_content` and
+    /// `_filter` as special, and `_text` as special on `DomainResource`
+    /// (R5 searchparameter-registry.html). The type check refuses both with
+    /// 400, so the name has to be matched first whichever the registry gives
+    /// (C10; roadmap "Across versions", 6c).
+    const TEXT_AND_FILTER_TYPES: [SearchParamType; 2] =
+        [SearchParamType::String, SearchParamType::Special];
+
     #[test]
     fn text_and_content_are_501_by_name_before_the_type_check() {
         for name in ["_text", "_content"] {
-            // R4 types both as string, which the type check would refuse
-            // with 400 if it ran first (C10).
-            let text = param(name, SearchParamType::String, "fever");
-            assert!(
-                matches!(
-                    refusal(&query(vec![text])),
-                    StorageError::Search(SearchError::TextSearchNotAvailable)
-                ),
-                "{name}"
-            );
+            for param_type in TEXT_AND_FILTER_TYPES {
+                let text = param(name, param_type, "fever");
+                assert!(
+                    matches!(
+                        refusal(&query(vec![text])),
+                        StorageError::Search(SearchError::TextSearchNotAvailable)
+                    ),
+                    "{name} typed {param_type:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn filter_is_501_unsupported_capability_before_the_type_check() {
-        let filter = param("_filter", SearchParamType::String, "name eq smith");
-        assert!(matches!(
-            refusal(&query(vec![filter])),
-            StorageError::Backend(BackendError::UnsupportedCapability { .. })
-        ));
+        for param_type in TEXT_AND_FILTER_TYPES {
+            let filter = param("_filter", param_type, "name eq smith");
+            assert!(
+                matches!(
+                    refusal(&query(vec![filter])),
+                    StorageError::Backend(BackendError::UnsupportedCapability { ref capability, .. })
+                        if capability == "_filter"
+                ),
+                "_filter typed {param_type:?}"
+            );
+        }
     }
 
     /// `_contained=true|both` is 501 `UnsupportedCapability` by name, the

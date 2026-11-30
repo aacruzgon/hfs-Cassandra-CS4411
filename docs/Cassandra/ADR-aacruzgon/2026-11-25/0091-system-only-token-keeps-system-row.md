@@ -1,7 +1,7 @@
 # ADR-aacruzgon-0091: A token with a real system and an empty code keeps its `token_system_index` row, and gets no code row (amends ADR-sam-michaels-0006, IW2, and the premise in ADR-aacruzgon-0027, G18/P5)
 
 - **Date:** 2026-11-25
-- **Status:** accepted; its ContactPoint sentences (`:27`, `:39`) overtaken by [ADR-aacruzgon-0111](../2026-11-30/0111-revert-3026-head-follow-upstream-contactpoint.md) (since the sync of 2026-11-30 a ContactPoint is indexed by its value alone: one with `"value": ""` gets no token, and none gets a `TokenSystem` key)
+- **Status:** accepted; its ContactPoint sentences (`:27`, `:39`) amended by [ADR-aacruzgon-0111](../2026-11-29/0111-revert-3026-head-follow-upstream-contactpoint.md) (since the sync of 2026-11-30 a ContactPoint is indexed by its value alone: one with `"value": ""` gets no token, and none gets a `TokenSystem` key)
 - **Context:**
     - **The rule being amended.**
         - ADR-sam-michaels-0006 IW2 (`docs/Cassandra/ADR-sam-michaels/2026-11-16/0006-step-5-design.md:188`) says: "`TokenCode` and `TokenSystemCode` rows for every non-empty code; a `TokenSystem` row only for a real system (not IMPLICIT, not `''`); booleans get system `''`. Drop empty codes and empty URIs. Only invalid content makes a row with a system and an empty code (`"code": ""` in a CodeableConcept's coding, `converters.rs:470`); SQLite and PostgreSQL would match it with `system|` (`token.rs:101`), and dropping it is still fine."

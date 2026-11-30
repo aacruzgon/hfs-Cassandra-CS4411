@@ -1,6 +1,6 @@
 # ADR-aacruzgon-0111: The fork's merge of HeliosSoftware/hfs#3026's head is reverted, and upstream's squash-merge brings its ContactPoint rule: a ContactPoint is indexed by its value alone (follows ADR-aacruzgon-0103; amends the premises of ADR-aacruzgon-0027 C4 and ADR-aacruzgon-0091)
 
-- **Date:** 2026-11-30
+- **Date:** 2026-11-29
 - **Status:** accepted (Alan decided on 2026-11-29 and 2026-11-30)
 - **Context:**
     - **The rule being followed.** ADR-aacruzgon-0103 merged three upstream PR heads into the fork ahead of upstream (#136). Its rule for the next sync (`0103-upstream-fixes-ahead-of-merge.md:41`): "squash-merged or rejected: revert this fork's merge of that head".
@@ -44,19 +44,20 @@
         - `walkthrough.md:959`, G18's empty-code bullet;
         - `schema/README.md:113`;
         - the roadmap: rows 6a (`:100`) and §6 6a (`:516`), §8's "Carried ahead of upstream since #136" entry (`:690`), and a new §8 line for `crates/hfs/src/env_names.rs` (`:682`);
-        - `crates/persistence/README.md`'s "Keyspaces written before the fixes for HeliosSoftware/hfs#2962 and #2965" note.
-    - ADR-aacruzgon-0103's and 0091's Status lines and index cells point here.
+        - `crates/persistence/README.md`'s "Keyspaces written before the fixes for HeliosSoftware/hfs#2962 and #2965" note;
+        - after the audit of #161 (`pr161-audit`, 2026-11-30), in a second commit on #161: the `IMPLICIT` marker's other two definitions (`walkthrough.md:38`, `cassandra-discussion.md:145`) and the row counts and costs that named only `code`-typed elements (`cassandra-discussion.md:192`, `:194`; `walkthrough.md:961`), plus the converter line numbers in `walkthrough.md:56`, `:58`, `:959` and `:961`.
+    - ADR-aacruzgon-0027's, 0091's and 0103's Status lines and index cells point here.
     - **Not part of this entry:** `crates/hfs/src/env_names.rs` (HeliosSoftware/hfs#2851, for #2707) arrived with the same sync, and `6237b54d0` adds the eleven `HFS_CASSANDRA_*` variables to its `KNOWN` list. That is an adaptation, not a decision; its touch-list line is in this entry's commit only because §8 lists every upstream file the fork changes.
 - **AI involvement:**
-    - **Tools:** Claude Code (Claude Opus 5.5): the orchestrating session; the `sync-upstream-1130` worker, which made the revert and the merge (#160) and drafted this entry and the doc edits; the `pr160-audit` worker, which audited #160 independently (its F1–F7); and the `docs-0111-sync` worker, which re-checked every edit against `main` `820ce0ee3`, read the spec pages again itself, and made this commit.
-    - **What the AI proposed:** following upstream's ContactPoint rule (from the `validate-156` findings), the revert-then-merge order, and the doc edits (the sync run's `docs-list.md`, D1–D12). The audit added `coverage.md:29-31` (F1), the order of building on #157's and #159's wording (F5), the email wording for rows written before the sync (F6), and the corrected merge-first sentence (F3).
-    - **What the human changed:** on 2026-11-29, Alan chose to follow upstream's rule rather than keep the fork's. On 2026-11-30 he decided to add F1 and list it here, to write the edits on top of #157's and #159's text now in `main` (F5), and to say an *email* ContactPoint, not a phone one, still matches `email=email|` (F6). The brief he authorised for this commit (2026-11-30) changes only the Status lines of ADR-0091 and ADR-0103, and their index cells, rather than adding correction lines inside those entries (the sync run's D3 offered both).
+    - **Tools:** Claude Code (Claude Opus 5.5): the orchestrating session; the `sync-upstream-1130` worker, which made the revert and the merge (#160) and drafted this entry and the doc edits; the `pr160-audit` worker, which audited #160 independently (its F1–F7); the `docs-0111-sync` worker, which re-checked every edit against `main` `820ce0ee3`, read the spec pages again itself, and made the first commit of #161; the `pr161-audit` worker, which audited #161 independently (its A1–A9); and the `docs-0111-fix` worker, which made the second commit of #161.
+    - **What the AI proposed:** following upstream's ContactPoint rule (from the `validate-156` findings), the revert-then-merge order, and the doc edits (the sync run's `docs-list.md`, D1–D12). The audit added `coverage.md:29-31` (F1), the order of building on #157's and #159's wording (F5), the email wording for rows written before the sync (F6), and the corrected merge-first sentence (F3). The audit of #161 proposed A1–A9: a Status pointer from ADR-0027 (A1), the 2026-11-29 folder (A2), "amended by" for "overtaken by" (A3), the `IMPLICIT` definitions and counts (A4), line numbers (A5, A7), the file count of the three PRs (A6), and two optional notes (A8, A9).
+    - **What the human changed:** on 2026-11-29, Alan chose to follow upstream's rule rather than keep the fork's. On 2026-11-30 he decided to add F1 and list it here, to write the edits on top of #157's and #159's text now in `main` (F5), and to say an *email* ContactPoint, not a phone one, still matches `email=email|` (F6). The brief he authorised for this commit (2026-11-30) changes only the Status lines of ADR-0091 and ADR-0103, and their index cells, rather than adding correction lines inside those entries (the sync run's D3 offered both). On 2026-11-30 he took A1, A3, A4, A5, A6 and A7 as the audit of #161 wrote them, chose to date this entry 2026-11-29 (A2), the day the decision was made, and left A8 and A9 unchanged; ADR-0027 then changes only in its Status line and index cell too.
     - **What was verified, and how:**
         - the spec sentences, per version, from each version's own page (R4, R4B and R5 search.html#token, fetched on 2026-11-30);
         - the converter's lines on `main` (`converters.rs:626-643`, `:921-931`), and that `converters.rs` on `main` equals `a5adb75d5`'s;
         - the three REST answers and their controls through a real `hfs` on a fresh 5.0.9 node (sync report), reproduced by the audit on Cassandra and SQLite in R4, R4B and R5;
         - the old-rows answers through REST (audit F2);
-        - that 25 of the 27 files the three upstream PRs change equal `a5adb75d5` on `main`, the other two being `crates/persistence/README.md` and `crates/rest/src/handlers/capabilities.rs` (`git diff --quiet` per file).
+        - that 25 of the 27 files the fork's merges of the three heads changed, and the six more of #3026's squash-merge, equal `a5adb75d5` on `main`, the other two being `crates/persistence/README.md` and `crates/rest/src/handlers/capabilities.rs` (`git diff --quiet` per file).
     - **Not verified:** PostgreSQL's and MongoDB's answers (code only); the old-rows answers in R4B and R5.
 - **Links:**
     - ADR-aacruzgon-0103 (its rule, followed); 0027 C4 and 0091 (premises amended); 0093 and 0110 (ContactPoint matched exactly, unchanged).

@@ -6,7 +6,9 @@
 //! whose module has landed; a parameter whose module has not answers 501.
 //! `supports_search` stays `false` until Step 6's last commit declares
 //! `BasicSearch`, so `/metadata` lists no `search-type` and no search
-//! parameters (roadmap Step 7, ADR-aacruzgon-0085, 0104).
+//! parameters (roadmap Step 7, ADR-aacruzgon-0085, 0104). From then on
+//! `serves_search_param` picks the parameters `/metadata` lists: the token,
+//! date and URI ones, less those `validate` refuses by name.
 //! `search_param_registry` is real from Step 2 on, because the
 //! CapabilityStatement, batch, compartment, `$everything`, bulk export and
 //! SQL-on-FHIR all call it, with or without search (roadmap Step 2, item 2.3).
@@ -383,12 +385,12 @@ pub(super) fn validate(query: &SearchQuery) -> StorageResult<()> {
     crate::search::validate_value_presence(query)?;
     crate::search::reject_unsupported_metadata_modifier(query)?;
 
-    for param in &query.parameters {
-        match param.name.as_str() {
-            "_text" | "_content" => return Err(SearchError::TextSearchNotAvailable.into()),
-            "_filter" => return Err(unsupported("_filter")),
-            _ => {}
-        }
+    if let Some(refusal) = query
+        .parameters
+        .iter()
+        .find_map(|param| refusal_by_name(&param.name))
+    {
+        return Err(refusal);
     }
     if query.contained != ContainedMode::Off {
         return Err(unsupported("_contained"));
@@ -445,6 +447,32 @@ pub(super) fn validate(query: &SearchQuery) -> StorageResult<()> {
     Ok(())
 }
 
+/// The refusal [`validate`] gives a parameter for its name alone, whatever
+/// its type: `_text` and `_content` 501 `TextSearchNotAvailable`, `_filter`
+/// 501 `UnsupportedCapability` (step 2 of `validate`). R4 types `_text` and
+/// `_content` `string` and R4B's bundle types `_filter` `token`, so the type
+/// alone does not say.
+fn refusal_by_name(name: &str) -> Option<StorageError> {
+    match name {
+        "_text" | "_content" => Some(SearchError::TextSearchNotAvailable.into()),
+        "_filter" => Some(unsupported("_filter")),
+        _ => None,
+    }
+}
+
+/// [`SearchProvider::serves_search_param`]'s answer, which `/metadata`
+/// reads (`build_search_params`): a parameter is served when its type is
+/// one of [`SUPPORTED_PARAM_TYPES`] and [`refusal_by_name`] has no refusal
+/// for it. Every modifier is refused, but the hook is asked about a
+/// parameter without one, and `modifiers_for_param_type` advertises none.
+///
+/// The answer follows [`validate`], not the modules: a URI parameter is
+/// `true` here though `uri::compile` answers 501 until 6c (#131) lands, so
+/// the commit that declares `BasicSearch` must merge with or after 6c.
+fn serves_param(code: &str, param_type: SearchParamType) -> bool {
+    refusal_by_name(code).is_none() && SUPPORTED_PARAM_TYPES.contains(&param_type)
+}
+
 /// Whether `query`'s `_sort` asks for the order the search returns anyway
 /// (C9): no `_sort`, or exactly `-_lastUpdated` when the order is
 /// `(last_updated DESC, id DESC)`. That is every search except a date-only
@@ -483,13 +511,31 @@ impl SearchProvider for CassandraBackend {
     /// ADR-aacruzgon-0085, 0104), though `search` already serves `_id`,
     /// `_lastUpdated`, the unfiltered search and date. Until then `/metadata`
     /// lists no `search-type`, `searchParam`, `searchInclude` or
-    /// `searchRevInclude`. That commit turns this `true`, and overrides
-    /// `serves_search_param` with [`SUPPORTED_PARAM_TYPES`] (roadmap Step 7,
-    /// row 7.2).
+    /// `searchRevInclude`. That commit turns this `true` (roadmap Step 7,
+    /// row 7.2), and `/metadata` then lists what `serves_search_param`
+    /// answers `true` for.
     ///
     /// [`BackendCapability::BasicSearch`]: crate::core::BackendCapability::BasicSearch
     fn supports_search(&self) -> bool {
         crate::core::Backend::supports(self, crate::core::BackendCapability::BasicSearch)
+    }
+
+    /// Token, date and URI parameters, less `_text`, `_content` and
+    /// `_filter`, which [`validate`] refuses by name whatever their type
+    /// ([`serves_param`]). So a reference parameter is in neither
+    /// `searchParam` nor `searchInclude`/`searchRevInclude`, as `_include`
+    /// and `_revinclude` are refused too. `_list` and `_in` are asked about
+    /// as `_id` (token) and so are listed. `_contained` and `_containedType`
+    /// are never asked: `supports_contained_search` is `false`, so REST
+    /// leaves them out. Nothing reads this while
+    /// [`supports_search`](Self::supports_search) is `false`.
+    fn serves_search_param(
+        &self,
+        _resource_type: &str,
+        code: &str,
+        param_type: SearchParamType,
+    ) -> bool {
+        serves_param(code, param_type)
     }
 
     async fn search(
@@ -2178,6 +2224,118 @@ mod validation_tests {
             StorageError::Search(SearchError::IncludeNotSupported { .. })
         ));
     }
+
+    /// Every [`SearchParamType`]. The `match` stops compiling when a type is
+    /// added, so the hook's tests cannot miss one.
+    fn every_param_type() -> [SearchParamType; 9] {
+        match SearchParamType::Token {
+            SearchParamType::Number
+            | SearchParamType::Date
+            | SearchParamType::String
+            | SearchParamType::Token
+            | SearchParamType::Reference
+            | SearchParamType::Composite
+            | SearchParamType::Quantity
+            | SearchParamType::Uri
+            | SearchParamType::Special => {}
+        }
+        [
+            SearchParamType::Number,
+            SearchParamType::Date,
+            SearchParamType::String,
+            SearchParamType::Token,
+            SearchParamType::Reference,
+            SearchParamType::Composite,
+            SearchParamType::Quantity,
+            SearchParamType::Uri,
+            SearchParamType::Special,
+        ]
+    }
+
+    /// `serves_search_param` answers by type: token, date and URI are
+    /// served, every other type is not, for a registry parameter and for a
+    /// common one alike.
+    #[test]
+    fn serves_search_param_answers_by_type() {
+        for param_type in every_param_type() {
+            let served = SUPPORTED_PARAM_TYPES.contains(&param_type);
+            for code in ["code", "_id", "_tag", "_profile", "near"] {
+                assert_eq!(
+                    serves_param(code, param_type),
+                    served,
+                    "{code} as {param_type}"
+                );
+            }
+        }
+        for param_type in [
+            SearchParamType::Token,
+            SearchParamType::Date,
+            SearchParamType::Uri,
+        ] {
+            assert!(serves_param("x", param_type), "{param_type}");
+        }
+        // `/metadata`'s questions for a few real parameters.
+        assert!(serves_param("code", SearchParamType::Token));
+        assert!(serves_param("_lastUpdated", SearchParamType::Date));
+        assert!(serves_param("_security", SearchParamType::Token));
+        assert!(!serves_param("name", SearchParamType::String));
+        assert!(!serves_param("subject", SearchParamType::Reference));
+        assert!(!serves_param("value-quantity", SearchParamType::Quantity));
+        assert!(!serves_param(
+            "code-value-quantity",
+            SearchParamType::Composite
+        ));
+        assert!(!serves_param("near", SearchParamType::Special));
+    }
+
+    /// `_text`, `_content` and `_filter` are not served under any type,
+    /// `special`, `string` (R4's `_text` and `_content`) and `token` (R4B's
+    /// `_filter`) included, because `validate` refuses them by name first.
+    #[test]
+    fn serves_search_param_refuses_text_content_and_filter_by_name() {
+        for code in ["_text", "_content", "_filter"] {
+            for param_type in every_param_type() {
+                assert!(!serves_param(code, param_type), "{code} as {param_type}");
+            }
+        }
+    }
+
+    /// The hook answers what `validate` does: a query with one parameter,
+    /// with no modifier and a value every gate accepts, is refused iff the
+    /// hook answers `false`, for every type and for the names `validate`
+    /// treats apart. Modifiers are left out: every one is refused, and the
+    /// hook is asked about a parameter without one. A URI parameter passes
+    /// both here though `uri::compile` answers 501 until 6c (#131).
+    #[test]
+    fn serves_search_param_agrees_with_validate() {
+        // A date `validate_date_values` accepts, which is also a token,
+        // URI and string value no gate refuses.
+        let value = "2020-01-01";
+        for param_type in every_param_type() {
+            for code in [
+                "code",
+                "date",
+                "url",
+                "_id",
+                "_lastUpdated",
+                "_tag",
+                "_profile",
+                "_security",
+                "_text",
+                "_content",
+                "_filter",
+                "near",
+            ] {
+                let single = query(vec![param(code, param_type, value)]);
+                assert_eq!(
+                    validate(&single).is_ok(),
+                    serves_param(code, param_type),
+                    "{code} as {param_type}: {:?}",
+                    validate(&single)
+                );
+            }
+        }
+    }
 }
 
 /// Which queries the engine answers so far, and the `_id` sets it reads.
@@ -2324,6 +2482,20 @@ mod node_tests {
                 BackendError::UnsupportedCapability { .. }
             ))
         ));
+    }
+
+    /// The backend overrides `serves_search_param` (the trait's default
+    /// answers `true` for everything): a token parameter is served, and a
+    /// string one, and `_filter` typed token, are not.
+    #[tokio::test]
+    async fn the_backend_answers_serves_search_param_itself() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        assert!(backend.serves_search_param("Observation", "code", SearchParamType::Token));
+        assert!(!backend.serves_search_param("Patient", "name", SearchParamType::String));
+        assert!(!backend.serves_search_param("Patient", "_filter", SearchParamType::Token));
     }
 
     /// `_contained=true|both` is refused when the backend is called

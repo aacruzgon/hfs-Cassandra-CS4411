@@ -119,10 +119,11 @@ pub(crate) struct LoadedResource {
 /// fixed order (walkthrough 5.8, ADR-aacruzgon-0027), most specific first.
 /// The planner takes the lowest across the whole query; ties go by query
 /// order.
-// Outside tests only `DateOnly` is built. The token and URI plans (#130,
-// #131) will return `SystemCode`, `IdentityUri`, `Shared` and `SystemOnly`.
-// `Id` and `LastUpdated` stay unbuilt: they record C5's order, and the
-// planner serves `_id` and `_lastUpdated` itself (`planner::choose`).
+// Outside tests the date and token plans (#130) build `DateOnly`,
+// `SystemCode`, `Shared` and `SystemOnly`. The URI plan (#131) will return
+// `IdentityUri`. `Id` and `LastUpdated` stay unbuilt: they record C5's
+// order, and the planner serves `_id` and `_lastUpdated` itself
+// (`planner::choose`).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Drive {
@@ -747,29 +748,35 @@ mod tests {
 
     #[test]
     fn every_module_stub_refuses_until_its_issue_lands() {
-        let param = SearchParameter {
-            name: "status".to_string(),
-            param_type: SearchParamType::Token,
-            ..Default::default()
-        };
         let ctx = CompileCtx {
             resource_type: "Observation",
             definition: None,
         };
-        for (module, compiled) in [
-            ("token", token::compile(&param, &ctx)),
-            ("uri", uri::compile(&param, &ctx)),
-        ] {
-            assert!(
-                matches!(
-                    compiled,
-                    Err(StorageError::Backend(
-                        BackendError::UnsupportedCapability { .. }
-                    ))
-                ),
-                "{module}::compile should refuse until its issue lands"
-            );
-        }
+        // Token (#130) has landed: it compiles, and `code` alone ranks as
+        // `Shared` (C5).
+        let status = SearchParameter {
+            name: "status".to_string(),
+            param_type: SearchParamType::Token,
+            values: vec![crate::types::SearchValue::eq("final")],
+            ..Default::default()
+        };
+        let plan = token::compile(&status, &ctx).expect("token compiles");
+        assert_eq!((plan.param(), plan.drive()), ("status", Drive::Shared));
+
+        let param = SearchParameter {
+            name: "_profile".to_string(),
+            param_type: SearchParamType::Uri,
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                uri::compile(&param, &ctx),
+                Err(StorageError::Backend(
+                    BackendError::UnsupportedCapability { .. }
+                ))
+            ),
+            "uri::compile should refuse until its issue lands"
+        );
     }
 }
 
@@ -2231,11 +2238,11 @@ mod node_tests {
         );
         let mut refused = SearchQuery::new("Patient");
         refused.offset = Some(20);
-        // A token parameter: served by 6a, so still 501 until it lands.
+        // A URI parameter: served by 6c, so still 501 until it lands.
         let served = SearchQuery::new("Patient").with_parameter(crate::types::SearchParameter {
-            name: "gender".to_string(),
-            param_type: SearchParamType::Token,
-            values: vec![crate::types::SearchValue::eq("female")],
+            name: "_profile".to_string(),
+            param_type: SearchParamType::Uri,
+            values: vec![crate::types::SearchValue::eq("http://example.org/p")],
             ..Default::default()
         });
 
@@ -3808,8 +3815,9 @@ mod node_tests {
 
     /// The planner compiles each parameter through its own module: until a
     /// module lands, its `compile` refuses, so the search answers 501 naming
-    /// that module's issue; `search_count` the same. Date (#132) has landed,
-    /// so its search answers from the date indexes instead.
+    /// that module's issue; `search_count` the same. Date (#132) and token
+    /// (#130) have landed, so their searches answer from their indexes
+    /// instead.
     #[tokio::test]
     async fn each_parameter_type_is_compiled_by_its_module() {
         let Some(backend) = backend().await else {
@@ -3825,14 +3833,10 @@ mod node_tests {
                 ..Default::default()
             })
         };
-        for (query, issue) in [
-            (one("gender", SearchParamType::Token, "female"), "#130"),
-            (one("_tag", SearchParamType::Token, "http://x|y"), "#130"),
-            (
-                one("_profile", SearchParamType::Uri, "http://example.org/p"),
-                "#131",
-            ),
-        ] {
+        for (query, issue) in [(
+            one("_profile", SearchParamType::Uri, "http://example.org/p"),
+            "#131",
+        )] {
             let name = query.parameters[0].name.clone();
             for result in [
                 backend.search(&tenant, &query).await.map(|_| ()),
@@ -3871,5 +3875,32 @@ mod node_tests {
             backend.search_count(&tenant, &query).await.expect("count"),
             1
         );
+
+        // R4 search.html#token: `gender=female` matches the code in any
+        // system; `_tag` with a system nobody carries matches nothing.
+        let female = crate::core::ResourceStorage::create(
+            &backend,
+            &tenant,
+            "Patient",
+            serde_json::json!({ "resourceType": "Patient", "gender": "female" }),
+            crate::backends::cassandra::test_support::test_fhir_version(),
+        )
+        .await
+        .expect("create");
+        for (query, expected) in [
+            (
+                one("gender", SearchParamType::Token, "female"),
+                vec![female.id()],
+            ),
+            (one("_tag", SearchParamType::Token, "http://x|y"), vec![]),
+        ] {
+            let page = backend.search(&tenant, &query).await.expect("token search");
+            let ids: Vec<_> = page.resources.items.iter().map(|r| r.id()).collect();
+            assert_eq!(ids, expected);
+            assert_eq!(
+                backend.search_count(&tenant, &query).await.expect("count"),
+                expected.len() as u64
+            );
+        }
     }
 }

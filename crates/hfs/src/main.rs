@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+mod env_names;
 // The bulk export and submit workers are its only users, and a Cassandra-only
 // build wires neither.
 #[cfg_attr(
@@ -1979,6 +1980,7 @@ async fn init_auth_with_audit(
         audit_exclusion_filter: ExclusionFilter::new(audit_config.exclusions.clone()),
         tenant_url_routing,
         sessions,
+        public_base_url: public_base_url.to_string(),
     });
 
     Ok((auth_config, Some(auth_state)))
@@ -2188,6 +2190,12 @@ async fn main() -> anyhow::Result<()> {
     // backed by the reqlog ring buffer, so it opts into recording. Servers that
     // don't (hts, sof-server, fhirpath-server) leave it off and skip the cost.
     helios_observability::reqlog::enable();
+
+    for warning in env_names::unknown_variable_warnings(
+        std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()),
+    ) {
+        warn!("{warning}");
+    }
 
     if let Some(message) = config.loopback_public_base_warning() {
         warn!(
@@ -3034,9 +3042,13 @@ where
     };
 
     spawn_export_workers(jobs.clone(), data, output.clone(), &cfg);
-    // A tenant purge from the web UI deletes this store's files too (#2279).
+    // A tenant purge from the web UI deletes this store's files too (#2279),
+    // and this store's job rows, which may sit outside the primary.
     #[cfg(feature = "ui")]
-    helios_ui::register_tenant_purge_output(output.clone());
+    {
+        helios_ui::register_tenant_purge_output(output.clone());
+        helios_ui::register_tenant_purge_export_jobs(jobs.clone());
+    }
 
     Ok(Some(helios_rest::BulkExportBundle {
         jobs,
@@ -3499,10 +3511,42 @@ async fn build_bulk_submit(
     // go (HFS_BULK_SUBMIT_TRUSTED_PROVIDERS); empty permits every origin.
     let trusted_providers =
         helios_rest::bulk_submit_oauth::TrustedProviders::parse(&cfg.trusted_providers)
-            .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS is invalid: {e}"))?;
-    if trusted_providers.is_empty() {
+            .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS is invalid: {e}"))?
+            .allowing_private_networks(cfg.allow_private_networks);
+    if !trusted_providers.is_empty() {
+        if cfg.allow_private_networks {
+            tracing::info!(
+                "HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS has no effect: HFS_BULK_SUBMIT_TRUSTED_PROVIDERS already confines $bulk-submit to the listed origins"
+            );
+        }
+    } else if cfg.allow_private_networks {
+        tracing::warn!(
+            "HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS is set: $bulk-submit fetches from any origin a submitter names, loopback, private and link-local addresses included (local development and CI only); list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS instead"
+        );
+    } else {
         tracing::info!(
-            "$bulk-submit fetches from any origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
+            "$bulk-submit fetches from any public origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
+        );
+    }
+    // Which tenants may have HFS present its outbound identity at which
+    // provider (HFS_BULK_SUBMIT_PROVIDER_TENANTS); empty maps none.
+    let provider_tenants =
+        helios_rest::bulk_submit_oauth::ProviderTenants::parse(&cfg.provider_tenants)
+            .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_PROVIDER_TENANTS is invalid: {e}"))?;
+    if cfg.outbound_oauth_configured() {
+        if provider_tenants.is_empty() {
+            tracing::warn!(
+                "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set but HFS_BULK_SUBMIT_PROVIDER_TENANTS maps no Data Provider to a tenant: every $bulk-submit kick-off that names an oauthMetadataUrl is refused with 403 until it does (origin=tenant1|tenant2, comma-separated)"
+            );
+        }
+        if !AuthConfig::from_env().enabled {
+            tracing::warn!(
+                "authentication is disabled and $bulk-submit outbound OAuth is configured: any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity"
+            );
+        }
+    } else if !provider_tenants.is_empty() {
+        tracing::info!(
+            "HFS_BULK_SUBMIT_PROVIDER_TENANTS has no effect: outbound OAuth is not configured (HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY)"
         );
     }
     #[cfg(feature = "ui")]
@@ -3517,6 +3561,7 @@ async fn build_bulk_submit(
                     pem,
                     &cfg.signing_alg,
                     trusted_providers.clone(),
+                    provider_tenants,
                 ) {
                     Some(p) => Some(p),
                     None => anyhow::bail!(
@@ -3543,6 +3588,9 @@ async fn build_bulk_submit(
         .with_read_timeout(std::time::Duration::from_secs(cfg.fetch_read_timeout_secs))
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
+        .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
+            cfg.encrypted_file_fetch_timeout_secs,
+        ))
         .with_trusted_providers(trusted_providers),
     );
 
@@ -3623,6 +3671,7 @@ fn spawn_submit_workers(
     }
     let batch_size = cfg.batch_size;
     let manifest_fetch_timeout = std::time::Duration::from_secs(cfg.manifest_fetch_timeout_secs);
+    let max_attempts = cfg.max_attempts;
     let max_line_bytes = cfg.max_line_bytes;
     // Batches of one file written concurrently; the engine caps it (SQLite
     // keeps one, PostgreSQL half its pool), and the stream driver keeps the
@@ -3708,6 +3757,7 @@ fn spawn_submit_workers(
                     .with_file_concurrency(file_concurrency)
                     .with_batch_size(batch_size)
                     .with_manifest_fetch_timeout(manifest_fetch_timeout)
+                    .with_max_attempts(max_attempts)
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
                     .with_skip_unchanged(skip_unchanged)

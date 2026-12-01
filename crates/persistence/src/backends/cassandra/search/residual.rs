@@ -123,8 +123,10 @@ fn residual_values(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backends::cassandra::test_support::test_extractor;
+    use crate::backends::cassandra::test_support::{test_config, test_extractor, test_registry};
     use crate::search::IndexValue;
+    use crate::search::registry::SearchParameterDefinition;
+    use crate::types::SearchParamType;
     use serde_json::json;
 
     #[test]
@@ -154,6 +156,46 @@ mod tests {
         assert!(
             !named("date").is_empty(),
             "a date residual reads the dates: {values:?}"
+        );
+    }
+
+    /// `index_keys.rs`'s `a_deep_union_extracts_from_a_two_mib_thread`, for
+    /// the residuals: a search with a date parameter or a compartment
+    /// extracts every parameter of each candidate (`needs_values`,
+    /// `C/search.rs`), so a tenant's stored 200-term union on Patient is
+    /// evaluated by `Patient?birthdate=…`. That needs about 6.4 MB in a debug
+    /// build, so run inline it overflows a 2 MiB thread, a tokio worker's
+    /// size, and aborts the test binary (HeliosSoftware/hfs#3025). A release
+    /// build runs it inline, where FHIRPath survives 300 terms at 2 MiB.
+    #[test]
+    fn a_deep_union_extracts_from_a_two_mib_thread() {
+        let registry = test_registry();
+        let expression = vec!["Patient.gender"; 200].join(" | ");
+        registry
+            .write()
+            .register(
+                SearchParameterDefinition::new(
+                    "http://example.org/SearchParameter/deep",
+                    "deep",
+                    SearchParamType::Token,
+                    expression.as_str(),
+                )
+                .with_base(vec!["Patient"]),
+            )
+            .unwrap();
+        let extractor = SearchParameterExtractor::new(registry, test_config().fhir_version);
+        let body = json!({"resourceType": "Patient", "id": "p", "gender": "male"});
+        let values = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || residual_values(&extractor, "Patient", &body))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(
+            values.iter().any(|value| value.param_name == "deep"
+                && matches!(&value.value, IndexValue::Token { code, .. } if code == "male")),
+            "{values:?}"
         );
     }
 

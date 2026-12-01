@@ -793,6 +793,29 @@ mod tests {
         }
     }
 
+    /// `compile` ranks a canonical resource's own `url` above `_profile`,
+    /// so `ValueSet?_profile=P&url=U` drives on `url` whatever the query
+    /// order (C5, walkthrough 5.8, ADR-sara-lahourpour-0003).
+    #[test]
+    fn compile_ranks_a_canonical_url_above_profile() {
+        let url = definition("url", &["ValueSet"], "ValueSet.url");
+        let profile = definition("_profile", &["Resource"], "Resource.meta.profile");
+        let compiled = |name: &str, definition: &SearchParameterDefinition| {
+            compile(
+                &uri(name, &["http://example.org/x"]),
+                &CompileCtx {
+                    resource_type: "ValueSet",
+                    definition: Some(definition),
+                },
+            )
+            .expect("compile")
+            .drive()
+        };
+        assert_eq!(compiled("url", &url), Drive::IdentityUri);
+        assert_eq!(compiled("_profile", &profile), Drive::Shared);
+        assert!(Drive::IdentityUri < Drive::Shared);
+    }
+
     #[test]
     fn values_become_one_partition_each_unescaped_and_mapped_once() {
         let long = format!("http://example.org/{}", "p".repeat(MAX_INDEX_TEXT_BYTES));

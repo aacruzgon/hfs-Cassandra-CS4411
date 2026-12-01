@@ -7,6 +7,7 @@
 //! | --- | --- | --- |
 //! | `create` | `write.rs`, on the shared write engine | real |
 //! | `read`, `count` | `read.rs` | real |
+//! | `count_by_tenant`, `discover_tenants` | `tenant_discovery.rs` | real (row 6.5) |
 //! | `update` | `update.rs`, on the write engine | real (Step 3, L2a) |
 //! | `delete`, `delete_versioned` | `delete.rs`, on the write engine | real (Step 3, L2b) |
 //! | `create_or_update` | `upsert.rs`, on the write engine | real (Step 3, L3), including revive |
@@ -148,6 +149,17 @@ impl ResourceStorage for CassandraBackend {
         resource_type: Option<&str>,
     ) -> StorageResult<u64> {
         self.count_resources(tenant, resource_type).await
+    }
+
+    async fn count_by_tenant(&self) -> StorageResult<Vec<(String, u64)>> {
+        self.count_resources_by_tenant().await
+    }
+
+    async fn discover_tenants(
+        &self,
+        _req: &crate::core::DiscoveryRequest,
+    ) -> StorageResult<crate::core::TenantDiscovery> {
+        self.discover_live_tenants().await
     }
 
     fn bulk_write_concurrency(&self) -> usize {

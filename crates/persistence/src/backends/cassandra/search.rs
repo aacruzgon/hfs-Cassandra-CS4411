@@ -2,8 +2,8 @@
 //! [`CassandraBackend`].
 //!
 //! `search` and `search_count` validate the query (row 6.1), then serve
-//! `_id`, `_lastUpdated`, the unfiltered type search and every parameter
-//! whose module has landed; a parameter whose module has not answers 501.
+//! `_id`, `_lastUpdated`, the unfiltered type search and the date, token
+//! and URI parameters, each through its module.
 //! `supports_search` stays `false` until Step 6's last commit declares
 //! `BasicSearch`, so `/metadata` lists no `search-type` and no search
 //! parameters (roadmap Step 7, ADR-aacruzgon-0085, 0104).

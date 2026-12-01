@@ -575,8 +575,8 @@ jobs:
             HFS_TEST_FHIR_VERSION="$version" "$@" 2>&1 | tee -a "$log"
             local status=${PIPESTATUS[0]}
             if [ "$suite" = rest ] && [ "$status" -eq 0 ] \
-              && ! grep -Eq '^test result: ok\. 3 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log"); then
-              echo "::error title=FHIR versions::$version rest did not run exactly its three tests"
+              && ! grep -Eq '^test result: ok\. 6 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log"); then
+              echo "::error title=FHIR versions::$version rest did not run exactly its six tests"
               status=1
             fi
             if [ "$version" = R6 ] && [ "$suite" = lib ] && [ "$status" -eq 0 ] \
@@ -623,7 +623,8 @@ jobs:
               cargo test -p helios-hfs --no-default-features --features "$HFS_FEATURES" \
                 --test cassandra_milestone_a -- \
                 --exact milestone_a_create_then_read_through_rest step3_crud_through_rest \
-                the_startup_check_matches_the_whole_version --nocapture
+                the_startup_check_matches_the_whole_version step6_search_rejections_through_rest \
+                step6_scope_rows_through_rest step6_tenant_discovery_through_rest --nocapture
           done
           if [ "${#failed[@]}" -gt 0 ]; then
             for run in "${failed[@]}"; do

@@ -972,11 +972,12 @@ jobs:
       # with auth on, against a JWKS the test serves, and tokens it signs with
       # helios-auth's test key. A user/Patient.rs token's _has through
       # Observation is 403, the same token still reads Patient?_id=p1, and no
-      # token is 401. The rows that need token search are ignored until 6a
-      # (#130), and --exact doesn't run them; when 6a lands they move into
-      # this test, so the step stays as it is. In the Milestone A binary built
-      # above, so no new build. It writes three resources under its own test-
-      # tenant, which the post-suite check then covers, as it does Step 3's.
+      # token is 401 (case 3); under p1's patient/ token the focus _has and
+      # the chain through an identifier answer 200 and empty, and a system/
+      # token's focus _has returns p1 (cases 1, 2 and 4, since #162). In the
+      # Milestone A binary built above, so no new build. It writes four
+      # resources under its own test- tenant, which the post-suite check then
+      # covers, as it does Step 3's.
       # Before the readiness test, which stays last (ADR-aacruzgon-0042). It
       # must run exactly once: --exact on a name that matches nothing would
       # pass with 0 tests, so a missing test fails the step. Like the other

@@ -11,8 +11,9 @@ The suites are:
   lib    helios-persistence `--lib -- backends::cassandra`
   tests  helios-persistence `--test cassandra_tests --test backend_capability_contract`
   rest   helios-hfs `--test cassandra_milestone_a`, the Milestone A round trip,
-         the Step 3 CRUD test and the unit test of the startup-line check
-         (`--exact`, so exactly 3 tests)
+         the Step 3 CRUD test, Step 6's rejection, scope-row and tenant
+         discovery tests, and the unit test of the startup-line check
+         (`--exact`, so exactly 6 tests)
 
 For each log this reads:
 
@@ -79,7 +80,7 @@ VARIANT = {
 SUITES = [
     {"id": "lib", "label": "persistence --lib backends::cassandra", "tests": None},
     {"id": "tests", "label": "persistence cassandra_tests + backend_capability_contract", "tests": None},
-    {"id": "rest", "label": "hfs cassandra_milestone_a (round trip + Step 3 CRUD + startup-line check)", "tests": 3},
+    {"id": "rest", "label": "hfs cassandra_milestone_a (round trip + Step 3 CRUD + Step 6 rejections, scope rows, tenant discovery + startup-line check)", "tests": 6},
 ]
 
 

@@ -572,7 +572,9 @@ async fn step3_crud_through_rest() {
 /// refused by the backend's validation, in its order. The served
 /// controls show that a query Cassandra can serve answers 200. Past
 /// validation, a cursor the backend did not mint is 400 (#129), and a search
-/// over the candidate cap is 422 (G27).
+/// over the candidate cap is 422 (G27). Its last rows start their own `hfs`
+/// with the cap at 5: with `_total`, a count past the cap serves the page
+/// without `Bundle.total` (ADR-aacruzgon-0108).
 #[tokio::test]
 async fn step6_search_rejections_through_rest() {
     let _lock;
@@ -947,18 +949,19 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     );
 }
 
-/// ADR-aacruzgon-0108 through a real `hfs`, with the candidate cap set to 5
-/// by `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` (#152) on a tenant of its own
-/// with six `final` Observations, three for p2 and then three for p1. With
+/// ADR-aacruzgon-0108 through a real `hfs`, with the candidate cap set to 5 by
+/// `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` (#152) on a tenant of its own with six
+/// `final` Observations, three for p2 and then three for p1. With
 /// `_total=accurate` or `estimate`, a filtered search whose count passes the
-/// cap gets its page, with `next` and no `Bundle.total`, on every page; so
-/// does p1's compartment, whose page is p1's three, the newest, while its
-/// count reads all six. The unfiltered type search keeps `total=6`, since
-/// its count is never capped. `_count=0`, `_summary=count` and a page that
-/// itself passes the cap stay 422 `processing` (ADR-aacruzgon-0112). A
-/// second `hfs` on the same tenant with the cap at 10 gives each total, so
-/// the missing ones come from the cap. The backend tests are in
-/// `C/search.rs` (`a_total_past_the_cap_serves_the_page_without_it`).
+/// cap gets its page, with `next` and no `Bundle.total`, on every page; so does
+/// p1's compartment, whose page reads only p1's three, the newest, while its
+/// count reads all six. The unfiltered type search keeps `total=6`, since its
+/// count is never capped. `_count=0`, `_summary=count` and a page that itself
+/// passes the cap stay 422 `processing` (ADR-aacruzgon-0112). A second `hfs` on
+/// the same tenant with the cap at 10 gives each total, so the missing ones
+/// come from the cap. The backend tests are in
+/// `crates/persistence/src/backends/cassandra/search.rs`
+/// (`a_total_past_the_cap_serves_the_page_without_it`).
 async fn total_past_the_cap_serves_the_page_through_rest(contact_point: &str) {
     let tenant = unique_tenant("step6-total-cap");
     let cap = |max: &str| vec![("HFS_CASSANDRA_SEARCH_MAX_CANDIDATES", max.to_owned())];

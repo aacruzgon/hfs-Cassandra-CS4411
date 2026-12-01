@@ -1001,6 +1001,28 @@ jobs:
           grep -Eq '^test result: ok\. 1 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log") \
             || { echo "::error title=Step 6 scope test::step6_scope_rows_through_rest did not run exactly once"; exit 1; }
 
+      # Row 6.5: console tenant counts and the admin tenant-registry gate
+      # through the Milestone A binary built above.
+      - name: Row 6.5 tenant discovery through hfs against this node
+        id: step6-tenant-discovery
+        if: ${{ !cancelled() && steps.round-trip.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/ci-report/logs"
+          log="$RUNNER_TEMP/ci-report/logs/step6-tenant-discovery.log"
+          if ! grep -q 'fn step6_tenant_discovery_through_rest' crates/hfs/tests/cassandra_milestone_a.rs; then
+            echo "::error title=Row 6.5 REST test::step6_tenant_discovery_through_rest is not in crates/hfs/tests/cassandra_milestone_a.rs"
+            exit 1
+          fi
+          HFS_TEST_CASSANDRA_URL="127.0.0.1:$CASSANDRA_HOST_PORT" \
+            cargo test -p helios-hfs --no-default-features --features R4,cassandra \
+              --test cassandra_milestone_a -- --exact step6_tenant_discovery_through_rest \
+              --show-output 2>&1 \
+            | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log") \
+            || { echo "::error title=Row 6.5 REST test::step6_tenant_discovery_through_rest did not run exactly once"; exit 1; }
+
       # Roadmap item 2.6: three boots of hfs with the conformance seed, each on
       # a fresh tenant, then a warm boot, against this node. Report only: a
       # seed over the provisional 10 s budget (roadmap section 7) is a
@@ -1252,6 +1274,7 @@ jobs:
           python3 .github/scripts/ci-report.py tests tests-step6-scope "Tests: Step 6 scope rows through hfs" "$logs/step6-scope.log"
           python3 .github/scripts/ci-report.py spec spec-step6-scope \
             "HL7 rows observed through hfs on Cassandra (Step 6 scope rows)" "$logs/step6-scope.log"
+          python3 .github/scripts/ci-report.py tests tests-step6-tenant-discovery "Tests: Row 6.5 tenant discovery through hfs" "$logs/step6-tenant-discovery.log"
           python3 .github/scripts/ci-report.py cas cas "CAS outcome counters" \
             "$logs/persistence-tests.log" "$logs/persistence-lib-tests.log" "$logs/latency-backend.log" \
             "$logs/step3-rest.log"

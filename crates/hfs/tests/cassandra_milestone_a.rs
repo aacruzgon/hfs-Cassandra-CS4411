@@ -122,6 +122,9 @@
 //! and the ones that need token search with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --include-ignored --exact step6_scope_rows_needing_token_search --show-output`
 //!
+//! and the Row 6.5 tenant discovery test alone with:
+//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_tenant_discovery_through_rest --show-output`
+//!
 //! and the boot-time report with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 HFS_TEST_BOOT_REPORT=target/boot-report cargo test -p helios-hfs --features cassandra --test cassandra_milestone_a -- --exact boot_time_report`
 //!
@@ -1289,6 +1292,77 @@ async fn scope_chain_through_identifier_through_rest(rest: &Rest<'_>, tokens: &T
             hfs,
         );
     }
+}
+
+/// Roadmap row 6.5: live tenant counts through the console and the admin
+/// endpoint's tenant-registry gate.
+#[tokio::test]
+async fn step6_tenant_discovery_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+
+    let base = unique_tenant("step6-tenant-discovery");
+    let [data, b, c, short, long] =
+        ["data", "b", "c", "dat", "data-x"].map(|suffix| format!("{base}-{suffix}"));
+    let mut hfs = Hfs::start(&contact_point, &base, false);
+    hfs.wait_until_serving().await;
+    let rest = Rest::new(&hfs);
+
+    for (tenant, id) in [
+        (&data, "p1"),
+        (&data, "p2"),
+        (&data, "p3"),
+        (&b, "p1"),
+        (&c, "p1"),
+    ] {
+        let created = rest
+            .put(
+                &format!("Patient/{id}"),
+                &patient(id, "Tenant discovery"),
+                &[("X-Tenant-ID", tenant)],
+            )
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{tenant}/{id}: {}",
+            created.body
+        );
+    }
+    let deleted = rest.delete("Patient/p1", &[("X-Tenant-ID", &c)]).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+
+    let console = rest.get("console/metrics/tenants").await;
+    assert_eq!(console.status, StatusCode::OK, "{}", console.body);
+    assert!(console.body.get("resources_evidence").is_none());
+    let rows = console.body["tenants"].as_array().expect("tenant rows");
+    let resources_for = |id: &str| {
+        let mut matching = rows.iter().filter(|row| row["tenant"].as_str() == Some(id));
+        let row = matching.next();
+        assert!(matching.next().is_none(), "duplicate rows for tenant {id}");
+        row.map(|row| row["resources"].as_u64().expect("a live resource count"))
+    };
+    assert_eq!(resources_for(&data), Some(3), "tenant {data}");
+    assert_eq!(resources_for(&b), Some(1), "tenant {b}");
+    assert!(matches!(resources_for(&c), None | Some(0)), "tenant {c}");
+    assert_eq!(resources_for(&short), None, "look-alike tenant {short}");
+    assert_eq!(resources_for(&long), None, "look-alike tenant {long}");
+
+    let admin = rest.get("admin/tenants").await;
+    assert_eq!(admin.status, StatusCode::NOT_IMPLEMENTED, "{}", admin.body);
+    assert_eq!(admin.issue(), "not-supported", "{}", admin.body);
 }
 
 /// The ids of a searchset's entries other than `include` and `outcome`

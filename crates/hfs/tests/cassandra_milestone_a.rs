@@ -593,6 +593,9 @@ async fn step6_search_rejections_through_rest() {
     hfs.wait_until_serving().await;
     let rest = Rest::new(&hfs);
     search_rejections_through_rest(&rest).await;
+    drop(rest);
+    drop(hfs);
+    total_past_the_cap_serves_the_page_through_rest(&contact_point).await;
 }
 
 /// The rows of [`step6_search_rejections_through_rest`]: `(row, path,
@@ -940,6 +943,191 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
         too_many.body["issue"][0]["details"]["text"]
             .as_str()
             .unwrap_or("-"),
+        hfs,
+    );
+}
+
+/// ADR-aacruzgon-0108 through a real `hfs`, with the candidate cap set to 5
+/// by `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` (#152) on a tenant of its own
+/// with six `final` Observations, three for p2 and then three for p1. With
+/// `_total=accurate` or `estimate`, a filtered search whose count passes the
+/// cap gets its page, with `next` and no `Bundle.total`, on every page; so
+/// does p1's compartment, whose page is p1's three, the newest, while its
+/// count reads all six. The unfiltered type search keeps `total=6`, since
+/// its count is never capped. `_count=0`, `_summary=count` and a page that
+/// itself passes the cap stay 422 `processing` (ADR-aacruzgon-0112). A
+/// second `hfs` on the same tenant with the cap at 10 gives each total, so
+/// the missing ones come from the cap. The backend tests are in
+/// `C/search.rs` (`a_total_past_the_cap_serves_the_page_without_it`).
+async fn total_past_the_cap_serves_the_page_through_rest(contact_point: &str) {
+    let tenant = unique_tenant("step6-total-cap");
+    let cap = |max: &str| vec![("HFS_CASSANDRA_SEARCH_MAX_CANDIDATES", max.to_owned())];
+
+    let mut capped = Hfs::start_with(contact_point, &tenant, false, &cap("5"));
+    capped.wait_until_serving().await;
+    let rest = Rest::new(&capped);
+    let hfs = rest.hfs;
+    // p1's ids sort after p2's, so p1's three are the newest even if two
+    // writes share a millisecond (the order is `(last_updated, id)`, newest
+    // first).
+    let mut seeds = vec![
+        (
+            "Patient/p1".to_owned(),
+            json!({"resourceType": "Patient", "id": "p1"}),
+        ),
+        (
+            "Patient/p2".to_owned(),
+            json!({"resourceType": "Patient", "id": "p2"}),
+        ),
+    ];
+    for (patient, prefix) in [("p2", "cap-a"), ("p1", "cap-b")] {
+        for n in 1..=3 {
+            let id = format!("{prefix}{n}");
+            seeds.push((
+                format!("Observation/{id}"),
+                json!({"resourceType": "Observation", "id": id, "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "CAP-1"}]},
+                    "subject": {"reference": format!("Patient/{patient}")}}),
+            ));
+        }
+    }
+    for (path, body) in &seeds {
+        let answer = rest.put(path, body, &[]).await;
+        spec(
+            &format!("S6.1-total-seed-{}", path.replace('/', "-")),
+            true,
+            answer.status.is_success(),
+            hfs,
+        );
+    }
+
+    let total = |answer: &Answer| {
+        answer.body["total"]
+            .as_u64()
+            .map_or_else(|| "-".to_owned(), |total| total.to_string())
+    };
+    let entries = |answer: &Answer| {
+        answer.body["entry"]
+            .as_array()
+            .map_or(0, |entries| entries.len())
+    };
+    let next = |answer: &Answer| {
+        answer.body["link"]
+            .as_array()
+            .and_then(|links| links.iter().find(|link| link["relation"] == "next"))
+            .and_then(|link| link["url"].as_str())
+            .map(str::to_owned)
+    };
+
+    // The filtered search: the page and `next`, with no total, on both pages.
+    for mode in ["accurate", "estimate"] {
+        let row = format!("S6.1-total-{mode}-past-the-cap");
+        let page = rest
+            .get(&format!("Observation?status=final&_total={mode}&_count=2"))
+            .await;
+        spec(&row, 200, page.code(), hfs);
+        spec(
+            &format!("{row}-searchset"),
+            "Bundle searchset",
+            searchset(&page),
+            hfs,
+        );
+        spec(&format!("{row}-entries"), 2, entries(&page), hfs);
+        spec(&format!("{row}-total"), "-", total(&page), hfs);
+        let next_url = next(&page);
+        spec(&format!("{row}-next"), true, next_url.is_some(), hfs);
+        let second = rest
+            .send(rest.client.get(next_url.unwrap_or_default()))
+            .await;
+        spec(&format!("{row}-page-2"), 200, second.code(), hfs);
+        spec(&format!("{row}-page-2-entries"), 2, entries(&second), hfs);
+        spec(&format!("{row}-page-2-total"), "-", total(&second), hfs);
+    }
+    // The unfiltered type search's count is never capped.
+    let unfiltered = rest.get("Observation?_total=accurate&_count=2").await;
+    spec("S6.1-total-unfiltered", 200, unfiltered.code(), hfs);
+    spec("S6.1-total-unfiltered-total", 6, total(&unfiltered), hfs);
+    // p1's compartment: its page, the newest three, fits; its count does not.
+    let compartment = rest
+        .get("Patient/p1/Observation?_total=accurate&_count=2")
+        .await;
+    spec(
+        "S6.1-total-compartment-past-the-cap",
+        200,
+        compartment.code(),
+        hfs,
+    );
+    spec(
+        "S6.1-total-compartment-past-the-cap-ids",
+        "cap-b2,cap-b3",
+        entry_ids(&compartment),
+        hfs,
+    );
+    spec(
+        "S6.1-total-compartment-past-the-cap-total",
+        "-",
+        total(&compartment),
+        hfs,
+    );
+    // Where the count is the answer, or the page itself passes the cap: 422.
+    for (row, path) in [
+        (
+            "S6.1-total-count-zero-past-the-cap",
+            "Observation?status=final&_total=accurate&_count=0",
+        ),
+        (
+            "S6.1-total-summary-count-past-the-cap",
+            "Observation?status=final&_total=accurate&_summary=count",
+        ),
+        (
+            "S6.1-total-page-past-the-cap",
+            "Observation?status=final&_count=6",
+        ),
+    ] {
+        let refused = rest.get(path).await;
+        spec(row, 422, refused.code(), hfs);
+        spec(&format!("{row}-issue"), "processing", refused.issue(), hfs);
+    }
+    drop(rest);
+    drop(capped);
+
+    // The control: the same tenant with the cap at 10.
+    let mut wide = Hfs::start_with(contact_point, &tenant, false, &cap("10"));
+    wide.wait_until_serving().await;
+    let rest = Rest::new(&wide);
+    let hfs = rest.hfs;
+    for (row, path, expected) in [
+        (
+            "S6.1-total-under-the-cap",
+            "Observation?status=final&_total=accurate&_count=2",
+            "6",
+        ),
+        (
+            "S6.1-total-compartment-under-the-cap",
+            "Patient/p1/Observation?_total=accurate&_count=2",
+            "3",
+        ),
+        (
+            "S6.1-total-count-zero-under-the-cap",
+            "Observation?status=final&_total=accurate&_count=0",
+            "6",
+        ),
+        (
+            "S6.1-total-summary-count-under-the-cap",
+            "Observation?status=final&_total=accurate&_summary=count",
+            "6",
+        ),
+    ] {
+        let answer = rest.get(path).await;
+        spec(row, 200, answer.code(), hfs);
+        spec(&format!("{row}-total"), expected, total(&answer), hfs);
+    }
+    let page = rest.get("Observation?status=final&_count=6").await;
+    spec("S6.1-total-page-under-the-cap", 200, page.code(), hfs);
+    spec(
+        "S6.1-total-page-under-the-cap-entries",
+        6,
+        entries(&page),
         hfs,
     );
 }

@@ -1675,6 +1675,11 @@ impl<'a> Rest<'a> {
         self.send(self.client.get(self.url(path))).await
     }
 
+    /// `GET` of a whole URL, such as a bundle's `next` link.
+    async fn get_url(&self, url: &str) -> Answer {
+        self.send(self.client.get(url)).await
+    }
+
     /// [`Rest::get`] with `token` as the bearer.
     async fn get_as(&self, token: &str, path: &str) -> Answer {
         self.send(self.client.get(self.url(path)).bearer_auth(token))
@@ -2665,16 +2670,36 @@ fn search_statement_rows(statement: &Value, hfs: &Hfs) {
 /// Patient `$everything`, which `/metadata` lists once the storage searches
 /// (`capabilities.rs`, `build_resource_capability`; roadmap Step 7, "`$everything` is
 /// listed only when the storage searches"). It is composed in REST over a
-/// `read` of the Patient and a per-type `search` with the Patient
-/// compartment, which Cassandra serves as a residual filter
-/// (ADR-aacruzgon-0026). Two Patients, each with one Observation whose
-/// `subject` is that Patient, are written under this test's tenant: the
-/// first Patient's `$everything` is a searchset of that Patient and its
-/// Observation only ("The server SHOULD return at least all resources that it
-/// has that are in the patient compartment for the identified patient(s)",
-/// https://hl7.org/fhir/R4/patient-operation-everything.html, the same in
-/// R4B and R5; "The response is a bundle of type \"searchset\""). The other
-/// Patient's Observation is the control, and an unknown Patient is 404.
+/// `read` of the Patient, a per-type `search` with the Patient compartment,
+/// which Cassandra serves as a residual filter (ADR-aacruzgon-0026), and a
+/// `read` of each resource the matches reference outside the compartment.
+///
+/// The rows are those of upstream's `crates/rest/tests/patient_everything.rs`
+/// (`instance_level_returns_patient_members_and_supporting_resources`,
+/// `paging_walks_to_exhaustion_without_gaps_or_duplicates`, over the seed of
+/// `crates/rest/tests/common/everything.rs`), on fresh ids and only with
+/// Patient, Observation, Practitioner and Organization, which R4 to R6 all
+/// define. p1 has a `managingOrganization` and two Observations whose
+/// `performer` is a Practitioner; p2 has one Observation; one Organization is
+/// referenced by nothing. p1's `$everything` is 200, a searchset whose first
+/// `match` is p1, whose matches are p1 and its Observations, and whose
+/// `include` entries are the Practitioner and the referenced Organization;
+/// p2, p2's Observation and the other Organization are absent; `total` is the
+/// number of matches; and `?_count=1`, walked through each `next` link, gives
+/// the same matches and includes, each once. An unknown Patient is 404.
+///
+/// The spec: "The response is a bundle of type "searchset"", "At a minimum,
+/// the patient resource(s) itself is returned, along with any other resources
+/// that the server has that are related to the patient(s), and that are
+/// available for the given user", and "The server SHOULD return at least all
+/// resources that it has that are in the patient compartment for the
+/// identified patient(s), and any resource referenced from those, including
+/// binaries and attachments"
+/// (https://hl7.org/fhir/R4/patient-operation-everything.html, the same in
+/// R4B and R5), and "Paging through the results is done the same as for
+/// Searching, using the _count parameter, and Bundle links". That page says
+/// nothing of `Bundle.total`: its row follows upstream's handler, which
+/// gives the exact match count on an unpaged answer.
 async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
     let hfs = rest.hfs;
     let metadata = rest.get("metadata").await;
@@ -2684,29 +2709,42 @@ async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
         .and_then(|patient| patient["operation"].as_array())
         .is_some_and(|operations| operations.iter().any(|o| o["name"] == "everything"));
     spec("PE-1:everything-listed", true, listed, hfs);
-    let (mine, other) = (format!("pe-a-{suffix}"), format!("pe-b-{suffix}"));
-    for patient_id in [&mine, &other] {
-        let written = rest
-            .put(
-                &format!("Patient/{patient_id}"),
-                &patient(patient_id, "Everything"),
-                &[],
-            )
-            .await;
-        spec("PE-1:seed-patient", 201, written.code(), hfs);
-        let observation = format!("{patient_id}-obs");
-        let written = rest
-            .put(
-                &format!("Observation/{observation}"),
-                &json!({"resourceType": "Observation", "id": observation, "status": "final",
-                    "code": {"text": "everything"},
-                    "subject": {"reference": format!("Patient/{patient_id}")}}),
-                &[],
-            )
-            .await;
-        spec("PE-1:seed-observation", 201, written.code(), hfs);
+
+    let (p1, p2) = (format!("pe-a-{suffix}"), format!("pe-b-{suffix}"));
+    let (org, other_org, dr) = (
+        format!("pe-org-{suffix}"),
+        format!("pe-org-x-{suffix}"),
+        format!("pe-dr-{suffix}"),
+    );
+    let observation = |id: &str, patient: &str| {
+        json!({"resourceType": "Observation", "id": id, "status": "final",
+            "code": {"text": "everything"},
+            "subject": {"reference": format!("Patient/{patient}")},
+            "performer": [{"reference": format!("Practitioner/{dr}")}]})
+    };
+    let seeds = [
+        json!({"resourceType": "Organization", "id": org, "name": "Everything"}),
+        json!({"resourceType": "Organization", "id": other_org, "name": "Nobody's"}),
+        json!({"resourceType": "Practitioner", "id": dr, "name": [{"family": "Who"}]}),
+        json!({"resourceType": "Patient", "id": p1,
+            "managingOrganization": {"reference": format!("Organization/{org}")}}),
+        json!({"resourceType": "Patient", "id": p2}),
+        observation(&format!("{p1}-o1"), &p1),
+        observation(&format!("{p1}-o2"), &p1),
+        observation(&format!("{p2}-o1"), &p2),
+    ];
+    let mut not_written = Vec::new();
+    for seed in &seeds {
+        let path = format!("{}/{}", text(&seed["resourceType"]), text(&seed["id"]));
+        let answer = rest.put(&path, seed, &[]).await;
+        if answer.code() != 201 {
+            not_written.push(format!("{path}: {}", answer.code()));
+        }
     }
-    let everything = rest.get(&format!("Patient/{mine}/$everything")).await;
+    spec("PE-1:seed", "[]", format!("{not_written:?}"), hfs);
+
+    let path = format!("Patient/{p1}/$everything");
+    let everything = rest.get(&path).await;
     spec("PE-1:everything", 200, everything.code(), hfs);
     spec(
         "PE-1:everything-searchset",
@@ -2714,16 +2752,123 @@ async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
         searchset(&everything),
         hfs,
     );
+    let matches = entries_in_mode(&everything.body, "match");
     spec(
-        "PE-1:everything-compartment",
-        format!("{mine},{mine}-obs"),
-        entry_ids(&everything),
+        "PE-1:everything-patient-first",
+        format!("Patient/{p1}"),
+        matches.first().map_or("-", String::as_str),
         hfs,
     );
+    let sorted = |mut list: Vec<String>| {
+        list.sort_unstable();
+        list.join(",")
+    };
+    let expected_matches = sorted(vec![
+        format!("Observation/{p1}-o1"),
+        format!("Observation/{p1}-o2"),
+        format!("Patient/{p1}"),
+    ]);
+    spec(
+        "PE-1:everything-matches",
+        &expected_matches,
+        sorted(matches.clone()),
+        hfs,
+    );
+    let includes = entries_in_mode(&everything.body, "include");
+    let expected_includes = sorted(vec![
+        format!("Organization/{org}"),
+        format!("Practitioner/{dr}"),
+    ]);
+    spec(
+        "PE-1:everything-includes",
+        &expected_includes,
+        sorted(includes.clone()),
+        hfs,
+    );
+    let strangers: Vec<&String> = matches
+        .iter()
+        .chain(&includes)
+        .filter(|entry| entry.contains(&p2) || entry.ends_with(&other_org))
+        .collect();
+    spec(
+        "PE-1:everything-no-other-patient-or-unreferenced",
+        "[]",
+        format!("{strangers:?}"),
+        hfs,
+    );
+    spec(
+        "PE-1:everything-total",
+        matches.len(),
+        text(&everything.body["total"]),
+        hfs,
+    );
+
+    // `?_count=1`, walked through each `next` link: the same matches and
+    // includes, each match once.
+    let mut url = rest.url(&format!("{path}?_count=1"));
+    let (mut paged_matches, mut paged_includes, mut pages) = (Vec::new(), Vec::new(), 0);
+    loop {
+        let page = rest.get_url(&url).await;
+        pages += 1;
+        if page.code() != 200 || pages > 20 {
+            paged_matches.push(format!("page {pages}: {}", page.code()));
+            break;
+        }
+        paged_matches.extend(entries_in_mode(&page.body, "match"));
+        paged_includes.extend(entries_in_mode(&page.body, "include"));
+        match next_link(&page.body) {
+            Some(next) => url = next,
+            None => break,
+        }
+    }
+    println!("everything-paged: {pages} pages at _count=1");
+    spec(
+        "PE-1:everything-paged-matches",
+        &expected_matches,
+        sorted(paged_matches),
+        hfs,
+    );
+    paged_includes.sort_unstable();
+    paged_includes.dedup();
+    spec(
+        "PE-1:everything-paged-includes",
+        &expected_includes,
+        paged_includes.join(","),
+        hfs,
+    );
+
     let unknown = rest
         .get(&format!("Patient/pe-none-{suffix}/$everything"))
         .await;
     spec("PE-1:everything-unknown-patient", 404, unknown.code(), hfs);
+}
+
+/// The `Type/id` of each entry of `bundle` whose `search.mode` is `mode`, in
+/// bundle order.
+fn entries_in_mode(bundle: &Value, mode: &str) -> Vec<String> {
+    bundle["entry"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["search"]["mode"] == mode)
+        .map(|entry| {
+            format!(
+                "{}/{}",
+                text(&entry["resource"]["resourceType"]),
+                text(&entry["resource"]["id"])
+            )
+        })
+        .collect()
+}
+
+/// A bundle's `next` link, if it has one.
+fn next_link(bundle: &Value) -> Option<String> {
+    bundle["link"]
+        .as_array()?
+        .iter()
+        .find(|link| link["relation"] == "next")?["url"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// The fewest searches [`listed_searches_through_rest`] must have run, so a

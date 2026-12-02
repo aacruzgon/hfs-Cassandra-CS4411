@@ -2380,9 +2380,11 @@ async fn batch_if_match_through_rest(rest: &Rest<'_>, suffix: &str) {
 /// lists `search-type`. Each `searchParam` is token, date or uri, besides
 /// `_list` (`special`) and, from R5, `_in` (`reference`): REST resolves both
 /// into an `_id` filter before the backend runs, so `build_search_params`
-/// asks about them as `_id` of type token. `_text`, `_content` and `_filter`
-/// are never listed, though R4 types the first two `string` and R4B's bundle
-/// types `_filter` `token`, since `search()` refuses them by name (501). No
+/// asks about them as `_id` of type token. `_text` and `_content` are never
+/// listed, though R4 types them `string`, since `search()` refuses them by
+/// name (501). `_filter` is not checked: `/metadata` never lists a registry
+/// code starting with `_` on any backend (`capabilities.rs:664`), and
+/// `_filter` is not one of the common parameters, so a row could not fail. No
 /// type lists `searchInclude` or `searchRevInclude`: each `Type:code` is
 /// dropped when its reference parameter is not served (roadmap Step 7, task
 /// 2), and Cassandra serves no reference parameter. No `searchParam` carries
@@ -2559,7 +2561,9 @@ fn search_statement_rows(statement: &Value, hfs: &Hfs) {
         hfs,
     );
     // Every listed parameter's `name:type` that is neither token, date nor
-    // uri, nor `_list`, nor `_in` from R5, once each across the types.
+    // uri, nor `_list`, nor `_in` from R5, once each across the types. On R5
+    // and R6 `_profile` stays `uri`: the spec bundles type it `reference`,
+    // but the registry's embedded fallback wins (roadmap Step 6, 6c URI).
     let unserved: Vec<String> = types
         .iter()
         .flat_map(params)
@@ -2581,13 +2585,15 @@ fn search_statement_rows(statement: &Value, hfs: &Hfs) {
     let refused_by_name: Vec<String> = types
         .iter()
         .flat_map(params)
-        .filter(|(name, _)| matches!(name.as_str(), "_text" | "_content" | "_filter"))
+        // `_filter` is left out: `/metadata` never lists a `_` registry code
+        // (`capabilities.rs:664`) and it is not a common parameter.
+        .filter(|(name, _)| matches!(name.as_str(), "_text" | "_content"))
         .map(|(name, _)| name)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
     spec(
-        "CS-4:no-text-content-filter",
+        "CS-4:no-text-or-content",
         "[]",
         format!("{refused_by_name:?}"),
         hfs,

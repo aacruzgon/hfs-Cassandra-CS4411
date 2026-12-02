@@ -942,7 +942,9 @@ jobs:
       # issue code through the real hfs binary on this node, with the served
       # controls, the unknown-parameter and Prefer cases, and the 422 over the
       # candidate cap. In the Milestone A binary built above, so no new build.
-      # It writes nothing, so the post-suite check is unaffected. Before the
+      # It writes two Patients and six Observations under its own test-
+      # tenant (the _total rows past the cap), which the post-suite check then
+      # covers, as it does Step 3's. Before the
       # readiness test, which stays last (ADR-aacruzgon-0042). It prints one
       # [spec row=… expected=… got=…] line per check. It must run exactly
       # once: --exact on a name that matches nothing would pass with 0 tests,

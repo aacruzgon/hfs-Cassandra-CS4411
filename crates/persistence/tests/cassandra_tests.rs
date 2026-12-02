@@ -95,6 +95,12 @@ mod search_coverage_rows;
 #[path = "cassandra/search_token.rs"]
 mod search_token;
 
+/// 6c (#131): `coverage.md` section 4's URI rows, the URI half of
+/// `meta_params_suite.rs`, `_profile` as a `uri` on every version, and their
+/// parity test.
+#[path = "cassandra/search_uri.rs"]
+mod search_uri;
+
 /// Roadmap row 6.5: grouped tenant counts and live-resource discovery.
 #[path = "cassandra/tenant_discovery.rs"]
 mod tenant_discovery;

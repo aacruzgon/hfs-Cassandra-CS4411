@@ -22,8 +22,10 @@
 //! - **The positive controls are split.** Upstream waits until every control
 //!   matches before it trusts a rejection. Here `_id=ev-zzz` runs at once (the
 //!   framework serves it). The token and URI controls are their own test,
-//!   `#[ignore]`d until URI search (6c, #131) answers; its token controls
-//!   already match (6a, #130). A rejection here means the value, either way:
+//!   which runs since URI search (6c, #131) answers; its token controls
+//!   match since 6a (#130). On R5 and R6 its `url` control finds nothing
+//!   until #158 (upstream HeliosSoftware/hfs#3390) is fixed, and pins that.
+//!   A rejection here means the value, either way:
 //!   `EmptyValue` and `InvalidDateValue` come from the gate, before any
 //!   module is reached.
 //!   Upstream's modifier controls (`gender:not`, `url:below` and the string
@@ -315,8 +317,13 @@ async fn cassandra_empty_token_date_and_uri_values_are_rejected() {
 
 /// Upstream's token and URI positive controls: a value that is there is
 /// found, so a rejection above is the value's.
+///
+/// On R5 and R6 the `url` control finds nothing: the shared registry
+/// refuses `CanonicalResource-url` at load, so `ValueSet.url` is never
+/// indexed (#158, upstream HeliosSoftware/hfs#3390). The row pins that, so
+/// it fails once that is fixed; then it expects `ev-vs-one` on every version
+/// again.
 #[tokio::test]
-#[ignore = "URI search answers 501 until 6c (#131); the token controls pass since 6a (#130)"]
 async fn cassandra_token_and_uri_controls_match() {
     use SearchParamType::{Token, Uri};
 
@@ -325,6 +332,10 @@ async fn cassandra_token_and_uri_controls_match() {
     };
     let tenant = unique_tenant("empty-controls");
     seed(&backend, &tenant).await;
+    let vs_one: &[&str] = match test_fhir_version().as_str() {
+        "R5" | "R6" => &[],
+        _ => &["ev-vs-one"],
+    };
     let controls: Vec<(&str, SearchQuery, &[&str])> = vec![
         (
             "gender=female",
@@ -339,7 +350,7 @@ async fn cassandra_token_and_uri_controls_match() {
         (
             "url=http://example.org/vs/one",
             direct("ValueSet", "url", Uri, None, &["http://example.org/vs/one"]),
-            &["ev-vs-one"],
+            vs_one,
         ),
     ];
     let mut report = Report::default();

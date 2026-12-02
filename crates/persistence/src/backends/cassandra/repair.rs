@@ -116,6 +116,7 @@
 #![allow(dead_code)] // Until `StaleIndexRow::key` and `version_id`, `Admitted.rows`, `repair_index` and `run_is_send` are used (RV6).
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::time::Duration;
@@ -146,6 +147,10 @@ pub(crate) const REPAIR_CONCURRENCY: usize = 4;
 pub(crate) const MAX_FULL_REPAIR_KEYS: usize = 64;
 /// Tries of each batch of a repair (IW17, RV7).
 const REPAIR_TRIES: u32 = 1;
+/// Up to this many rows, a resource's queued rows plus a repeat call's, `queue` scans
+/// for a row already queued: cheaper than a set, which clones and hashes every row.
+/// Past it, the resource keeps a set, so the check stays linear (ADR-sam-michaels-0009).
+const QUEUE_SCAN_ROWS: usize = 16;
 
 /// Versions below R1 whose `last_updated` a full repair reads, to delete the
 /// `resources_by_type` row each may have left (ADR-aacruzgon-0096): a chosen
@@ -167,7 +172,7 @@ const SELECT_OLDER_VERSION_TIMES: &str = "SELECT version_id, last_updated FROM r
 static RESOURCES_BY_TYPE: IndexKey = IndexKey::ResourcesByType;
 
 /// One index row a search found and the tag check hid.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct StaleIndexRow {
     key: IndexKey,
     /// The row's `last_updated` clustering column; `None` in the two date tables (IW7).
@@ -529,6 +534,8 @@ struct QueuedRepair {
     id: String,
     row: Option<ResourceRow>,
     stale: Vec<StaleIndexRow>,
+    /// Built from `stale` once a repeat call passes [`QUEUE_SCAN_ROWS`], so `queue` skips an already queued row without a scan.
+    seen: Option<HashSet<StaleIndexRow>>,
 }
 
 impl QueuedRepair {
@@ -565,8 +572,19 @@ impl RepairContext {
         {
             Entry::Occupied(at) => {
                 let queued = &mut self.queued[*at.get()];
+                if queued.seen.is_none() && queued.stale.len() + stale.len() <= QUEUE_SCAN_ROWS {
+                    for s in stale {
+                        if !queued.stale.contains(&s) {
+                            queued.stale.push(s);
+                        }
+                    }
+                    return;
+                }
+                let seen = queued
+                    .seen
+                    .get_or_insert_with(|| queued.stale.iter().cloned().collect());
                 for s in stale {
-                    if !queued.stale.contains(&s) {
+                    if seen.insert(s.clone()) {
                         queued.stale.push(s);
                     }
                 }
@@ -578,6 +596,7 @@ impl RepairContext {
                     id: id.to_string(),
                     row,
                     stale,
+                    seen: None,
                 });
             }
         }
@@ -1499,6 +1518,90 @@ mod tests {
         assert_eq!(context.queued[0].row.as_ref().unwrap().version_id, 2);
         assert_eq!(context.queued[0].stale, vec![s1, s3]);
         assert_eq!(context.undecodable_rows, 1);
+    }
+
+    #[test]
+    fn queue_keeps_a_first_calls_duplicates_and_skips_them_on_a_repeat_call() {
+        let (s1, s2, s3) = (
+            s(token("t", "a"), Some(lu(1)), 1),
+            s(token("t", "b"), Some(lu(1)), 1),
+            s(token("t", "c"), Some(lu(1)), 1),
+        );
+        let mut context = RepairContext::new("test-repair-queue-dups");
+        context.queue(
+            "Patient",
+            "a",
+            None,
+            vec![s1.clone(), s1.clone(), s2.clone()],
+        );
+        assert_eq!(
+            context.queued[0].stale,
+            vec![s1.clone(), s1.clone(), s2.clone()]
+        );
+        context.queue(
+            "Patient",
+            "a",
+            None,
+            vec![s2.clone(), s3.clone(), s1.clone(), s3.clone()],
+        );
+        assert_eq!(
+            context.queued[0].stale,
+            vec![s1.clone(), s1.clone(), s2.clone(), s3.clone()]
+        );
+        // Past QUEUE_SCAN_ROWS the set is built from those four rows, the duplicate included.
+        let mut more = vec![s1.clone(), s3.clone()];
+        more.extend(numbered_rows(0..20));
+        context.queue("Patient", "a", None, more);
+        assert!(context.queued[0].seen.is_some());
+        let mut expected = vec![s1.clone(), s1, s2, s3];
+        expected.extend(numbered_rows(0..20));
+        assert_eq!(context.queued[0].stale, expected);
+    }
+
+    /// Distinct token rows, one per number.
+    fn numbered_rows(numbers: impl Iterator<Item = usize>) -> Vec<StaleIndexRow> {
+        numbers
+            .map(|i| s(token("t", &format!("v{i}")), Some(lu(1)), 1))
+            .collect()
+    }
+
+    #[test]
+    fn queue_dedupes_many_rows_across_repeat_calls_in_order() {
+        let mut context = RepairContext::new("test-repair-queue-many");
+        context.queue(
+            "Patient",
+            "a",
+            Some(r1(2, lu(2), &[])),
+            numbered_rows(0..300),
+        );
+        context.queue(
+            "Patient",
+            "a",
+            Some(r1(3, lu(3), &[])),
+            numbered_rows((150..300).rev().chain(300..450)),
+        );
+        context.queue("Patient", "a", None, numbered_rows(0..450));
+        assert_eq!(context.queued.len(), 1);
+        assert_eq!(context.queued[0].stale.len(), 450);
+        assert_eq!(context.queued[0].stale, numbered_rows(0..450));
+        assert_eq!(context.queued[0].row.as_ref().unwrap().version_id, 2);
+    }
+
+    #[test]
+    fn queue_scans_up_to_queue_scan_rows_then_keeps_a_set_with_the_rows_scanned_in() {
+        let mut context = RepairContext::new("test-repair-queue-threshold");
+        context.queue("Patient", "a", None, numbered_rows(0..6));
+        // 6 queued plus 6 new: within QUEUE_SCAN_ROWS, so a scan appends 6..10.
+        context.queue("Patient", "a", None, numbered_rows(4..10));
+        assert!(context.queued[0].seen.is_none());
+        assert_eq!(context.queued[0].stale, numbered_rows(0..10));
+        // 10 queued plus 12 new: past it, so the set is built from 0..10.
+        context.queue("Patient", "a", None, numbered_rows(8..20));
+        assert!(context.queued[0].seen.is_some());
+        assert_eq!(context.queued[0].stale, numbered_rows(0..20));
+        // Every row again, including those the scan appended: nothing new.
+        context.queue("Patient", "a", None, numbered_rows(0..20));
+        assert_eq!(context.queued[0].stale, numbered_rows(0..20));
     }
 
     #[test]
@@ -2752,6 +2855,7 @@ mod tests {
             id: id.to_string(),
             row,
             stale,
+            seen: None,
         }
     }
 

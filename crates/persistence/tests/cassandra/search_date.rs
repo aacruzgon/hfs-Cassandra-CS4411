@@ -43,7 +43,6 @@ r4_date_test!(
     date_precision_suite::sub_day_precision_and_validation
 );
 r4_date_test!(
-    #[ignore = "requires Cassandra token search (#130) for the status control"]
     date_parity_stored_minutes,
     date_minute_index_suite::minute_precision_stored_values_are_indexed
 );
@@ -51,7 +50,6 @@ r4_date_test!(date_parity_periods, period_cases::date_period_prefixes);
 
 // The date plan's instant regression in date.rs runs in the node job.
 r4_date_test!(
-    #[ignore = "requires Cassandra token search (#130) for the status control"]
     date_parity_instants,
     date_instant_suite::instant_targets_are_points
 );

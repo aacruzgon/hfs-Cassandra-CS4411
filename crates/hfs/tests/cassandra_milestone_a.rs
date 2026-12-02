@@ -49,13 +49,14 @@
 //! `helios-auth`'s test key ([SMART v2 scopes]). With a `user/Patient.rs`
 //! token, a `_has` through Observation is 403 `forbidden` before any search
 //! reaches the backend, while the same token still reads `Patient?_id=p1`; a
-//! request without a token is 401. `step6_scope_rows_needing_token_search` is
-//! ignored until token search (6a, #130): under p1's `patient/*.rs` token, a
+//! request without a token is 401. Under p1's `patient/*.rs` token, a
 //! `_has` through an Observation that names p1 only as its `focus` (so it is
 //! not in p1's compartment, [R4 Patient compartment]) is 200 and empty, the
 //! `system/*.cruds` caller gets p1, and a chain through an identifier p2 has
-//! answers the same as one no Patient has, 200 and empty. Both write `p1`,
-//! `p2` and `o-leak` under their own tenant, with the system token.
+//! answers the same as one no Patient has, 200 and empty. It writes `p1`,
+//! `p2`, `o-leak` and `o-perf` under its own tenant, with the system token;
+//! `o-perf` (subject p2, performer p1) is in p1's compartment, so case 4
+//! finds it if the chain's Patient hop isn't pinned to p1.
 //!
 //! # Where the node comes from
 //!
@@ -119,8 +120,8 @@
 //! and the Step 6 scope rows alone with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_scope_rows_through_rest --show-output`
 //!
-//! and the ones that need token search with:
-//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --include-ignored --exact step6_scope_rows_needing_token_search --show-output`
+//! and the Row 6.5 tenant discovery test alone with:
+//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_tenant_discovery_through_rest --show-output`
 //!
 //! and the boot-time report with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 HFS_TEST_BOOT_REPORT=target/boot-report cargo test -p helios-hfs --features cassandra --test cassandra_milestone_a -- --exact boot_time_report`
@@ -571,7 +572,9 @@ async fn step3_crud_through_rest() {
 /// refused by the backend's validation, in its order. The served
 /// controls show that a query Cassandra can serve answers 200. Past
 /// validation, a cursor the backend did not mint is 400 (#129), and a search
-/// over the candidate cap is 422 (G27).
+/// over the candidate cap is 422 (G27). Its last rows start their own `hfs`
+/// with the cap at 5: with `_total`, a count past the cap serves the page
+/// without `Bundle.total` (ADR-aacruzgon-0108).
 #[tokio::test]
 async fn step6_search_rejections_through_rest() {
     let _lock;
@@ -592,6 +595,9 @@ async fn step6_search_rejections_through_rest() {
     hfs.wait_until_serving().await;
     let rest = Rest::new(&hfs);
     search_rejections_through_rest(&rest).await;
+    drop(rest);
+    drop(hfs);
+    total_past_the_cap_serves_the_page_through_rest(&contact_point).await;
 }
 
 /// The rows of [`step6_search_rejections_through_rest`]: `(row, path,
@@ -943,6 +949,192 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     );
 }
 
+/// ADR-aacruzgon-0108 through a real `hfs`, with the candidate cap set to 5 by
+/// `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` (#152) on a tenant of its own with six
+/// `final` Observations, three for p2 and then three for p1. With
+/// `_total=accurate` or `estimate`, a filtered search whose count passes the
+/// cap gets its page, with `next` and no `Bundle.total`, on every page; so does
+/// p1's compartment, whose page reads only p1's three, the newest, while its
+/// count reads all six. The unfiltered type search keeps `total=6`, since its
+/// count is never capped. `_count=0`, `_summary=count` and a page that itself
+/// passes the cap stay 422 `processing` (ADR-aacruzgon-0112). A second `hfs` on
+/// the same tenant with the cap at 10 gives each total, so the missing ones
+/// come from the cap. The backend tests are in
+/// `crates/persistence/src/backends/cassandra/search.rs`
+/// (`a_total_past_the_cap_serves_the_page_without_it`).
+async fn total_past_the_cap_serves_the_page_through_rest(contact_point: &str) {
+    let tenant = unique_tenant("step6-total-cap");
+    let cap = |max: &str| vec![("HFS_CASSANDRA_SEARCH_MAX_CANDIDATES", max.to_owned())];
+
+    let mut capped = Hfs::start_with(contact_point, &tenant, false, &cap("5"));
+    capped.wait_until_serving().await;
+    let rest = Rest::new(&capped);
+    let hfs = rest.hfs;
+    // p1's ids sort after p2's, so p1's three are the newest even if two
+    // writes share a millisecond (the order is `(last_updated, id)`, newest
+    // first).
+    let mut seeds = vec![
+        (
+            "Patient/p1".to_owned(),
+            json!({"resourceType": "Patient", "id": "p1"}),
+        ),
+        (
+            "Patient/p2".to_owned(),
+            json!({"resourceType": "Patient", "id": "p2"}),
+        ),
+    ];
+    for (patient, prefix) in [("p2", "cap-a"), ("p1", "cap-b")] {
+        for n in 1..=3 {
+            let id = format!("{prefix}{n}");
+            seeds.push((
+                format!("Observation/{id}"),
+                json!({"resourceType": "Observation", "id": id, "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "CAP-1"}]},
+                    "subject": {"reference": format!("Patient/{patient}")}}),
+            ));
+        }
+    }
+    for (path, body) in &seeds {
+        let answer = rest.put(path, body, &[]).await;
+        spec(
+            &format!("S6.1-total-seed-{}", path.replace('/', "-")),
+            true,
+            answer.status.is_success(),
+            hfs,
+        );
+    }
+
+    let total = |answer: &Answer| {
+        answer.body["total"]
+            .as_u64()
+            .map_or_else(|| "-".to_owned(), |total| total.to_string())
+    };
+    let entries = |answer: &Answer| {
+        answer.body["entry"]
+            .as_array()
+            .map_or(0, |entries| entries.len())
+    };
+    let next = |answer: &Answer| {
+        answer.body["link"]
+            .as_array()
+            .and_then(|links| links.iter().find(|link| link["relation"] == "next"))
+            .and_then(|link| link["url"].as_str())
+            .map(str::to_owned)
+    };
+
+    // The filtered search: the page and `next`, with no total, on both pages.
+    for mode in ["accurate", "estimate"] {
+        let row = format!("S6.1-total-{mode}-past-the-cap");
+        let page = rest
+            .get(&format!("Observation?status=final&_total={mode}&_count=2"))
+            .await;
+        spec(&row, 200, page.code(), hfs);
+        spec(
+            &format!("{row}-searchset"),
+            "Bundle searchset",
+            searchset(&page),
+            hfs,
+        );
+        spec(&format!("{row}-entries"), 2, entries(&page), hfs);
+        spec(&format!("{row}-total"), "-", total(&page), hfs);
+        let next_url = next(&page);
+        spec(&format!("{row}-next"), true, next_url.is_some(), hfs);
+        let second = rest
+            .send(rest.client.get(next_url.unwrap_or_default()))
+            .await;
+        spec(&format!("{row}-page-2"), 200, second.code(), hfs);
+        spec(&format!("{row}-page-2-entries"), 2, entries(&second), hfs);
+        spec(&format!("{row}-page-2-total"), "-", total(&second), hfs);
+    }
+    // The unfiltered type search's count is never capped.
+    let unfiltered = rest.get("Observation?_total=accurate&_count=2").await;
+    spec("S6.1-total-unfiltered", 200, unfiltered.code(), hfs);
+    spec("S6.1-total-unfiltered-total", 6, total(&unfiltered), hfs);
+    // p1's compartment: its page, the newest three, fits; its count does not.
+    let compartment = rest
+        .get("Patient/p1/Observation?_total=accurate&_count=2")
+        .await;
+    spec(
+        "S6.1-total-compartment-past-the-cap",
+        200,
+        compartment.code(),
+        hfs,
+    );
+    spec(
+        "S6.1-total-compartment-past-the-cap-ids",
+        "cap-b2,cap-b3",
+        entry_ids(&compartment),
+        hfs,
+    );
+    spec(
+        "S6.1-total-compartment-past-the-cap-total",
+        "-",
+        total(&compartment),
+        hfs,
+    );
+    // Where the count is the answer, or the page itself passes the cap: 422.
+    for (row, path) in [
+        (
+            "S6.1-total-count-zero-past-the-cap",
+            "Observation?status=final&_total=accurate&_count=0",
+        ),
+        (
+            "S6.1-total-summary-count-past-the-cap",
+            "Observation?status=final&_total=accurate&_summary=count",
+        ),
+        (
+            "S6.1-total-page-past-the-cap",
+            "Observation?status=final&_count=6",
+        ),
+    ] {
+        let refused = rest.get(path).await;
+        spec(row, 422, refused.code(), hfs);
+        spec(&format!("{row}-issue"), "processing", refused.issue(), hfs);
+    }
+    drop(rest);
+    drop(capped);
+
+    // The control: the same tenant with the cap at 10.
+    let mut wide = Hfs::start_with(contact_point, &tenant, false, &cap("10"));
+    wide.wait_until_serving().await;
+    let rest = Rest::new(&wide);
+    let hfs = rest.hfs;
+    for (row, path, expected) in [
+        (
+            "S6.1-total-under-the-cap",
+            "Observation?status=final&_total=accurate&_count=2",
+            "6",
+        ),
+        (
+            "S6.1-total-compartment-under-the-cap",
+            "Patient/p1/Observation?_total=accurate&_count=2",
+            "3",
+        ),
+        (
+            "S6.1-total-count-zero-under-the-cap",
+            "Observation?status=final&_total=accurate&_count=0",
+            "6",
+        ),
+        (
+            "S6.1-total-summary-count-under-the-cap",
+            "Observation?status=final&_total=accurate&_summary=count",
+            "6",
+        ),
+    ] {
+        let answer = rest.get(path).await;
+        spec(row, 200, answer.code(), hfs);
+        spec(&format!("{row}-total"), expected, total(&answer), hfs);
+    }
+    let page = rest.get("Observation?status=final&_count=6").await;
+    spec("S6.1-total-page-under-the-cap", 200, page.code(), hfs);
+    spec(
+        "S6.1-total-page-under-the-cap-entries",
+        6,
+        entries(&page),
+        hfs,
+    );
+}
+
 // Step 6's scope rows (C7, HeliosSoftware/hfs#2501; #127 rows 4c and 4d).
 
 /// The test tokens' issuer, audience and key id. The key is `helios-auth`'s
@@ -1045,11 +1237,13 @@ async fn start_with_auth(contact_point: &str, test: &str) -> Hfs {
     hfs
 }
 
-/// Step 6's scope rows, as far as Cassandra serves them before token search
-/// (6a, #130): a token with only `user/Patient.rs` is refused a `_has`
-/// through Observation with 403, before any search reaches the backend, and
-/// a request without a token is 401 (#127 rows 4c and 4d; `coverage.md`
-/// C7). Its `hfs` runs with auth on, against a JWKS this test serves.
+/// Step 6's scope rows (#127 rows 4c and 4d; `coverage.md` C7): a token
+/// with only `user/Patient.rs` is refused a `_has` through Observation with
+/// 403, before any search reaches the backend, and a request without a token
+/// is 401 (case 3); under p1's token, the `focus` `_has` and the chain
+/// through an identifier answer 200 and empty, and the system caller gets p1
+/// (cases 1, 2 and 4). Its `hfs` runs with auth on, against a JWKS this test
+/// serves.
 #[tokio::test]
 async fn step6_scope_rows_through_rest() {
     let _lock;
@@ -1072,45 +1266,20 @@ async fn step6_scope_rows_through_rest() {
     seed_scope_fixtures(&rest, &tokens).await;
     scope_wiring_through_rest(&rest, &tokens).await;
     scope_has_without_its_scope_through_rest(&rest, &tokens).await;
-    // When 6a lands, the two calls of `step6_scope_rows_needing_token_search`
-    // move here and that test goes, so the CI step stays as it is.
-}
-
-/// The scope rows whose hops are token searches (cases 1, 2 and 4 of #127
-/// row 4c). Until token search lands (6a, #130), the backend answers those
-/// 501 `not-supported`, so this fails.
-#[tokio::test]
-#[ignore = "needs token search (6a, #130): until then its hops answer 501"]
-async fn step6_scope_rows_needing_token_search() {
-    let _lock;
-    let _container;
-    let contact_point = match test_url() {
-        Some(url) => url,
-        None => {
-            _lock = CONTAINER_LOCK.lock().await;
-            let Some(node) = OwnNode::start().await else {
-                return;
-            };
-            let contact_point = node.contact_point();
-            _container = node;
-            contact_point
-        }
-    };
-    let hfs = start_with_auth(&contact_point, "step6-scope-token").await;
-    let rest = Rest::new(&hfs);
-    let tokens = Tokens::new();
-    seed_scope_fixtures(&rest, &tokens).await;
     scope_has_through_focus_through_rest(&rest, &tokens).await;
     scope_chain_through_identifier_through_rest(&rest, &tokens).await;
 }
 
-/// p1 and p2, each with an MRN, and `o-leak`: p2's Observation, which names
-/// p1 only as its `focus`. R4's Patient CompartmentDefinition puts an
-/// Observation in a patient's compartment through `subject` and `performer`
-/// only, so `o-leak` is p2's, not p1's. Written with the system token as
+/// p1 and p2, each with an MRN; `o-leak`, p2's Observation, which names p1
+/// only as its `focus`; and `o-perf`, whose subject is p2 and whose
+/// `performer` is p1. R4's Patient CompartmentDefinition puts an Observation
+/// in a patient's compartment through `subject` and `performer` only, so
+/// `o-leak` is p2's, not p1's, and `o-perf` is in both. `o-perf` is the one
+/// Observation in p1's compartment whose subject is p2, so case 4 finds it
+/// if its Patient hop isn't pinned to p1. Written with the system token as
 /// `PUT`s, as upstream's `seed` and `o-leak` are
 /// (`crates/rest/tests/common/patient_scope.rs:342-380`, `:797-807`); the
-/// MRNs are new, for case 4.
+/// MRNs and `o-perf` are new, for case 4.
 async fn seed_scope_fixtures(rest: &Rest<'_>, tokens: &Tokens) {
     let mrn = |value: &str| json!([{"system": "http://example.org/mrn", "value": value}]);
     for (path, body) in [
@@ -1289,6 +1458,77 @@ async fn scope_chain_through_identifier_through_rest(rest: &Rest<'_>, tokens: &T
             hfs,
         );
     }
+}
+
+/// Roadmap row 6.5: live tenant counts through the console and the admin
+/// endpoint's tenant-registry gate.
+#[tokio::test]
+async fn step6_tenant_discovery_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+
+    let base = unique_tenant("step6-tenant-discovery");
+    let [data, b, c, short, long] =
+        ["data", "b", "c", "dat", "data-x"].map(|suffix| format!("{base}-{suffix}"));
+    let mut hfs = Hfs::start(&contact_point, &base, false);
+    hfs.wait_until_serving().await;
+    let rest = Rest::new(&hfs);
+
+    for (tenant, id) in [
+        (&data, "p1"),
+        (&data, "p2"),
+        (&data, "p3"),
+        (&b, "p1"),
+        (&c, "p1"),
+    ] {
+        let created = rest
+            .put(
+                &format!("Patient/{id}"),
+                &patient(id, "Tenant discovery"),
+                &[("X-Tenant-ID", tenant)],
+            )
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{tenant}/{id}: {}",
+            created.body
+        );
+    }
+    let deleted = rest.delete("Patient/p1", &[("X-Tenant-ID", &c)]).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+
+    let console = rest.get("console/metrics/tenants").await;
+    assert_eq!(console.status, StatusCode::OK, "{}", console.body);
+    assert!(console.body.get("resources_evidence").is_none());
+    let rows = console.body["tenants"].as_array().expect("tenant rows");
+    let resources_for = |id: &str| {
+        let mut matching = rows.iter().filter(|row| row["tenant"].as_str() == Some(id));
+        let row = matching.next();
+        assert!(matching.next().is_none(), "duplicate rows for tenant {id}");
+        row.map(|row| row["resources"].as_u64().expect("a live resource count"))
+    };
+    assert_eq!(resources_for(&data), Some(3), "tenant {data}");
+    assert_eq!(resources_for(&b), Some(1), "tenant {b}");
+    assert!(matches!(resources_for(&c), None | Some(0)), "tenant {c}");
+    assert_eq!(resources_for(&short), None, "look-alike tenant {short}");
+    assert_eq!(resources_for(&long), None, "look-alike tenant {long}");
+
+    let admin = rest.get("admin/tenants").await;
+    assert_eq!(admin.status, StatusCode::NOT_IMPLEMENTED, "{}", admin.body);
+    assert_eq!(admin.issue(), "not-supported", "{}", admin.body);
 }
 
 /// The ids of a searchset's entries other than `include` and `outcome`

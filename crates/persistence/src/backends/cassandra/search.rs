@@ -2,8 +2,8 @@
 //! [`CassandraBackend`].
 //!
 //! `search` and `search_count` validate the query (row 6.1), then serve
-//! `_id`, `_lastUpdated`, the unfiltered type search and every parameter
-//! whose module has landed; a parameter whose module has not answers 501.
+//! `_id`, `_lastUpdated`, the unfiltered type search and the date, token
+//! and URI parameters, each through its module.
 //! `supports_search` stays `false` until Step 6's last commit declares
 //! `BasicSearch`, so `/metadata` lists no `search-type` and no search
 //! parameters (roadmap Step 7, ADR-aacruzgon-0085, 0104).
@@ -119,11 +119,10 @@ pub(crate) struct LoadedResource {
 /// fixed order (walkthrough 5.8, ADR-aacruzgon-0027), most specific first.
 /// The planner takes the lowest across the whole query; ties go by query
 /// order.
-// Outside tests the date and token plans (#130) build `DateOnly`,
-// `SystemCode`, `Shared` and `SystemOnly`. The URI plan (#131) will return
-// `IdentityUri`. `Id` and `LastUpdated` stay unbuilt: they record C5's
-// order, and the planner serves `_id` and `_lastUpdated` itself
-// (`planner::choose`).
+// Outside tests the date, token (#130) and URI (#131) plans build
+// `DateOnly`, `SystemCode`, `IdentityUri`, `Shared` and `SystemOnly`. `Id`
+// and `LastUpdated` stay unbuilt: they record C5's order, and the planner
+// serves `_id` and `_lastUpdated` itself (`planner::choose`).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Drive {
@@ -222,7 +221,7 @@ impl Undecodable {
 }
 
 /// What every read of a search needs.
-#[allow(dead_code)] // No plan reads `budget` yet; token and URI (#130, #131) may.
+#[allow(dead_code)] // No plan reads `budget`: only the framework charges the cap.
 pub(crate) struct ReadCtx<'a> {
     pub(crate) tenant: &'a TenantContext,
     pub(crate) resource_type: &'a str,
@@ -236,7 +235,6 @@ pub(crate) struct ReadCtx<'a> {
 }
 
 /// What a module's `compile` gets besides the parameter itself.
-#[allow(dead_code)] // The modules' `compile` (#130, #131) reads it.
 pub(crate) struct CompileCtx<'a> {
     pub(crate) resource_type: &'a str,
     /// The parameter's registered definition, when the tenant's registry has
@@ -245,7 +243,7 @@ pub(crate) struct CompileCtx<'a> {
 }
 
 /// One parameter of a search, compiled by its module (ADR-anastasiabryz-0001).
-#[allow(dead_code)] // `param` is for the modules' messages (#130, #131).
+#[allow(dead_code)] // Only tests call `param` so far.
 #[async_trait]
 pub(crate) trait ParamPlan: Send + Sync {
     /// The parameter's name.
@@ -363,7 +361,8 @@ fn special_params() -> Vec<SpecialSearchParam> {
 /// 2. `_text` and `_content` (501 `TextSearchNotAvailable`), `_filter`, and
 ///    `_contained=true|both` (501 `UnsupportedCapability`), by name and
 ///    before the type check, which would otherwise answer 400 for R4's
-///    string-typed `_text` and `_content` (C10, C11). `_contained` gets the
+///    string-typed `_text` and `_content` and R5's special-typed `_content`
+///    and `_filter` (C10, C11). `_contained` gets the
 ///    501 and issue `not-supported` that REST gives first for a backend
 ///    without `supports_contained_search` (`rest/src/handlers/search.rs`,
 ///    and the compartment handler's `validate_out_of_band`). `_containedType`
@@ -786,13 +785,12 @@ mod tests {
     }
 
     #[test]
-    fn every_module_stub_refuses_until_its_issue_lands() {
+    fn a_token_code_alone_compiles_as_shared() {
         let ctx = CompileCtx {
             resource_type: "Observation",
             definition: None,
         };
-        // Token (#130) has landed: it compiles, and `code` alone ranks as
-        // `Shared` (C5).
+        // Token (#130) compiles, and `code` alone ranks as `Shared` (C5).
         let status = SearchParameter {
             name: "status".to_string(),
             param_type: SearchParamType::Token,
@@ -801,21 +799,6 @@ mod tests {
         };
         let plan = token::compile(&status, &ctx).expect("token compiles");
         assert_eq!((plan.param(), plan.drive()), ("status", Drive::Shared));
-
-        let param = SearchParameter {
-            name: "_profile".to_string(),
-            param_type: SearchParamType::Uri,
-            ..Default::default()
-        };
-        assert!(
-            matches!(
-                uri::compile(&param, &ctx),
-                Err(StorageError::Backend(
-                    BackendError::UnsupportedCapability { .. }
-                ))
-            ),
-            "uri::compile should refuse until its issue lands"
-        );
     }
 }
 
@@ -1429,8 +1412,7 @@ impl CassandraBackend {
     /// Each token, URI and date parameter of `query`, in query order,
     /// compiled by its module (ADR-anastasiabryz-0001) with its registered
     /// definition: the type's own, or a common parameter's under
-    /// `Resource`. A module that has not landed refuses its parameter, so
-    /// the search answers 501 (`token.rs`, `uri.rs`).
+    /// `Resource`.
     fn compile_modules(
         &self,
         tenant: &TenantContext,
@@ -1951,29 +1933,50 @@ mod validation_tests {
         ));
     }
 
+    /// The types the refusals by name must hold for. R4 and R4B type `_text`
+    /// and `_content` as string (search.html#table); R5 types `_content` and
+    /// `_filter` as special, and `_text` as special on `DomainResource`
+    /// (R5 searchparameter-registry.html). The type check refuses both with
+    /// 400, so the name has to be matched first whichever the registry gives
+    /// (C10; roadmap "Across versions", 6c).
+    const TEXT_AND_FILTER_TYPES: [SearchParamType; 2] =
+        [SearchParamType::String, SearchParamType::Special];
+
     #[test]
     fn text_and_content_are_501_by_name_before_the_type_check() {
         for name in ["_text", "_content"] {
-            // R4 types both as string, which the type check would refuse
-            // with 400 if it ran first (C10).
-            let text = param(name, SearchParamType::String, "fever");
-            assert!(
-                matches!(
-                    refusal(&query(vec![text])),
-                    StorageError::Search(SearchError::TextSearchNotAvailable)
-                ),
-                "{name}"
-            );
+            for param_type in TEXT_AND_FILTER_TYPES {
+                let text = param(name, param_type, "fever");
+                assert!(
+                    matches!(
+                        refusal(&query(vec![text])),
+                        StorageError::Search(SearchError::TextSearchNotAvailable)
+                    ),
+                    "{name} typed {param_type:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn filter_is_501_unsupported_capability_before_the_type_check() {
-        let filter = param("_filter", SearchParamType::String, "name eq smith");
-        assert!(matches!(
-            refusal(&query(vec![filter])),
-            StorageError::Backend(BackendError::UnsupportedCapability { .. })
-        ));
+        // R4B's spec bundle (`data/search-parameters-r4b.json`,
+        // `Resource-filter`) types `_filter` as token, which Cassandra
+        // serves, so only the name check keeps it out of token search.
+        let types = TEXT_AND_FILTER_TYPES
+            .into_iter()
+            .chain([SearchParamType::Token]);
+        for param_type in types {
+            let filter = param("_filter", param_type, "name eq smith");
+            assert!(
+                matches!(
+                    refusal(&query(vec![filter])),
+                    StorageError::Backend(BackendError::UnsupportedCapability { ref capability, .. })
+                        if capability == "_filter"
+                ),
+                "_filter typed {param_type:?}"
+            );
+        }
     }
 
     /// `_contained=true|both` is 501 `UnsupportedCapability` by name, the
@@ -2283,7 +2286,7 @@ mod node_tests {
     }
 
     /// Both validate first, so a refused query gets its own error, and a
-    /// query the engine does not serve yet still gets 501.
+    /// valid one is served.
     #[tokio::test]
     async fn search_and_search_count_validate_before_anything_else() {
         let Some(backend) = backend().await else {
@@ -2296,7 +2299,7 @@ mod node_tests {
         );
         let mut refused = SearchQuery::new("Patient");
         refused.offset = Some(20);
-        // A URI parameter: served by 6c, so still 501 until it lands.
+        // A URI parameter, served since 6c (#131); nothing carries it.
         let served = SearchQuery::new("Patient").with_parameter(crate::types::SearchParameter {
             name: "_profile".to_string(),
             param_type: SearchParamType::Uri,
@@ -2312,18 +2315,15 @@ mod node_tests {
             backend.search_count(&tenant, &refused).await,
             Err(StorageError::Search(SearchError::QueryParseError { .. }))
         ));
-        assert!(matches!(
-            backend.search(&tenant, &served).await,
-            Err(StorageError::Backend(
-                BackendError::UnsupportedCapability { .. }
-            ))
-        ));
-        assert!(matches!(
-            backend.search_count(&tenant, &served).await,
-            Err(StorageError::Backend(
-                BackendError::UnsupportedCapability { .. }
-            ))
-        ));
+        let page = backend.search(&tenant, &served).await.expect("served");
+        assert!(page.resources.items.is_empty());
+        assert_eq!(
+            backend
+                .search_count(&tenant, &served)
+                .await
+                .expect("served"),
+            0
+        );
     }
 
     /// `_contained=true|both` is refused when the backend is called
@@ -3668,6 +3668,73 @@ mod node_tests {
         );
     }
 
+    /// The identity drive under the cap (C5, walkthrough 5.8,
+    /// ADR-sara-lahourpour-0003): four Libraries share one `_profile` and one
+    /// of them has a `url`. `_profile=P&url=U` drives on `url`, so it reads
+    /// one Library and finds it under a cap of 3, while `_profile` alone is
+    /// `TooManyResults` at its 4th point read. `Library.url` is registered on
+    /// every version (#158). From Alan's audit of #166 (7303662886).
+    #[tokio::test]
+    async fn a_canonical_url_drives_a_search_under_the_cap() {
+        const PROFILE: &str = "http://example.org/StructureDefinition/library-profile";
+        const URL: &str = "http://example.org/Library/identity";
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-identity-cap");
+        let mut with_url = None;
+        for n in 0..4 {
+            let mut library = serde_json::json!({
+                "resourceType": "Library",
+                "meta": { "profile": [PROFILE] },
+                "status": "active",
+                "type": { "coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/library-type",
+                    "code": "logic-library",
+                }] },
+            });
+            if n == 0 {
+                library["url"] = serde_json::json!(URL);
+            }
+            let stored = crate::core::ResourceStorage::create(
+                &backend,
+                &tenant,
+                "Library",
+                library,
+                crate::backends::cassandra::test_support::test_fhir_version(),
+            )
+            .await
+            .expect("create");
+            if n == 0 {
+                with_url = Some(stored.id().to_string());
+            }
+        }
+        let uri = |name: &str, value: &str| crate::types::SearchParameter {
+            name: name.to_string(),
+            param_type: SearchParamType::Uri,
+            values: vec![crate::types::SearchValue::eq(value)],
+            ..Default::default()
+        };
+        let _cap = TestCap::set(3);
+
+        // `_profile` first: with equal ranks it would drive, by position.
+        let both = SearchQuery::new("Library")
+            .with_count(10)
+            .with_parameter(uri("_profile", PROFILE))
+            .with_parameter(uri("url", URL));
+        let found = backend.search(&tenant, &both).await.unwrap();
+        assert_eq!(ids_of(&found), vec![with_url.unwrap()]);
+
+        let profile = SearchQuery::new("Library")
+            .with_count(10)
+            .with_parameter(uri("_profile", PROFILE));
+        assert!(
+            is_too_many(&backend.search(&tenant, &profile).await, 4, 3),
+            "the 4th point read is past 3"
+        );
+    }
+
     /// Moves this test's search start back until dropped.
     struct StartedAgo;
 
@@ -4042,11 +4109,9 @@ mod node_tests {
         assert_eq!(ran.skipped_no_row, 1);
     }
 
-    /// The planner compiles each parameter through its own module: until a
-    /// module lands, its `compile` refuses, so the search answers 501 naming
-    /// that module's issue; `search_count` the same. Date (#132) and token
-    /// (#130) have landed, so their searches answer from their indexes
-    /// instead.
+    /// The planner compiles each parameter through its own module. Date
+    /// (#132), token (#130) and URI (#131) have landed, so a search and a
+    /// `search_count` on each answer from its index.
     #[tokio::test]
     async fn each_parameter_type_is_compiled_by_its_module() {
         let Some(backend) = backend().await else {
@@ -4062,25 +4127,6 @@ mod node_tests {
                 ..Default::default()
             })
         };
-        for (query, issue) in [(
-            one("_profile", SearchParamType::Uri, "http://example.org/p"),
-            "#131",
-        )] {
-            let name = query.parameters[0].name.clone();
-            for result in [
-                backend.search(&tenant, &query).await.map(|_| ()),
-                backend.search_count(&tenant, &query).await.map(|_| ()),
-            ] {
-                match result {
-                    Err(StorageError::Backend(BackendError::UnsupportedCapability {
-                        capability,
-                        ..
-                    })) => assert!(capability.contains(issue), "{name}: {capability}"),
-                    other => panic!("{name}: expected its module's 501, got {other:?}"),
-                }
-            }
-        }
-
         // R4 search.html#prefix: `ge` matches a value whose range reaches
         // 1980-01-01 or later, so 1985 matches and 1970 does not.
         let mut born = Vec::new();
@@ -4131,5 +4177,30 @@ mod node_tests {
                 expected.len() as u64
             );
         }
+
+        // R4 search.html#uri: `_profile` matches a `meta.profile` with the
+        // same whole URI, so the Patient claiming `/p` matches and the one
+        // claiming `/q` does not.
+        let mut profiled = Vec::new();
+        for profile in ["http://example.org/p", "http://example.org/q"] {
+            let stored = crate::core::ResourceStorage::create(
+                &backend,
+                &tenant,
+                "Patient",
+                serde_json::json!({ "resourceType": "Patient", "meta": { "profile": [profile] } }),
+                crate::backends::cassandra::test_support::test_fhir_version(),
+            )
+            .await
+            .expect("create");
+            profiled.push(stored.id().to_string());
+        }
+        let query = one("_profile", SearchParamType::Uri, "http://example.org/p");
+        let page = backend.search(&tenant, &query).await.expect("uri search");
+        let ids: Vec<_> = page.resources.items.iter().map(|r| r.id()).collect();
+        assert_eq!(ids, [profiled[0].as_str()]);
+        assert_eq!(
+            backend.search_count(&tenant, &query).await.expect("count"),
+            1
+        );
     }
 }

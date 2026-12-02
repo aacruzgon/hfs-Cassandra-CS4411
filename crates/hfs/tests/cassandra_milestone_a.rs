@@ -2363,33 +2363,39 @@ async fn batch_if_match_through_rest(rest: &Rest<'_>, suffix: &str) {
 /// `transaction`. Step 7 (ADR-aacruzgon-0085): no history interaction on any
 /// resource or at system level, since the backend refuses all three, while
 /// `vread`, `readHistory: true` and `versioning: versioned` stay
-/// (ADR-aacruzgon-0025; https://hl7.org/fhir/R4/http.html#capabilities); and
-/// no `search-type`, `searchParam`, `searchInclude` or `searchRevInclude` on
-/// any type.
+/// (ADR-aacruzgon-0025; https://hl7.org/fhir/R4/http.html#capabilities).
 ///
-/// The search rows follow the declaration, not what a search answers.
-/// `supports_search()` is the declared `BasicSearch`, which the backend
-/// declares only in Step 6's last commit, Step 7's phase 4, together with
-/// `DateSearch`, `CursorPagination` and the `serves_search_param` override
-/// (ADR-aacruzgon-0085 and 0104). Declared any earlier, `BasicSearch` would
-/// list `search-type` and every registered parameter, string and reference
-/// ones included, though the statement says what the server supports
-/// (https://hl7.org/fhir/R4/http.html: "Servers SHALL provide a Capability
-/// Statement that specifies which interactions and resources are
-/// supported", the same in R4B and R5). Phase 4 changes the
-/// `CS-4:no-search-*` rows below.
+/// The search rows are Step 7's exit criterion (roadmap row 7.2), since Step
+/// 6's last commit, Step 7's phase 4, declares `BasicSearch`, `DateSearch` and
+/// `CursorPagination` and overrides `serves_search_param` (ADR-aacruzgon-0085
+/// and 0104). `supports_search()` is the declared `BasicSearch`, so every type
+/// lists `search-type`. Each `searchParam` is token, date or uri, besides
+/// `_list` (`special`) and, from R5, `_in` (`reference`): REST resolves both
+/// into an `_id` filter before the backend runs, so `build_search_params`
+/// asks about them as `_id` of type token. `_text`, `_content` and `_filter`
+/// are never listed, though R4 types the first two `string` and R4B's bundle
+/// types `_filter` `token`, since `search()` refuses them by name (501). No
+/// type lists `searchInclude` or `searchRevInclude`: each `Type:code` is
+/// dropped when its reference parameter is not served (roadmap Step 7, task
+/// 2), and Cassandra serves no reference parameter. No `searchParam` carries
+/// the modifier extension, since Cassandra keeps the empty
+/// `modifiers_for_param_type` default and refuses every modifier (400). A
+/// statement "SHALL" say what the server supports ("Servers SHALL provide a
+/// Capability Statement that specifies which interactions and resources are
+/// supported", https://hl7.org/fhir/R4/http.html, the same in R4B and R5),
+/// and `searchParam` lists the "Search parameters for implementations to
+/// support and/or make use of"
+/// (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.searchParam).
+/// Whether R5's `_in` is expected is read from the statement's own
+/// `fhirVersion`, so the rows hold on R4, R4B, R5 and R6 alike.
 ///
-/// Until then a search still reaches `search()`: the REST search handler
-/// does not read `supports_search()`. It answers 501 while `search()`
-/// refuses it; once the framework (#128) serves it, its results, or the
-/// documented 400, 422 or 501 for what Cassandra refuses (roadmap row 6.1;
-/// `cassandra-discussion.md`, "Capabilities and rejection"). REST's own
-/// checks answer 400 before `search()` runs, whatever the backend: a
-/// modifier the parameter's type does not allow, since a server SHALL reject
-/// an unsupported modifier (https://hl7.org/fhir/R4/search.html#modifiers),
-/// and an unknown parameter under `Prefer: handling=strict`, which a server
-/// SHOULD honour (https://hl7.org/fhir/R4/search.html#errors). R4B and R5
-/// give both rules too.
+/// REST's own checks answer 400 before `search()` runs, whatever the
+/// backend: a modifier the parameter's type does not allow, since a server
+/// SHALL reject an unsupported modifier
+/// (https://hl7.org/fhir/R4/search.html#modifiers), and an unknown parameter
+/// under `Prefer: handling=strict`, which a server SHOULD honour
+/// (https://hl7.org/fhir/R4/search.html#errors). R4B and R5 give both rules
+/// too.
 async fn metadata_through_rest(rest: &Rest<'_>) {
     let hfs = rest.hfs;
     let metadata = rest.get("metadata").await;
@@ -2453,30 +2459,7 @@ async fn metadata_through_rest(rest: &Rest<'_>) {
         hfs,
     );
     spec("CS-2:readHistory", true, text(&patient["readHistory"]), hfs);
-    spec(
-        "CS-4:no-search-type",
-        false,
-        interactions.contains(&"search-type"),
-        hfs,
-    );
-    let with_search: Vec<&str> = types
-        .iter()
-        .filter(|t| {
-            t["interaction"]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|i| i["code"] == "search-type"))
-                || ["searchParam", "searchInclude", "searchRevInclude"]
-                    .iter()
-                    .any(|key| t.get(key).is_some())
-        })
-        .filter_map(|t| t["type"].as_str())
-        .collect();
-    spec(
-        "CS-4:no-search-on-any-type",
-        "[]",
-        format!("{with_search:?}"),
-        hfs,
-    );
+    search_statement_rows(&metadata.body, hfs);
     spec(
         "CS-3:updateCreate",
         true,
@@ -2528,6 +2511,150 @@ async fn metadata_through_rest(rest: &Rest<'_>) {
         "CS-4:no-history-system",
         false,
         system.contains(&"history-system"),
+        hfs,
+    );
+}
+
+/// Step 7's exit criterion on `statement`'s search lists (roadmap row 7.2),
+/// as [`metadata_through_rest`]'s doc lays out. Each row's `got` is a sorted
+/// list of what breaks it, expected `[]`, so the row count is the same on
+/// every FHIR version and a failure prints what was listed.
+fn search_statement_rows(statement: &Value, hfs: &Hfs) {
+    let types = statement["rest"][0]["resource"]
+        .as_array()
+        .expect("rest.resource");
+    let from_r5 = statement["fhirVersion"]
+        .as_str()
+        .is_some_and(|version| !version.starts_with("4."));
+    let type_name = |t: &Value| t["type"].as_str().unwrap_or("-").to_owned();
+    let params = |t: &Value| -> Vec<(String, String)> {
+        t["searchParam"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| (text(&p["name"]), text(&p["type"])))
+            .collect()
+    };
+    let without_search_type: Vec<String> = types
+        .iter()
+        .filter(|t| {
+            !t["interaction"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|i| i["code"] == "search-type"))
+        })
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:search-type-on-every-type",
+        "[]",
+        format!("{without_search_type:?}"),
+        hfs,
+    );
+    // Every listed parameter's `name:type` that is neither token, date nor
+    // uri, nor `_list`, nor `_in` from R5, once each across the types.
+    let unserved: Vec<String> = types
+        .iter()
+        .flat_map(params)
+        .filter(|(name, param_type)| {
+            !matches!(param_type.as_str(), "token" | "date" | "uri")
+                && name != "_list"
+                && !(from_r5 && name == "_in")
+        })
+        .map(|(name, param_type)| format!("{name}:{param_type}"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:search-params-token-date-uri",
+        "[]",
+        format!("{unserved:?}"),
+        hfs,
+    );
+    let refused_by_name: Vec<String> = types
+        .iter()
+        .flat_map(params)
+        .filter(|(name, _)| matches!(name.as_str(), "_text" | "_content" | "_filter"))
+        .map(|(name, _)| name)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:no-text-content-filter",
+        "[]",
+        format!("{refused_by_name:?}"),
+        hfs,
+    );
+    let without_list: Vec<String> = types
+        .iter()
+        .filter(|t| !params(t).iter().any(|(name, _)| name == "_list"))
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:_list-on-every-type",
+        "[]",
+        format!("{without_list:?}"),
+        hfs,
+    );
+    // `_in` exists from R5 (https://hl7.org/fhir/R5/search.html#_in); R4 and
+    // R4B have no such parameter.
+    let in_mismatch: Vec<String> = types
+        .iter()
+        .filter(|t| params(t).iter().any(|(name, _)| name == "_in") != from_r5)
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:_in-exactly-from-R5",
+        "[]",
+        format!("{in_mismatch:?}"),
+        hfs,
+    );
+    let with_includes: Vec<String> = types
+        .iter()
+        .filter(|t| t.get("searchInclude").is_some() || t.get("searchRevInclude").is_some())
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:no-searchInclude-or-searchRevInclude",
+        "[]",
+        format!("{with_includes:?}"),
+        hfs,
+    );
+    let with_modifiers: Vec<String> = types
+        .iter()
+        .flat_map(|t| t["searchParam"].as_array().into_iter().flatten())
+        .filter(|p| p.get("extension").is_some())
+        .map(|p| text(&p["name"]))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:no-modifier-extension",
+        "[]",
+        format!("{with_modifiers:?}"),
+        hfs,
+    );
+    // The control: the lists are not empty. Patient's id and meta parameters
+    // and a token and a date parameter of its own, each with its type, the
+    // same in R4, R4B, R5 and R6.
+    let patient = types
+        .iter()
+        .find(|t| t["type"] == "Patient")
+        .expect("Patient in /metadata");
+    let mut patient_params: Vec<String> = params(patient)
+        .into_iter()
+        .filter(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "_id" | "_lastUpdated" | "_profile" | "birthdate" | "identifier"
+            )
+        })
+        .map(|(name, param_type)| format!("{name}:{param_type}"))
+        .collect();
+    patient_params.sort_unstable();
+    spec(
+        "CS-4:patient-lists-token-date-uri",
+        "_id:token,_lastUpdated:date,_profile:uri,birthdate:date,identifier:token",
+        patient_params.join(","),
         hfs,
     );
 }

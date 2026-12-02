@@ -19,8 +19,8 @@
 //!
 //! `step3_crud_through_rest` (roadmap Step 3, D24 of its plan) runs update,
 //! delete, revive, PATCH, HEAD, `Prefer`, `If-Match`, the id check, one batch,
-//! the batches with `ifMatch`, and `/metadata` through the same `hfs`, each
-//! check against its HL7 FHIR R4 rule, and prints one
+//! the batches with `ifMatch`, `/metadata` and Patient `$everything` through
+//! the same `hfs`, each check against its HL7 FHIR R4 rule, and prints one
 //! `[spec row=… expected=… got=…]` line per check. A `DELETE` of an unknown
 //! id, and of an already-deleted one, answers 204 and writes no version
 //! (ADR-aacruzgon-0052). A batch `ifMatch` PUT goes through `update` and a
@@ -558,6 +558,7 @@ async fn step3_crud_through_rest() {
     batch_through_rest(&rest, &suffix).await;
     batch_if_match_through_rest(&rest, &suffix).await;
     metadata_through_rest(&rest).await;
+    everything_through_rest(&rest, &suffix).await;
 }
 
 /// Step 6, row 6.1: each search Cassandra refuses answers its documented
@@ -2657,6 +2658,70 @@ fn search_statement_rows(statement: &Value, hfs: &Hfs) {
         patient_params.join(","),
         hfs,
     );
+}
+
+/// Patient `$everything`, which `/metadata` lists once the storage searches
+/// (`capabilities.rs`, `build_resource_capability`; roadmap Step 7, "`$everything` is
+/// listed only when the storage searches"). It is composed in REST over a
+/// `read` of the Patient and a per-type `search` with the Patient
+/// compartment, which Cassandra serves as a residual filter
+/// (ADR-aacruzgon-0026). Two Patients, each with one Observation whose
+/// `subject` is that Patient, are written under this test's tenant: the
+/// first Patient's `$everything` is a searchset of that Patient and its
+/// Observation only ("The server SHOULD return at least all resources that it
+/// has that are in the patient compartment for the identified patient(s)",
+/// https://hl7.org/fhir/R4/patient-operation-everything.html, the same in
+/// R4B and R5; "The response is a bundle of type \"searchset\""). The other
+/// Patient's Observation is the control, and an unknown Patient is 404.
+async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
+    let hfs = rest.hfs;
+    let metadata = rest.get("metadata").await;
+    let listed = metadata.body["rest"][0]["resource"]
+        .as_array()
+        .and_then(|types| types.iter().find(|t| t["type"] == "Patient"))
+        .and_then(|patient| patient["operation"].as_array())
+        .is_some_and(|operations| operations.iter().any(|o| o["name"] == "everything"));
+    spec("PE-1:everything-listed", true, listed, hfs);
+    let (mine, other) = (format!("pe-a-{suffix}"), format!("pe-b-{suffix}"));
+    for patient_id in [&mine, &other] {
+        let written = rest
+            .put(
+                &format!("Patient/{patient_id}"),
+                &patient(patient_id, "Everything"),
+                &[],
+            )
+            .await;
+        spec("PE-1:seed-patient", 201, written.code(), hfs);
+        let observation = format!("{patient_id}-obs");
+        let written = rest
+            .put(
+                &format!("Observation/{observation}"),
+                &json!({"resourceType": "Observation", "id": observation, "status": "final",
+                    "code": {"text": "everything"},
+                    "subject": {"reference": format!("Patient/{patient_id}")}}),
+                &[],
+            )
+            .await;
+        spec("PE-1:seed-observation", 201, written.code(), hfs);
+    }
+    let everything = rest.get(&format!("Patient/{mine}/$everything")).await;
+    spec("PE-1:everything", 200, everything.code(), hfs);
+    spec(
+        "PE-1:everything-searchset",
+        "Bundle searchset",
+        searchset(&everything),
+        hfs,
+    );
+    spec(
+        "PE-1:everything-compartment",
+        format!("{mine},{mine}-obs"),
+        entry_ids(&everything),
+        hfs,
+    );
+    let unknown = rest
+        .get(&format!("Patient/pe-none-{suffix}/$everything"))
+        .await;
+    spec("PE-1:everything-unknown-patient", 404, unknown.code(), hfs);
 }
 
 /// Whether `output` names `version` as a whole `fhir_version=` value, so

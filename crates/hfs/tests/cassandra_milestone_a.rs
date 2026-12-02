@@ -19,8 +19,9 @@
 //!
 //! `step3_crud_through_rest` (roadmap Step 3, D24 of its plan) runs update,
 //! delete, revive, PATCH, HEAD, `Prefer`, `If-Match`, the id check, one batch,
-//! the batches with `ifMatch`, `/metadata` and Patient `$everything` through
-//! the same `hfs`, each check against its HL7 FHIR R4 rule, and prints one
+//! the batches with `ifMatch`, `/metadata`, Patient `$everything` and one
+//! search of every parameter `/metadata` lists through the same `hfs`, each
+//! check against its HL7 FHIR R4 rule, and prints one
 //! `[spec row=… expected=… got=…]` line per check. A `DELETE` of an unknown
 //! id, and of an already-deleted one, answers 204 and writes no version
 //! (ADR-aacruzgon-0052). A batch `ifMatch` PUT goes through `update` and a
@@ -559,6 +560,7 @@ async fn step3_crud_through_rest() {
     batch_if_match_through_rest(&rest, &suffix).await;
     metadata_through_rest(&rest).await;
     everything_through_rest(&rest, &suffix).await;
+    listed_searches_through_rest(&rest).await;
 }
 
 /// Step 6, row 6.1: each search Cassandra refuses answers its documented
@@ -2722,6 +2724,113 @@ async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
         .get(&format!("Patient/pe-none-{suffix}/$everything"))
         .await;
     spec("PE-1:everything-unknown-patient", 404, unknown.code(), hfs);
+}
+
+/// The fewest searches [`listed_searches_through_rest`] must have run, so a
+/// statement that lists far fewer parameters than Cassandra serves fails
+/// rather than passing on what little it lists.
+const LISTED_SEARCHES_AT_LEAST: usize = 1000;
+
+/// How many listed searches run at once, as upstream's
+/// `crates/rest/tests/metadata_search_params_served.rs` sends them.
+const LISTED_SEARCHES_AT_ONCE: usize = 8;
+
+/// Every `searchParam` `/metadata` lists is one `search()` serves: each
+/// listed `(type, name)` is searched once, as `GET [type]?[name]=2020&_count=1`,
+/// and must answer 200. This is upstream's
+/// `crates/rest/tests/metadata_search_params_served.rs` check (HeliosSoftware/hfs#2775),
+/// which has no Cassandra case, run through this `hfs`: `serves_search_param`
+/// is compared with what the search modules answer, not with `validate`
+/// alone, so a listed parameter that a module answers 400 or 501 fails here.
+/// `2020` parses as every type Cassandra lists: a code, a year and a relative
+/// URI; `_list=2020` and `_in=2020` name a List that does not exist. The
+/// statement "SHALL" say what the server supports
+/// (https://hl7.org/fhir/R4/http.html, the same in R4B and R5), and a client
+/// is to consult it before relying on a parameter
+/// (https://hl7.org/fhir/R4/search.html#errors).
+///
+/// One row's `got` is the sorted list of searches that did not answer 200,
+/// expected `[]`, so the row count stays fixed on every FHIR version; another
+/// checks that more than [`LISTED_SEARCHES_AT_LEAST`] searches ran. The count
+/// and the wall time are printed as a `listed-searches:` line.
+async fn listed_searches_through_rest(rest: &Rest<'_>) {
+    let hfs = rest.hfs;
+    let metadata = rest.get("metadata").await;
+    let searches: Vec<(String, String)> = metadata.body["rest"][0]["resource"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| {
+            let resource_type = text(&t["type"]);
+            t["searchParam"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |p| (resource_type.clone(), text(&p["name"])))
+        })
+        .collect();
+    let count = searches.len();
+    let started = Instant::now();
+    let permits = Arc::new(tokio::sync::Semaphore::new(LISTED_SEARCHES_AT_ONCE));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (resource_type, name) in searches {
+        let client = rest.client.clone();
+        let url = rest.url(&resource_type);
+        let permits = permits.clone();
+        tasks.spawn(async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .expect("the semaphore stays open");
+            let search = format!("{resource_type}?{name}=2020");
+            match client
+                .get(&url)
+                .query(&[(name.as_str(), "2020"), ("_count", "1")])
+                .send()
+                .await
+            {
+                Ok(response) if response.status() == StatusCode::OK => None,
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let body: Value = response.json().await.unwrap_or(Value::Null);
+                    let details = body["issue"][0]["details"]["text"]
+                        .as_str()
+                        .or_else(|| body["issue"][0]["diagnostics"].as_str())
+                        .unwrap_or("-")
+                        .chars()
+                        .take(120)
+                        .collect::<String>();
+                    Some(format!("{search}: {status} {details}"))
+                }
+                Err(error) => Some(format!("{search}: {error}")),
+            }
+        });
+    }
+    let mut refused = Vec::new();
+    while let Some(answer) = tasks.join_next().await {
+        if let Some(refusal) = answer.expect("a search task") {
+            refused.push(refusal);
+        }
+    }
+    refused.sort_unstable();
+    println!(
+        "listed-searches: {} searches, {} at a time, in {} ms",
+        count,
+        LISTED_SEARCHES_AT_ONCE,
+        started.elapsed().as_millis()
+    );
+    spec(
+        "CS-4:listed-searches-refused",
+        "[]",
+        format!("{refused:?}"),
+        hfs,
+    );
+    spec(
+        &format!("CS-4:listed-searches-more-than-{LISTED_SEARCHES_AT_LEAST}"),
+        true,
+        count > LISTED_SEARCHES_AT_LEAST,
+        hfs,
+    );
 }
 
 /// Whether `output` names `version` as a whole `fhir_version=` value, so

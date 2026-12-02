@@ -3668,6 +3668,73 @@ mod node_tests {
         );
     }
 
+    /// The identity drive under the cap (C5, walkthrough 5.8,
+    /// ADR-sara-lahourpour-0003): four Libraries share one `_profile` and one
+    /// of them has a `url`. `_profile=P&url=U` drives on `url`, so it reads
+    /// one Library and finds it under a cap of 3, while `_profile` alone is
+    /// `TooManyResults` at its 4th point read. `Library.url` is registered on
+    /// every version (#158). From Alan's audit of #166 (7303662886).
+    #[tokio::test]
+    async fn a_canonical_url_drives_a_search_under_the_cap() {
+        const PROFILE: &str = "http://example.org/StructureDefinition/library-profile";
+        const URL: &str = "http://example.org/Library/identity";
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let tenant = fresh_tenant("test-search-identity-cap");
+        let mut with_url = None;
+        for n in 0..4 {
+            let mut library = serde_json::json!({
+                "resourceType": "Library",
+                "meta": { "profile": [PROFILE] },
+                "status": "active",
+                "type": { "coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/library-type",
+                    "code": "logic-library",
+                }] },
+            });
+            if n == 0 {
+                library["url"] = serde_json::json!(URL);
+            }
+            let stored = crate::core::ResourceStorage::create(
+                &backend,
+                &tenant,
+                "Library",
+                library,
+                crate::backends::cassandra::test_support::test_fhir_version(),
+            )
+            .await
+            .expect("create");
+            if n == 0 {
+                with_url = Some(stored.id().to_string());
+            }
+        }
+        let uri = |name: &str, value: &str| crate::types::SearchParameter {
+            name: name.to_string(),
+            param_type: SearchParamType::Uri,
+            values: vec![crate::types::SearchValue::eq(value)],
+            ..Default::default()
+        };
+        let _cap = TestCap::set(3);
+
+        // `_profile` first: with equal ranks it would drive, by position.
+        let both = SearchQuery::new("Library")
+            .with_count(10)
+            .with_parameter(uri("_profile", PROFILE))
+            .with_parameter(uri("url", URL));
+        let found = backend.search(&tenant, &both).await.unwrap();
+        assert_eq!(ids_of(&found), vec![with_url.unwrap()]);
+
+        let profile = SearchQuery::new("Library")
+            .with_count(10)
+            .with_parameter(uri("_profile", PROFILE));
+        assert!(
+            is_too_many(&backend.search(&tenant, &profile).await, 4, 3),
+            "the 4th point read is past 3"
+        );
+    }
+
     /// Moves this test's search start back until dropped.
     struct StartedAgo;
 

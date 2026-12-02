@@ -989,9 +989,10 @@ mod tests {
     /// walkthrough 5.8's 28 `url` parameters plus `CodeSystem.system`,
     /// `Library.url` included through its embedded `url` expression; on R4B
     /// the same for its own canonical list. On R5 and R6 the registry refuses
-    /// `CanonicalResource-url` at load (#158), so only `CodeSystem.system`
-    /// and `Library.url` are left, and the test pins that: it fails once
-    /// #158 is fixed, and then R5 and R6 get their own lists here.
+    /// `CanonicalResource-url` at load (#158, upstream
+    /// HeliosSoftware/hfs#3390), so only `CodeSystem.system` and
+    /// `Library.url` are left, and the test pins that: it fails once that is
+    /// fixed, and then R5 and R6 get their own lists here.
     #[test]
     fn the_rule_on_the_loaded_registry() {
         let registry = test_registry();

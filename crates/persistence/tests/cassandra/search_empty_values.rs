@@ -24,8 +24,8 @@
 //!   framework serves it). The token and URI controls are their own test,
 //!   which runs since URI search (6c, #131) answers; its token controls
 //!   match since 6a (#130). On R5 and R6 its `url` control finds nothing
-//!   until #158 is fixed, and pins that. A rejection here means the value,
-//!   either way:
+//!   until #158 (upstream HeliosSoftware/hfs#3390) is fixed, and pins that.
+//!   A rejection here means the value, either way:
 //!   `EmptyValue` and `InvalidDateValue` come from the gate, before any
 //!   module is reached.
 //!   Upstream's modifier controls (`gender:not`, `url:below` and the string
@@ -320,8 +320,9 @@ async fn cassandra_empty_token_date_and_uri_values_are_rejected() {
 ///
 /// On R5 and R6 the `url` control finds nothing: the shared registry
 /// refuses `CanonicalResource-url` at load, so `ValueSet.url` is never
-/// indexed (#158). The row pins that, so it fails once #158 is fixed; then
-/// it expects `ev-vs-one` on every version again.
+/// indexed (#158, upstream HeliosSoftware/hfs#3390). The row pins that, so
+/// it fails once that is fixed; then it expects `ev-vs-one` on every version
+/// again.
 #[tokio::test]
 async fn cassandra_token_and_uri_controls_match() {
     use SearchParamType::{Token, Uri};

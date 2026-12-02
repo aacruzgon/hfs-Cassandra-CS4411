@@ -132,7 +132,7 @@ HFS_CASSANDRA_CONTACT_POINTS=127.0.0.1:9042 \
 | `HFS_CASSANDRA_SWEEPER_ENABLED` | `true` | Whether this hfs process starts the index sweeper with the server (one per process, stopped on shutdown). When `false`, it logs that its sweeper is off, and it does not finish its own writes whose version or index rows failed: another hfs process with the sweeper on, sharing the keyspace, finishes them, or this one's startup scan after a restart with the sweeper on, while the intent rows last (24 h). |
 | `HFS_CASSANDRA_SWEEPER_POLL_INTERVAL_MS` | `5000` | Pause between two polls of pending_index_writes. |
 | `HFS_CASSANDRA_SWEEPER_GRACE_MS` | `30000` | How old an intent must be before the sweeper takes it: at least twice the request timeout, under one hour, and not under the poll interval. |
-| `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` | `100000` | Distinct candidates one search page or one filtered count point-reads at most; past it the search answers 422 `TooManyResults`, never a partial page or count. At least 1; an `_id` list longer than it is refused (ADR-anastasiabryz-0002). |
+| `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` | `100000` | Distinct candidates one search page or one filtered count point-reads at most; past it the search answers 422 `TooManyResults`, never a partial page or count, except that a `_total=accurate` or `estimate` count past it serves the page without `Bundle.total` (ADR-aacruzgon-0108). At least 1; an `_id` list longer than it is refused (ADR-anastasiabryz-0002). |
 
 An invalid value fails startup.
 

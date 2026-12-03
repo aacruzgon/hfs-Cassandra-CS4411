@@ -65,6 +65,12 @@ mod search_date;
 #[path = "cassandra/search_paging.rs"]
 mod search_paging;
 
+/// Step 6, section 5's `search_suite.rs` row: the in-scope tests of
+/// upstream's `date_tests.rs`, `token_tests.rs` and `meta_params_tests.rs`
+/// as adapted copies, and their parity test.
+#[path = "cassandra/search_basic.rs"]
+mod search_basic;
+
 /// Step 6 (#128): `total_mode_suite.rs`, the shared suite, and its wrapper
 /// in `search_suites.rs` (the exit criterion). The suite calls
 /// `FhirVersion::default()`, which needs R4.

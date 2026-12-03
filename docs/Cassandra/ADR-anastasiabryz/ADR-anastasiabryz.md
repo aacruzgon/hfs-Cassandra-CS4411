@@ -60,3 +60,4 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 | [0016](2026-11-29/0016-id-and-last-updated-gated-by-our-node-tests.md) | 2026-11-29 | Step 6's gate for `_id` and `_lastUpdated` is #143's node tests, not `meta_params_suite`; the suite moves to 6a and 6c | accepted |
 | [0017](2026-11-29/0017-full-token-batch-finishes-its-last-resource.md) | 2026-11-29 | A full batch on `token_code_index` or `token_system_index` finishes its last resource before the read resumes past it | accepted |
 | [0018](2026-11-30/0018-searchset-links-no-last-or-previous.md) | 2026-11-30 | Cassandra's searchset bundles carry `self`, `next` and the shared builder's `first`, and never `last` or `previous` | accepted |
+| [0019](2026-11-30/0019-serves-search-param-refuses-by-name.md) | 2026-11-30 | `serves_search_param` also leaves out `_text`, `_content` and `_filter` by name, as `validate` refuses them | accepted |

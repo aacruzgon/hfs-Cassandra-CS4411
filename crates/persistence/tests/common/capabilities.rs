@@ -219,14 +219,14 @@ impl CapabilityMatrix {
 
         // Cassandra capabilities: the design's scope, `docs/Cassandra/cassandra-discussion.md`
         // ("Scope: the Cassandra column of the capability matrix"; "Structs and enums",
-        // the `BackendCapability` row). `Planned` is what the design scopes in: the
-        // seven of that row, which the golden list in `tests/backend_capability_contract.rs`
-        // gains as each step lands (`SharedSchema` at Step 2, ADR-aacruzgon-0037), plus
-        // `ReverseChaining` (◐, below). Each becomes `Implemented` when the roadmap step
-        // that serves it lands (Steps 2 to 6d): `SharedSchema` at Step 2, `Crud` and
-        // `OptimisticLocking` at Step 3, `Versioning` at Step 4. The persistence README's Cassandra column is
-        // kept by hand and is not read from here (roadmap item 8.10).
-        // URI search has no variant; `BasicSearch` covers token. Everything else is
+        // the `BackendCapability` row). The seven of that row are `Implemented`, each
+        // since the roadmap step that serves it: `SharedSchema` at Step 2, `Crud` and
+        // `OptimisticLocking` at Step 3, `Versioning` at Step 4, and `BasicSearch`,
+        // `DateSearch` and `CursorPagination` with Step 6's last commit; they are the
+        // golden list in `tests/backend_capability_contract.rs` (ADR-aacruzgon-0037).
+        // `ReverseChaining` is `Partial` (◐, below). The persistence README's Cassandra
+        // column is kept by hand and is not read from here (roadmap item 8.10).
+        // There is no `TokenSearch` or `UriSearch` variant; `BasicSearch` covers both. Everything else is
         // out of scope or ✗, so `NotPlanned`, including every variant listed here
         // explicitly, since `support_level` answers `Planned` for a missing one.
         matrix.set_backend_capabilities(
@@ -237,16 +237,17 @@ impl CapabilityMatrix {
                 (BackendCapability::InstanceHistory, SupportLevel::NotPlanned),
                 (BackendCapability::TypeHistory, SupportLevel::NotPlanned),
                 (BackendCapability::SystemHistory, SupportLevel::NotPlanned),
-                (BackendCapability::BasicSearch, SupportLevel::Planned),
-                (BackendCapability::DateSearch, SupportLevel::Planned),
+                (BackendCapability::BasicSearch, SupportLevel::Implemented),
+                (BackendCapability::DateSearch, SupportLevel::Implemented),
                 (BackendCapability::QuantitySearch, SupportLevel::NotPlanned),
                 (BackendCapability::ReferenceSearch, SupportLevel::NotPlanned),
                 (BackendCapability::ChainedSearch, SupportLevel::NotPlanned),
                 // `_has` is ◐ in the design: REST's shared resolver answers it through
-                // `search()` when its terminal parameter is token, date or URI. The
-                // backend does not declare it; the README cell becomes ◐ at Step 8,
-                // and this `Partial` once those searches land.
-                (BackendCapability::ReverseChaining, SupportLevel::Planned),
+                // `search()` when its terminal parameter is token, date or URI, which
+                // Step 6 serves (C7). The backend does not declare it, and a `_has`
+                // passed to its own `search` answers 501; the README cell becomes ◐
+                // at Step 8.
+                (BackendCapability::ReverseChaining, SupportLevel::Partial),
                 (BackendCapability::Include, SupportLevel::NotPlanned),
                 (BackendCapability::Revinclude, SupportLevel::NotPlanned),
                 (BackendCapability::FullTextSearch, SupportLevel::NotPlanned),
@@ -260,7 +261,7 @@ impl CapabilityMatrix {
                     BackendCapability::PessimisticLocking,
                     SupportLevel::NotPlanned,
                 ),
-                (BackendCapability::CursorPagination, SupportLevel::Planned),
+                (BackendCapability::CursorPagination, SupportLevel::Implemented),
                 (
                     BackendCapability::OffsetPagination,
                     SupportLevel::NotPlanned,

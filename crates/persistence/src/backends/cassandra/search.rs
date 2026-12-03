@@ -4,9 +4,12 @@
 //! `search` and `search_count` validate the query (row 6.1), then serve
 //! `_id`, `_lastUpdated`, the unfiltered type search and the date, token
 //! and URI parameters, each through its module.
-//! `supports_search` stays `false` until Step 6's last commit declares
-//! `BasicSearch`, so `/metadata` lists no `search-type` and no search
-//! parameters (roadmap Step 7, ADR-aacruzgon-0085, 0104).
+//! `supports_search` answers the declared `BasicSearch`, which Step 6's
+//! last commit declares (roadmap Step 7, ADR-aacruzgon-0085, 0104), so
+//! `/metadata` lists `search-type`, and `serves_search_param` picks the
+//! parameters it lists: the token, date and URI ones, less those `validate`
+//! refuses by name, plus `_list` (and `_in` from R5), which REST asks about
+//! as `_id`.
 //! `search_param_registry` is real from Step 2 on, because the
 //! CapabilityStatement, batch, compartment, `$everything`, bulk export and
 //! SQL-on-FHIR all call it, with or without search (roadmap Step 2, item 2.3).
@@ -382,12 +385,12 @@ pub(super) fn validate(query: &SearchQuery) -> StorageResult<()> {
     crate::search::validate_value_presence(query)?;
     crate::search::reject_unsupported_metadata_modifier(query)?;
 
-    for param in &query.parameters {
-        match param.name.as_str() {
-            "_text" | "_content" => return Err(SearchError::TextSearchNotAvailable.into()),
-            "_filter" => return Err(unsupported("_filter")),
-            _ => {}
-        }
+    if let Some(refusal) = query
+        .parameters
+        .iter()
+        .find_map(|param| refusal_by_name(&param.name))
+    {
+        return Err(refusal);
     }
     if query.contained != ContainedMode::Off {
         return Err(unsupported("_contained"));
@@ -444,6 +447,55 @@ pub(super) fn validate(query: &SearchQuery) -> StorageResult<()> {
     Ok(())
 }
 
+/// The refusal [`validate`] gives a parameter for its name alone, whatever
+/// its type: `_text` and `_content` 501 `TextSearchNotAvailable`, `_filter`
+/// 501 `UnsupportedCapability` (step 2 of `validate`). R4 types `_text` and
+/// `_content` `string` and R4B's bundle types `_filter` `token`, so the type
+/// alone does not say.
+fn refusal_by_name(name: &str) -> Option<StorageError> {
+    match name {
+        "_text" | "_content" => Some(SearchError::TextSearchNotAvailable.into()),
+        "_filter" => Some(unsupported("_filter")),
+        _ => None,
+    }
+}
+
+/// [`SearchProvider::serves_search_param`]'s answer, which `/metadata`
+/// reads (`build_search_params`): a parameter is served when its type is
+/// one of [`SUPPORTED_PARAM_TYPES`] and [`refusal_by_name`] has no refusal
+/// for it. Every modifier is refused, but the hook is asked about a
+/// parameter without one, and `modifiers_for_param_type` advertises none.
+///
+/// The answer follows [`validate`], not the modules. Since 6c (#166,
+/// `f97573dc5`) every type it answers `true` for has a module, URI
+/// included, so the two agree.
+fn serves_param(code: &str, param_type: SearchParamType) -> bool {
+    refusal_by_name(code).is_none() && SUPPORTED_PARAM_TYPES.contains(&param_type)
+}
+
+/// The `searchParam` list of `resource_search_capabilities`: each definition
+/// [`serves_param`] serves, once per code, the first one kept. So it agrees
+/// with `serves_search_param` and [`validate`], by-name refusals included
+/// (R4B's bundle types `_filter` `token`). No modifiers: every one is
+/// refused with 400 (design, rejection).
+fn capability_params<'a>(
+    definitions: impl IntoIterator<Item = &'a SearchParameterDefinition>,
+) -> Vec<SearchParamFullCapability> {
+    let mut search_params: Vec<SearchParamFullCapability> = Vec::new();
+    for param in definitions {
+        if !serves_param(&param.code, param.param_type)
+            || search_params.iter().any(|p| p.name == param.code)
+        {
+            continue;
+        }
+        search_params.push(
+            SearchParamFullCapability::new(&param.code, param.param_type)
+                .with_definition(&param.url),
+        );
+    }
+    search_params
+}
+
 /// Whether `query`'s `_sort` asks for the order the search returns anyway
 /// (C9): no `_sort`, or exactly `-_lastUpdated` when the order is
 /// `(last_updated DESC, id DESC)`. That is every search except a date-only
@@ -477,18 +529,37 @@ fn pagination() -> Vec<PaginationCapability> {
 #[async_trait]
 impl SearchProvider for CassandraBackend {
     /// From the declared [`BackendCapability::BasicSearch`], as S3 answers
-    /// (#514): one declaration, which `/metadata` reads. Cassandra does not
-    /// declare it until Step 6's last commit (Step 7's phase 4,
-    /// ADR-aacruzgon-0085, 0104), though `search` already serves `_id`,
-    /// `_lastUpdated`, the unfiltered search and date. Until then `/metadata`
-    /// lists no `search-type`, `searchParam`, `searchInclude` or
-    /// `searchRevInclude`. That commit turns this `true`, and overrides
-    /// `serves_search_param` with [`SUPPORTED_PARAM_TYPES`] (roadmap Step 7,
-    /// row 7.2).
+    /// (#514): one declaration, which `/metadata` reads. Cassandra declares
+    /// it in Step 6's last commit (Step 7's phase 4, ADR-aacruzgon-0085,
+    /// 0104), so this is `true`, and `/metadata` lists `search-type` and the
+    /// parameters `serves_search_param` answers `true` for (roadmap row 7.2).
+    /// It lists no `searchInclude` or `searchRevInclude`, since no reference
+    /// parameter is served.
     ///
     /// [`BackendCapability::BasicSearch`]: crate::core::BackendCapability::BasicSearch
     fn supports_search(&self) -> bool {
         crate::core::Backend::supports(self, crate::core::BackendCapability::BasicSearch)
+    }
+
+    /// Token, date and URI parameters, less `_text`, `_content` and
+    /// `_filter`, which [`validate`] refuses by name whatever their type
+    /// ([`serves_param`]). So no reference parameter is in
+    /// `searchInclude`/`searchRevInclude`, as `_include` and `_revinclude`
+    /// are refused too, and none is in `searchParam` other than `_in`, which
+    /// REST types `reference` and lists from R5. REST asks about `_in` and
+    /// `_list` as `_id` (token), so both are listed
+    /// (`crates/rest/src/handlers/capabilities.rs`, `build_search_params`
+    /// and `build_common_search_params`). `_contained` and `_containedType`
+    /// are never asked: `supports_contained_search` is `false`, so REST
+    /// leaves them out. REST asks this only while
+    /// [`supports_search`](Self::supports_search) is `true`.
+    fn serves_search_param(
+        &self,
+        _resource_type: &str,
+        code: &str,
+        param_type: SearchParamType,
+    ) -> bool {
+        serves_param(code, param_type)
     }
 
     async fn search(
@@ -616,19 +687,12 @@ impl SearchCapabilityProvider for CassandraBackend {
             return None;
         }
 
-        let mut search_params: Vec<SearchParamFullCapability> = Vec::new();
-        for param in params.iter().chain(common_params.iter()) {
-            if !SUPPORTED_PARAM_TYPES.contains(&param.param_type)
-                || search_params.iter().any(|p| p.name == param.code)
-            {
-                continue;
-            }
-            // No modifiers: every one is refused with 400 (design, rejection).
-            search_params.push(
-                SearchParamFullCapability::new(&param.code, param.param_type)
-                    .with_definition(&param.url),
-            );
-        }
+        let search_params = capability_params(
+            params
+                .iter()
+                .chain(common_params.iter())
+                .map(|param| param.as_ref()),
+        );
 
         Some(
             ResourceSearchCapabilities::new(resource_type)
@@ -2054,6 +2118,10 @@ mod validation_tests {
                 SearchModifier::Contains,
             ),
             (
+                param("_profile", SearchParamType::Uri, "true"),
+                SearchModifier::Missing,
+            ),
+            (
                 param("_id", SearchParamType::Token, "abc"),
                 SearchModifier::Not,
             ),
@@ -2180,6 +2248,158 @@ mod validation_tests {
             refusal(&include_and_offset),
             StorageError::Search(SearchError::IncludeNotSupported { .. })
         ));
+    }
+
+    /// Every [`SearchParamType`]. The `match` stops compiling when a type is
+    /// added, so the hook's tests cannot miss one.
+    fn every_param_type() -> [SearchParamType; 9] {
+        match SearchParamType::Token {
+            SearchParamType::Number
+            | SearchParamType::Date
+            | SearchParamType::String
+            | SearchParamType::Token
+            | SearchParamType::Reference
+            | SearchParamType::Composite
+            | SearchParamType::Quantity
+            | SearchParamType::Uri
+            | SearchParamType::Special => {}
+        }
+        [
+            SearchParamType::Number,
+            SearchParamType::Date,
+            SearchParamType::String,
+            SearchParamType::Token,
+            SearchParamType::Reference,
+            SearchParamType::Composite,
+            SearchParamType::Quantity,
+            SearchParamType::Uri,
+            SearchParamType::Special,
+        ]
+    }
+
+    /// `serves_search_param` answers by type: token, date and URI are
+    /// served, every other type is not, for a registry parameter and for a
+    /// common one alike.
+    #[test]
+    fn serves_search_param_answers_by_type() {
+        for param_type in every_param_type() {
+            let served = SUPPORTED_PARAM_TYPES.contains(&param_type);
+            for code in ["code", "_id", "_tag", "_profile", "near"] {
+                assert_eq!(
+                    serves_param(code, param_type),
+                    served,
+                    "{code} as {param_type}"
+                );
+            }
+        }
+        for param_type in [
+            SearchParamType::Token,
+            SearchParamType::Date,
+            SearchParamType::Uri,
+        ] {
+            assert!(serves_param("x", param_type), "{param_type}");
+        }
+        // `/metadata`'s questions for a few real parameters.
+        assert!(serves_param("code", SearchParamType::Token));
+        assert!(serves_param("_lastUpdated", SearchParamType::Date));
+        assert!(serves_param("_security", SearchParamType::Token));
+        assert!(!serves_param("name", SearchParamType::String));
+        assert!(!serves_param("subject", SearchParamType::Reference));
+        assert!(!serves_param("value-quantity", SearchParamType::Quantity));
+        assert!(!serves_param(
+            "code-value-quantity",
+            SearchParamType::Composite
+        ));
+        assert!(!serves_param("near", SearchParamType::Special));
+    }
+
+    /// `_text`, `_content` and `_filter` are not served under any type,
+    /// `special`, `string` (R4's `_text` and `_content`) and `token` (R4B's
+    /// `_filter`) included, because `validate` refuses them by name first.
+    #[test]
+    fn serves_search_param_refuses_text_content_and_filter_by_name() {
+        for code in ["_text", "_content", "_filter"] {
+            for param_type in every_param_type() {
+                assert!(!serves_param(code, param_type), "{code} as {param_type}");
+            }
+        }
+    }
+
+    /// `resource_search_capabilities` lists what the hook serves. R4B's
+    /// bundle types `_filter` `token`, which type alone would keep; under
+    /// every type, `_text`, `_content` and `_filter` are left out by name,
+    /// and a token, date and URI control is kept once.
+    #[test]
+    fn capability_params_leave_out_what_validate_refuses_by_name() {
+        let definition = |code: &str, param_type| {
+            SearchParameterDefinition::new(
+                format!("http://example.org/SearchParameter/{code}"),
+                code,
+                param_type,
+                format!("Resource.{code}"),
+            )
+            .with_base(["Resource"])
+        };
+        let mut definitions = vec![
+            definition("gender", SearchParamType::Token),
+            definition("birthdate", SearchParamType::Date),
+            definition("_profile", SearchParamType::Uri),
+        ];
+        for code in ["_text", "_content", "_filter"] {
+            for param_type in every_param_type() {
+                definitions.push(definition(code, param_type));
+            }
+        }
+        definitions.push(definition("gender", SearchParamType::Token));
+        let listed: Vec<(String, SearchParamType)> = capability_params(&definitions)
+            .into_iter()
+            .map(|param| (param.name, param.param_type))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("gender".to_string(), SearchParamType::Token),
+                ("birthdate".to_string(), SearchParamType::Date),
+                ("_profile".to_string(), SearchParamType::Uri),
+            ]
+        );
+    }
+
+    /// The hook answers what `validate` does: a query with one parameter,
+    /// with no modifier and a value every gate accepts, is refused iff the
+    /// hook answers `false`, for every type and for the names `validate`
+    /// treats apart. Modifiers are left out: every one is refused, and the
+    /// hook is asked about a parameter without one. A URI parameter passes
+    /// both, and `uri::compile` serves it since #166 (`f97573dc5`).
+    #[test]
+    fn serves_search_param_agrees_with_validate() {
+        // A date `validate_date_values` accepts, which is also a token,
+        // URI and string value no gate refuses.
+        let value = "2020-01-01";
+        for param_type in every_param_type() {
+            for code in [
+                "code",
+                "date",
+                "url",
+                "_id",
+                "_lastUpdated",
+                "_tag",
+                "_profile",
+                "_security",
+                "_text",
+                "_content",
+                "_filter",
+                "near",
+            ] {
+                let single = query(vec![param(code, param_type, value)]);
+                assert_eq!(
+                    validate(&single).is_ok(),
+                    serves_param(code, param_type),
+                    "{code} as {param_type}: {:?}",
+                    validate(&single)
+                );
+            }
+        }
     }
 }
 
@@ -2324,6 +2544,20 @@ mod node_tests {
                 .expect("served"),
             0
         );
+    }
+
+    /// The backend overrides `serves_search_param` (the trait's default
+    /// answers `true` for everything): a token parameter is served, and a
+    /// string one, and `_filter` typed token, are not.
+    #[tokio::test]
+    async fn the_backend_answers_serves_search_param_itself() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        assert!(backend.serves_search_param("Observation", "code", SearchParamType::Token));
+        assert!(!backend.serves_search_param("Patient", "name", SearchParamType::String));
+        assert!(!backend.serves_search_param("Patient", "_filter", SearchParamType::Token));
     }
 
     /// `_contained=true|both` is refused when the backend is called

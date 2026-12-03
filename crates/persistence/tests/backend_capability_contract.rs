@@ -220,8 +220,16 @@ fn assert_shared_schema_instance_is_consistent<B: helios_persistence::core::Back
 /// A backend that really searches keeps the trait's default (`true`) and
 /// declares `BasicSearch`; one whose `search` is a stub (S3) declares nothing
 /// and overrides it. A backend that dropped `BasicSearch` without overriding
-/// would keep advertising search, which is what this catches.
-#[cfg(any(feature = "sqlite", feature = "mongodb", feature = "elasticsearch"))]
+/// would keep advertising search, which is what this catches. Cassandra
+/// derives `supports_search` from its declaration, so for it the two agree by
+/// construction, and the check that counts is that a live instance says it
+/// searches.
+#[cfg(any(
+    feature = "sqlite",
+    feature = "mongodb",
+    feature = "elasticsearch",
+    feature = "cassandra"
+))]
 fn assert_supports_search_matches_declaration<
     B: helios_persistence::core::Backend + helios_persistence::core::SearchProvider,
 >(
@@ -818,35 +826,26 @@ mod cassandra {
     use super::*;
     use helios_persistence::backends::cassandra::{CassandraBackend, CassandraConfig};
 
-    /// The golden list at Step 4: `SharedSchema` (roadmap item 2.4), `Crud`
-    /// and `OptimisticLocking` (roadmap rows 3.3 and 3.4, ADR-aacruzgon-0037),
-    /// declared in the commit where the CRUD and race suites run, and
-    /// `Versioning` (roadmap row 4.1, ADR-sara-lahourpour-0002), declared in
-    /// Step 4's last commit, after the adapted versioning suite.
-    ///
-    /// Each step moves its capability from [`LATER`] to here, and adds it to
-    /// `declared_capabilities()`, in the same commit, once it is implemented:
-    /// `BasicSearch`, `DateSearch` and `CursorPagination` at Steps 6a to 6d.
-    /// Those seven are the design's end state ("Structs and enums", the
-    /// `BackendKind::Cassandra` and `BackendCapability` row). There is no
-    /// `TokenSearch` or `UriSearch` variant: `BasicSearch` covers token search,
-    /// and URI search has no variant of its own. String, reference, number,
+    /// The golden list, the design's end state ("Structs and enums", the
+    /// `BackendKind::Cassandra` and `BackendCapability` row; ADR-aacruzgon-0037),
+    /// each declared in the commit whose tests show it: `SharedSchema` (roadmap
+    /// item 2.4); `Crud` and `OptimisticLocking` (rows 3.3 and 3.4), with the
+    /// CRUD and race suites; `Versioning` (row 4.1, ADR-sara-lahourpour-0002),
+    /// after the adapted versioning suite; and `BasicSearch`, `DateSearch` and
+    /// `CursorPagination` in Step 6's last commit (Step 7, phase 4;
+    /// ADR-aacruzgon-0085, 0104), with the `serves_search_param` override that
+    /// `/metadata` needs. There is no `TokenSearch` or `UriSearch` variant;
+    /// `BasicSearch` covers both. String, reference, number,
     /// quantity and composite search, history, transactions, conditional
     /// operations, `_include`/`_revinclude`, text search, offset paging, sorting
     /// and the bulk-submit REST worker are ✗ in the design's scope (not
     /// implemented); bulk export and bulk-submit ingest are out of scope for
     /// this project.
-    const GOLDEN: [BackendCapability; 4] = [
+    const GOLDEN: [BackendCapability; 7] = [
         BackendCapability::Crud,
         BackendCapability::Versioning,
         BackendCapability::OptimisticLocking,
         BackendCapability::SharedSchema,
-    ];
-
-    /// The design's other three, which later steps declare as they land
-    /// (ADR-aacruzgon-0037). Until then the instance must not report them.
-    /// Delete this list, and its loop below, when Step 6d empties it.
-    const LATER: [BackendCapability; 3] = [
         BackendCapability::BasicSearch,
         BackendCapability::DateSearch,
         BackendCapability::CursorPagination,
@@ -915,9 +914,10 @@ mod cassandra {
         )
     }
 
-    /// Instance-level counterpart to the golden-list test. Unlike the other
-    /// backends' it needs a node, because `connect` opens the session; it reads
-    /// nothing and writes nothing there.
+    /// Instance-level counterpart to the golden-list test, which also checks
+    /// that the instance says it searches. Unlike the other backends' it needs
+    /// a node, because `connect` opens the session; it reads nothing and
+    /// writes nothing there.
     #[tokio::test]
     async fn cassandra_instance_supports_matches_capabilities() {
         use helios_persistence::core::{Backend, BackendKind};
@@ -928,15 +928,7 @@ mod cassandra {
         assert_eq!(backend.kind(), BackendKind::Cassandra);
         assert_shared_schema_instance_is_consistent("cassandra", &backend);
         assert_declares_exactly("cassandra (instance)", &backend.capabilities(), &GOLDEN);
-        // `supports()` must not claim what `capabilities()` leaves for a later
-        // step: #369's false claim lived in a hand-rolled `supports()`.
-        for capability in LATER {
-            assert!(
-                !backend.supports(capability),
-                "cassandra: supports({capability:?}) before its step declares it \
-                 (ADR-aacruzgon-0037)."
-            );
-        }
+        assert_supports_search_matches_declaration("cassandra", &backend);
     }
 
     /// The REST layer reads `ConditionalStorage::supports_conditional`, not the

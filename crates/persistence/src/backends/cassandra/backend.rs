@@ -555,27 +555,34 @@ impl CassandraBackend {
     /// delete soft) and `OptimisticLocking` (`If-Match` through `update`'s and
     /// `delete_versioned`'s compare-and-swap). Step 4 adds `Versioning`
     /// (`vread`, `list_versions`, `update_with_match` and `delete_with_match`;
-    /// ADR-sara-lahourpour-0002). A capability must never be declared for
-    /// behaviour that is planned or stubbed (`core/backend.rs`), so each other
-    /// one is added here, and to the golden list in
-    /// `tests/backend_capability_contract.rs`, in the commit of the step that
-    /// implements it: `BasicSearch`, `DateSearch` and `CursorPagination` at
-    /// Steps 6a to 6d (ADR-aacruzgon-0037). Those seven
-    /// are the end state (design, "Structs and enums": `BackendCapability`);
-    /// there is no `TokenSearch` or `UriSearch` variant, and `BasicSearch`
-    /// covers both. The CapabilityStatement reads this list (ADR-aacruzgon-0085):
-    /// `supports_search()` follows `BasicSearch` and `supports_history()`
-    /// follows `InstanceHistory`, so declaring either adds `search-type` and
-    /// the search parameters, or the history interactions, to `/metadata`.
-    /// `BasicSearch` is therefore declared only in Step 6's last commit,
-    /// together with the `serves_search_param` override (Step 7, phase 4),
-    /// not when Step 6a lands.
+    /// ADR-sara-lahourpour-0002). Step 6's last commit (Step 7, phase 4) adds
+    /// `BasicSearch`, `DateSearch` and `CursorPagination`, together with the
+    /// `serves_search_param` override in `search.rs`. `BasicSearch` waited for
+    /// that override because `/metadata` reads it, and declared alone it would
+    /// list every registered parameter (ADR-aacruzgon-0085); the other two
+    /// came with it because 6b's and 6d's modules could merge before
+    /// `search()` reached them (ADR-aacruzgon-0104). A capability must never
+    /// be declared for behaviour that is planned or stubbed
+    /// (`core/backend.rs`), and each one is pinned here and in the golden
+    /// list in `tests/backend_capability_contract.rs`. These seven are the
+    /// end state (design, "Structs and enums": `BackendCapability`;
+    /// ADR-aacruzgon-0037); there is no `TokenSearch` or `UriSearch` variant,
+    /// and `BasicSearch` covers both. The CapabilityStatement reads this list
+    /// (ADR-aacruzgon-0085): `supports_search()` follows `BasicSearch`, so
+    /// `/metadata` lists `search-type` and each parameter
+    /// `serves_search_param` answers `true` for, and `supports_history()`
+    /// follows `InstanceHistory`, which is not declared, so it lists no
+    /// history interaction. No REST code reads `DateSearch` or
+    /// `CursorPagination` (ADR-aacruzgon-0104).
     pub fn declared_capabilities() -> Vec<BackendCapability> {
         vec![
             BackendCapability::Crud,
             BackendCapability::Versioning,
             BackendCapability::OptimisticLocking,
             BackendCapability::SharedSchema,
+            BackendCapability::BasicSearch,
+            BackendCapability::DateSearch,
+            BackendCapability::CursorPagination,
         ]
     }
 
@@ -1525,9 +1532,9 @@ mod tests {
     #[test]
     fn declared_capabilities_are_exactly_those_implemented() {
         let declared = CassandraBackend::declared_capabilities();
-        // Step 3's two, Step 4's `Versioning` and the placement; the other
-        // three of the design's list arrive with their steps
-        // (ADR-aacruzgon-0037).
+        // Step 3's two, Step 4's `Versioning`, the placement, and Step 6's
+        // three, declared in its last commit: the design's seven
+        // (ADR-aacruzgon-0037, 0085, 0104).
         assert_eq!(
             declared,
             vec![
@@ -1535,12 +1542,12 @@ mod tests {
                 BackendCapability::Versioning,
                 BackendCapability::OptimisticLocking,
                 BackendCapability::SharedSchema,
+                BackendCapability::BasicSearch,
+                BackendCapability::DateSearch,
+                BackendCapability::CursorPagination,
             ]
         );
         for absent in [
-            BackendCapability::BasicSearch,
-            BackendCapability::DateSearch,
-            BackendCapability::CursorPagination,
             BackendCapability::Transactions,
             BackendCapability::InstanceHistory,
             BackendCapability::ConditionalCreate,

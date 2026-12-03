@@ -329,6 +329,7 @@ A letter after a D-number (D1 b, D9 a′) is one of that decision's options; the
 | DS-7 | PATCH works through `update`, and neither the design nor the roadmap named it (0060) |
 | DS-8 | `check_id`'s 400, where SQLite answers 201 (0064 item 1) |
 | DS-12 | The design said a missed compare-and-swap had written nothing; it has written V3 and its intent row (0051) |
+| MM-1 to MM-6, MD-1 to MD-6 | Not the matrix's: `step3_crud_through_rest`'s rows for tags and security labels kept across an update (HeliosSoftware/hfs#2562's `update_meta_merge.rs` cases) and for `$meta-delete` (`meta_operations.rs`), added with ADR-aacruzgon-0115 |
 
 ### Steps 4 and 5 in parallel: what Step 3 hands over (2026-11-07)
 
@@ -542,7 +543,7 @@ Steps 4 and 5 both build on Step 3 and can run at the same time: one person on S
 - `$export` at system, Patient and Group level and the bulk-data `instantiates` need a bulk-export job store, and `$bulk-submit` and `$bulk-submit-status` a bulk-submit job store, which a Cassandra deployment never wires (out of scope, `cassandra-discussion.md:42-43`);
 - `$sql-run` needs a SOF runner, and `start_cassandra` turns SOF off (ADR-aacruzgon-0040).
 
-Still over-advertised: `$meta-delete` when it removes a label (501 "Feature 'update_verbatim' is not implemented"). It needs `ResourceStorage::update_verbatim`, which no step implements yet, and no step owns dropping it from `/metadata`.
+`$meta-delete` is no longer over-advertised (ADR-aacruzgon-0115). Until then it answered 501 "Feature 'update_verbatim' is not implemented" whenever it had something to remove: a tag, a security label or a profile. Cassandra now overrides `ResourceStorage::update_verbatim`, which writes the body as given through `update`'s compare-and-swap, so each of those answers 200 with a new version, as on SQLite, and one with nothing to remove answers 200 and writes nothing, as before. The same entry makes Cassandra's `update` keep the current version's tags and security labels, as `ResourceStorage::update`'s contract and every other backend do (HeliosSoftware/hfs#2562); before, an update whose body left them out removed them. Both are tested through `hfs` by `step3_crud_through_rest`'s `MM` and `MD` rows (`meta_through_rest`).
 
 **Tasks.** In five phases (ADR-aacruzgon-0085), each in its own commit so the generic patch can be lifted out:
 1. `InstanceHistoryProvider::supports_history()` defaulted to `true`; Cassandra returns `false`, from its declared capabilities. The handler omits `history-instance`, `history-type` (the `AuditEvent` entry included) and `history-system`; `vread`, `versioning: versioned` and `readHistory: true` stay (`readHistory` is about vread of past versions, ADR-aacruzgon-0025). `build_capability_statement` and `create_minimal_routes` add `InstanceHistoryProvider` to their bound; `CompositeStorage` forwards the hook to its history providers. Done.

@@ -407,7 +407,7 @@ Without it, a late attempt makes the request report a lost race against itself: 
 
 ### 3.3 Update (`ResourceStorage::update(tenant, current, resource)`, `PUT /Patient/id`)
 
-REST has already read the row, checked `If-Match` (412 on a mismatch, before storage is called), and passes `current`, version `N`. `Operation::Update`. `K(N)` is the `index_keys` of one R1 of `resources` (G22; section 2 says what to do when R1 shows another version). Steps: R1; V3 rewrites `N` from R1, with its `write_id` and that `K(N)` (G40, ADR-aacruzgon-0061); I1; C2 with `IF version_id = N AND deleted_at = 0`, writing `K(N+1)`; V1 for `N+1` with `K(N+1)`; delete `K(N) \ K(N+1)` and insert `K(N+1)` at `ts(N+1)`; I2.
+REST has already read the row, checked `If-Match` (412 on a mismatch, before storage is called), and passes `current`, version `N`. `Operation::Update`. `K(N)` is the `index_keys` of one R1 of `resources` (G22; section 2 says what to do when R1 shows another version). Steps: R1; V3 rewrites `N` from R1, with its `write_id` and that `K(N)` (G40, ADR-aacruzgon-0061); I1; C2 with `IF version_id = N AND deleted_at = 0`, writing `K(N+1)`; V1 for `N+1` with `K(N+1)`; delete `K(N) \ K(N+1)` and insert `K(N+1)` at `ts(N+1)`; I2. The new body first takes the `meta.tag` and `meta.security` of R1's `data` (`merge_update_meta`, HeliosSoftware/hfs#2562; ADR-aacruzgon-0115), so `K(N+1)` is extracted from the merged body; `update_verbatim` (`$meta-delete`) skips that merge and is otherwise this same path. In `create_or_update` (3.5) each turn merges from its own R1, the row its CAS is conditioned on.
 
 | CAS result | Meaning | Returned |
 | --- | --- | --- |

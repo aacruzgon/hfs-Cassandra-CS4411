@@ -87,6 +87,8 @@ mod consistency;
 mod crash_tests;
 mod delete;
 mod errors;
+#[cfg(test)]
+mod failure_tests;
 mod index_keys;
 mod read;
 mod repair;

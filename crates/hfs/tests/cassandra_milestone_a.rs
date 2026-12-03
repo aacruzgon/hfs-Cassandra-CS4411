@@ -893,9 +893,10 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     // under lenient, so this departs from a SHOULD (`coverage.md` section 6;
     // ADR-anastasiabryz-0009). HeliosSoftware/hfs#2594, open, would make this
     // a 200 that drops `name` from the query and the self link and reports
-    // it, under lenient only (ADR-aacruzgon-0106). This row changes once both
-    // #2594 and Cassandra's `serves_search_param` override (Step 7 phase 4)
-    // are in, since Cassandra keeps the hook's default `true` until then.
+    // it, under lenient only (ADR-aacruzgon-0106). This row changes once
+    // #2594 is in: #2594 reads `serves_search_param`, and Cassandra's
+    // override, in since Step 6's last commit (#177), already answers `false`
+    // for a string parameter. REST's search path doesn't ask the hook today.
     let lenient = rest
         .send(
             rest.client
@@ -2567,7 +2568,13 @@ fn search_statement_rows(statement: &Value, hfs: &Hfs) {
     // (`build_common_search_params`, `capabilities.rs`), not from the
     // registry. Its search answers because the registry's embedded
     // `_profile` is `uri` on every version and wins over the R5 and R6 spec
-    // bundles' `reference` (roadmap Step 6, 6c URI).
+    // bundles' `reference` (roadmap Step 6, 6c URI). That `uri` departs from
+    // R5's own definition, which types `_profile` `reference` (R5
+    // search.html#_profile), as R6's bundle does: `searchParam.type` "SHALL
+    // be the same as the type in the search parameter definition" (R5
+    // capabilitystatement-definitions.html, the same in R4 and R4B). So on R5
+    // and R6 the control row below, `CS-4:patient-lists-token-date-uri`, pins
+    // upstream's list, on every backend.
     let unserved: Vec<String> = types
         .iter()
         .flat_map(params)

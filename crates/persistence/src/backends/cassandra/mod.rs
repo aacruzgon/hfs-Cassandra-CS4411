@@ -40,37 +40,44 @@
 //! [`BackendError::UnsupportedCapability`](crate::error::BackendError), which
 //! the REST layer answers with 501: in `search` and `search_count`, `_filter`,
 //! `_contained=true|both`, and a query with `_has` or `_list` from a direct
-//! caller (REST turns `_list`, `_in` and `_has` into an `_id` filter first,
-//! since `supports_native_reverse_chains` stays `false`);
-//! `_text` and `_content` with `SearchError::TextSearchNotAvailable`; and
-//! `_include` and `_revinclude` with `SearchError::IncludeNotSupported`. A
-//! parameter of another type, any modifier, `_offset`, and a `_sort` other
-//! than the native order are refused with 400 (`validate` in `search.rs`;
-//! `search_param_registry` is real). The traits in `stubs.rs` refuse for
-//! good, since none is planned: conditional operations, `_include` and
-//! `_revinclude`, history, and bulk export; a transaction Bundle is refused
-//! with `TransactionError::AtomicityUnsupported` instead. All
-//! `VersionedStorage` methods are overridden. Among the `ResourceStorage`
-//! defaults, `count_by_types` and `tenant_has_resources` count through `count`,
-//! `count_by_day` and `list_tenants` answer empty, and `update_verbatim`
-//! (which `$meta-delete` needs to remove a label) and the tenant-registry
-//! writes refuse.
+//! caller (over HTTP, REST resolves `_list`, `_in` (from R5) and `_has` into an
+//! `_id` filter first, so they reach `search` only from a direct caller; for
+//! `_has` because `supports_native_reverse_chains` stays `false`); `_text` and
+//! `_content` with `SearchError::TextSearchNotAvailable`; and `_include` and
+//! `_revinclude` with `SearchError::IncludeNotSupported`. A parameter of
+//! another type, any modifier, `_offset`, and a `_sort` other than the native
+//! order are refused with 400 (`validate` in `search.rs`;
+//! `search_param_registry` is real). A page, `_count=0` or `_summary=count`
+//! past `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` (an `_id` list longer than the
+//! cap included) answers 422 `TooManyResults` (a `_total` count past it is left
+//! out instead, and the page served), a cursor `search` did not mint 400
+//! `InvalidCursor`, and a chain 400 at its reference hop;
+//! `docs/Cassandra/schema/coverage.md` sections 5 and 6 list them all. The
+//! traits in `stubs.rs` refuse for good, since none is planned: conditional
+//! operations, `_include` and `_revinclude`, history, and bulk export; a
+//! transaction Bundle is refused with `TransactionError::AtomicityUnsupported`
+//! instead. All `VersionedStorage` methods are overridden. Among the
+//! `ResourceStorage` defaults, `count_by_types` and `tenant_has_resources`
+//! count through `count`, `count_by_day` and `list_tenants` answer empty, and
+//! `update_verbatim` (which `$meta-delete` needs to remove a label) and the
+//! tenant-registry writes refuse.
 //!
 //! `/metadata` reads the declaration. `declared_capabilities()`
 //! (`backend.rs`) names `BasicSearch`, `DateSearch` and `CursorPagination`.
 //! `BasicSearch` turns `supports_search` on, so the CapabilityStatement lists
 //! `search-type` and the parameters `serves_search_param` (`search.rs`)
-//! answers `true` for; no REST code reads the other two (ADR-aacruzgon-0104).
-//! `InstanceHistory` is not declared, so `supports_history` is `false` and no
-//! history interaction is listed.
+//! answers `true` for, and Patient `$everything` (ADR-aacruzgon-0113); no REST
+//! code reads the other two (ADR-aacruzgon-0104). `InstanceHistory` is not
+//! declared, so `supports_history` is `false` and no history interaction is
+//! listed.
 //!
 //! Roadmap row 6.5 groups live entries in `resources_by_type` by tenant and
 //! resource type (`tenant_discovery.rs`). The grouped counts support
 //! `count_by_tenant` and live-resource discovery for the Tenants UI and console
 //! metrics.
 //!
-//! Besides the roadmap's open rows in Steps 5 to 7, what comes next is Step
-//! 8: the benchmarks, the failure tests on the single node and the three-node
+//! Besides the roadmap's other open rows, what comes next is Step 8: the
+//! benchmarks, the failure tests on the single node and the three-node
 //! cluster, the demo, and the Inferno and US Core runs (rows 8.1 to 8.12).
 //!
 //! [`CassandraBackend::cas_stats`] and [`CassandraBackend::statement_counts`]

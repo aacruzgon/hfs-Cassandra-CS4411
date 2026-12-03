@@ -577,7 +577,8 @@ async fn step3_crud_through_rest() {
 /// validation, a cursor the backend did not mint is 400 (#129), and a search
 /// over the candidate cap is 422 (G27). Its last rows start their own `hfs`
 /// with the cap at 5: with `_total`, a count past the cap serves the page
-/// without `Bundle.total` (ADR-aacruzgon-0108).
+/// without `Bundle.total` (ADR-aacruzgon-0108). Before them, row 6a's
+/// system-only token rows run on the first `hfs` (ADR-aacruzgon-0091).
 #[tokio::test]
 async fn step6_search_rejections_through_rest() {
     let _lock;
@@ -598,6 +599,7 @@ async fn step6_search_rejections_through_rest() {
     hfs.wait_until_serving().await;
     let rest = Rest::new(&hfs);
     search_rejections_through_rest(&rest).await;
+    system_only_tokens_through_rest(&rest).await;
     drop(rest);
     drop(hfs);
     total_past_the_cap_serves_the_page_through_rest(&contact_point).await;
@@ -951,6 +953,133 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
             .unwrap_or("-"),
         hfs,
     );
+}
+
+/// Row 6a and ADR-aacruzgon-0091 through a real `hfs`: `[system]|` matches
+/// "any element where the value of [system] matches the system property of
+/// the Identifier or Coding" (search.html#token, the same in R4, R4B and R5),
+/// and `Identifier.value` and `Coding.code` are optional, so an Identifier
+/// with a system and no value, and a Coding with a system and no code, are
+/// found by it. The index keeps a `token_system_index` row with code `''` for
+/// each (ADR-aacruzgon-0091), and REST stores them as sent, since the shared
+/// converter emits them (HeliosSoftware/hfs#3026, in the fork from #136 and
+/// upstream's own code since the sync of 2026-11-30; ADR-aacruzgon-0103,
+/// 0111). `[system]|[code]` and `[code]` are the
+/// controls: they find only the resources that have a value or code. The
+/// backend-level cases are `tests/cassandra/search_token.rs`'s
+/// `cassandra_system_only_tokens_match_system_pipe`; these are the REST-level
+/// test ADR-aacruzgon-0091 asks for once Step 6 serves `system|` (#130, #156).
+async fn system_only_tokens_through_rest(rest: &Rest<'_>) {
+    const MRN: &str = "http://hospital.example/mrn";
+    const OTHER: &str = "http://hospital.example/other";
+    const LOINC: &str = "http://loinc.org";
+    let hfs = rest.hfs;
+    let s = unique_suffix();
+    let id = |name: &str| format!("so-{name}-{s}");
+    let (sys_only, sys_value, other) = (id("a"), id("b"), id("c"));
+    let (coding_sys_only, coding_coded) = (id("d"), id("e"));
+    let seeds = [
+        (
+            format!("Patient/{sys_only}"),
+            json!({"resourceType": "Patient", "id": sys_only,
+                "identifier": [{"system": MRN}]}),
+        ),
+        (
+            format!("Patient/{sys_value}"),
+            json!({"resourceType": "Patient", "id": sys_value,
+                "identifier": [{"system": MRN, "value": "123"}]}),
+        ),
+        (
+            format!("Patient/{other}"),
+            json!({"resourceType": "Patient", "id": other,
+                "identifier": [{"system": OTHER, "value": "123"}]}),
+        ),
+        (
+            format!("Observation/{coding_sys_only}"),
+            json!({"resourceType": "Observation", "id": coding_sys_only, "status": "final",
+                "code": {"coding": [{"system": LOINC}]}}),
+        ),
+        (
+            format!("Observation/{coding_coded}"),
+            json!({"resourceType": "Observation", "id": coding_coded, "status": "final",
+                "code": {"coding": [{"system": LOINC, "code": "1234-5"}]}}),
+        ),
+    ];
+    for ((path, body), name) in seeds.iter().zip(["a", "b", "c", "d", "e"]) {
+        let answer = rest.put(path, body, &[]).await;
+        spec(
+            &format!("S6a-0091-seed-{name}"),
+            true,
+            answer.status.is_success(),
+            hfs,
+        );
+    }
+
+    // REST stored the system-only Identifier and Coding as sent.
+    let stored = rest.get(&format!("Patient/{sys_only}")).await;
+    spec(
+        "S6a-0091-stored-identifier",
+        json!([{"system": MRN}]),
+        &stored.body["identifier"],
+        hfs,
+    );
+    let stored = rest.get(&format!("Observation/{coding_sys_only}")).await;
+    spec(
+        "S6a-0091-stored-coding",
+        json!([{"system": LOINC}]),
+        &stored.body["code"]["coding"],
+        hfs,
+    );
+
+    // `|` is sent as `%7C`, so the request names the separator exactly.
+    let sorted = |ids: &[&String]| {
+        let mut ids: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
+        ids.sort_unstable();
+        ids.join(",")
+    };
+    let rows = [
+        (
+            "S6a-0091-identifier-system-only",
+            format!("Patient?identifier={MRN}%7C"),
+            sorted(&[&sys_only, &sys_value]),
+        ),
+        (
+            "S6a-0091-identifier-system-and-value",
+            format!("Patient?identifier={MRN}%7C123"),
+            sorted(&[&sys_value]),
+        ),
+        (
+            "S6a-0091-identifier-other-system-only",
+            format!("Patient?identifier={OTHER}%7C"),
+            sorted(&[&other]),
+        ),
+        (
+            "S6a-0091-identifier-value-control",
+            "Patient?identifier=123".to_owned(),
+            sorted(&[&sys_value, &other]),
+        ),
+        (
+            "S6a-0091-code-system-only",
+            format!("Observation?code={LOINC}%7C"),
+            sorted(&[&coding_sys_only, &coding_coded]),
+        ),
+        (
+            "S6a-0091-code-system-and-code-control",
+            format!("Observation?code={LOINC}%7C1234-5"),
+            sorted(&[&coding_coded]),
+        ),
+    ];
+    for (row, path, expected) in rows {
+        let answer = rest.get(&path).await;
+        spec(row, 200, answer.code(), hfs);
+        spec(
+            &format!("{row}-searchset"),
+            "Bundle searchset",
+            searchset(&answer),
+            hfs,
+        );
+        spec(&format!("{row}-ids"), expected, entry_ids(&answer), hfs);
+    }
 }
 
 /// ADR-aacruzgon-0108 through a real `hfs`, with the candidate cap set to 5 by

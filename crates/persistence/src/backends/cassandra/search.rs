@@ -2100,6 +2100,10 @@ mod validation_tests {
                 SearchModifier::Contains,
             ),
             (
+                param("_profile", SearchParamType::Uri, "true"),
+                SearchModifier::Missing,
+            ),
+            (
                 param("_id", SearchParamType::Token, "abc"),
                 SearchModifier::Not,
             ),

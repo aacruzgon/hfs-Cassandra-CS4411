@@ -756,8 +756,8 @@ async fn sweep_tenant(
 ///   could not read, an intent it could not finish), which a loaded cluster
 ///   can give, is run once more; an invariant failure is not.
 ///
-/// Prints `[race sweep case=<case> swept=<bool> …]` for the CI logs; `case`
-/// is `key=value` pairs with no other spaces, as `ci-report.py` reads them.
+/// Prints `[race sweep case=<case> swept=<bool> …]` for the CI logs, in the
+/// `key=value` form of the `[cas …]` lines; `case` has no other spaces.
 pub async fn settle_race(
     backend: &CassandraBackend,
     session: &TestSession,

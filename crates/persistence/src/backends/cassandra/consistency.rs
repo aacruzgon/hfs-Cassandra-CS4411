@@ -2878,10 +2878,13 @@ mod tests {
 
     /// An id listed in `Scope::Resources` that has no `resources` row but
     /// does have an index row counts as absent, not skipped, and its row is
-    /// reported as a stray (rule 2). The control checks the same tenant in
-    /// `Scope::Tenant`, where the row reaches the same defect through the
-    /// unknown-id branch instead. The tenant is `test-planted-`, so the
-    /// post-suite check skips the planted row.
+    /// reported as a stray (rule 2) and counted in `rows_checked`. The
+    /// negative case lists the seeded `Patient/p`, live and clean in the
+    /// same tenant, which is not absent and has no defect. The second
+    /// positive checks the same tenant in `Scope::Tenant`, where the row
+    /// reaches the same defect through the unknown-id branch instead. The
+    /// tenant is `test-planted-`, so the post-suite check skips the planted
+    /// row.
     #[tokio::test]
     async fn an_absent_listed_id_with_rows_is_reported_as_a_stray() {
         let Some(backend) = backend().await else {
@@ -2900,7 +2903,22 @@ mod tests {
         )
         .await;
         assert_eq!(report.absent, 1, "{report}");
+        // The one row planted for `ghost`.
+        assert_eq!(report.rows_checked, 1, "{report}");
         assert_eq!(report.kinds(), vec!["stray_row"], "{report}");
+        let clean = index_consistency(
+            &backend,
+            &t,
+            Scope::Resources(&[("Patient", "p")]),
+            ScanMode::Full,
+            Registry::Fixed,
+        )
+        .await;
+        assert_eq!(
+            (clean.live, clean.absent, clean.kinds()),
+            (1, 0, Vec::<&str>::new()),
+            "{clean}"
+        );
         let whole = check(&backend, &t).await;
         assert_eq!(whole.kinds(), vec!["stray_row"], "{whole}");
     }

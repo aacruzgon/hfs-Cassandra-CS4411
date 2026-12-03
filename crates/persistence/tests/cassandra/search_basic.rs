@@ -23,8 +23,10 @@
 //!
 //! Every assertion is upstream's, unchanged. Like upstream's, the `lt`,
 //! `gt`, `le`, `ge`, range, year-precision and `status` tests check only the
-//! resources they get back, and pass on an empty page; `test_date_search_eq`,
-//! the token and the meta-parameter tests check counts or a non-empty page.
+//! resources they get back, and pass on an empty page, and
+//! `test_token_search_no_results` and `test_tag_with_no_match_returns_empty`
+//! expect one; `test_date_search_eq` and the other token and meta-parameter
+//! tests check a count or a non-empty page.
 //! The prefixes themselves are pinned by `search_date.rs`'s
 //! `date_parity_day_boundaries` and `date_parity_periods`.
 //!

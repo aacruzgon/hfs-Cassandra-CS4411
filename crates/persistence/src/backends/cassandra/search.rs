@@ -473,6 +473,29 @@ fn serves_param(code: &str, param_type: SearchParamType) -> bool {
     refusal_by_name(code).is_none() && SUPPORTED_PARAM_TYPES.contains(&param_type)
 }
 
+/// The `searchParam` list of `resource_search_capabilities`: each definition
+/// [`serves_param`] serves, once per code, the first one kept. So it agrees
+/// with `serves_search_param` and [`validate`], by-name refusals included
+/// (R4B's bundle types `_filter` `token`). No modifiers: every one is
+/// refused with 400 (design, rejection).
+fn capability_params<'a>(
+    definitions: impl IntoIterator<Item = &'a SearchParameterDefinition>,
+) -> Vec<SearchParamFullCapability> {
+    let mut search_params: Vec<SearchParamFullCapability> = Vec::new();
+    for param in definitions {
+        if !serves_param(&param.code, param.param_type)
+            || search_params.iter().any(|p| p.name == param.code)
+        {
+            continue;
+        }
+        search_params.push(
+            SearchParamFullCapability::new(&param.code, param.param_type)
+                .with_definition(&param.url),
+        );
+    }
+    search_params
+}
+
 /// Whether `query`'s `_sort` asks for the order the search returns anyway
 /// (C9): no `_sort`, or exactly `-_lastUpdated` when the order is
 /// `(last_updated DESC, id DESC)`. That is every search except a date-only
@@ -667,19 +690,12 @@ impl SearchCapabilityProvider for CassandraBackend {
             return None;
         }
 
-        let mut search_params: Vec<SearchParamFullCapability> = Vec::new();
-        for param in params.iter().chain(common_params.iter()) {
-            if !SUPPORTED_PARAM_TYPES.contains(&param.param_type)
-                || search_params.iter().any(|p| p.name == param.code)
-            {
-                continue;
-            }
-            // No modifiers: every one is refused with 400 (design, rejection).
-            search_params.push(
-                SearchParamFullCapability::new(&param.code, param.param_type)
-                    .with_definition(&param.url),
-            );
-        }
+        let search_params = capability_params(
+            params
+                .iter()
+                .chain(common_params.iter())
+                .map(|param| param.as_ref()),
+        );
 
         Some(
             ResourceSearchCapabilities::new(resource_type)
@@ -2318,6 +2334,46 @@ mod validation_tests {
     /// treats apart. Modifiers are left out: every one is refused, and the
     /// hook is asked about a parameter without one. A URI parameter passes
     /// both, and `uri::compile` serves it since #166 (`f97573dc5`).
+    /// `resource_search_capabilities` lists what the hook serves. R4B's
+    /// bundle types `_filter` `token`, which type alone would keep; under
+    /// every type, `_text`, `_content` and `_filter` are left out by name,
+    /// and a token, date and URI control is kept once.
+    #[test]
+    fn capability_params_leave_out_what_validate_refuses_by_name() {
+        let definition = |code: &str, param_type| {
+            SearchParameterDefinition::new(
+                format!("http://example.org/SearchParameter/{code}"),
+                code,
+                param_type,
+                format!("Resource.{code}"),
+            )
+            .with_base(["Resource"])
+        };
+        let mut definitions = vec![
+            definition("gender", SearchParamType::Token),
+            definition("birthdate", SearchParamType::Date),
+            definition("_profile", SearchParamType::Uri),
+        ];
+        for code in ["_text", "_content", "_filter"] {
+            for param_type in every_param_type() {
+                definitions.push(definition(code, param_type));
+            }
+        }
+        definitions.push(definition("gender", SearchParamType::Token));
+        let listed: Vec<(String, SearchParamType)> = capability_params(&definitions)
+            .into_iter()
+            .map(|param| (param.name, param.param_type))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("gender".to_string(), SearchParamType::Token),
+                ("birthdate".to_string(), SearchParamType::Date),
+                ("_profile".to_string(), SearchParamType::Uri),
+            ]
+        );
+    }
+
     #[test]
     fn serves_search_param_agrees_with_validate() {
         // A date `validate_date_values` accepts, which is also a token,

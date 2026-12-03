@@ -2574,7 +2574,7 @@ fn search_statement_rows(statement: &Value, hfs: &Hfs) {
     // be the same as the type in the search parameter definition" (R5
     // capabilitystatement-definitions.html, the same in R4 and R4B). So on R5
     // and R6 the control row below, `CS-4:patient-lists-token-date-uri`, pins
-    // upstream's list, on every backend.
+    // upstream's list (HeliosSoftware/hfs#3437), on every backend.
     let unserved: Vec<String> = types
         .iter()
         .flat_map(params)

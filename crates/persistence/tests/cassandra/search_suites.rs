@@ -13,7 +13,7 @@
 //!   depend on it (search.html#total).
 //! - `meta_params_suite.rs`: `_source`, `_profile`, `_tag` and `_security`
 //!   each match the resource carrying the value and nothing else
-//!   (search.html#all). Ignored until URI search (6c, #131).
+//!   (search.html#all). Runs since URI search, #166 (`f97573dc5`).
 //!
 //! No test here gates on `BasicSearch`, `DateSearch` or `CursorPagination`,
 //! which Step 6's last commit declares (ADR-aacruzgon-0104).
@@ -77,9 +77,8 @@ async fn cassandra_total_is_reported_only_when_requested() {
 /// only as a whole; this test runs it unchanged rather than split. 6a's copy
 /// of the token half is `search_token.rs`.
 ///
-/// Remove the `#[ignore]` when 6c (#131) merges.
+/// It runs since URI search, #166 (`f97573dc5`).
 #[tokio::test]
-#[ignore = "needs URI search (6c, #131) for _profile and _source"]
 async fn cassandra_meta_parameters_match_only_their_carrier() {
     let Some(backend) = backend_or_skip("cassandra_meta_parameters_match_only_their_carrier").await
     else {

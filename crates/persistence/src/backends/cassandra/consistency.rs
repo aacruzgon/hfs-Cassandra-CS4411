@@ -2876,6 +2876,102 @@ mod tests {
         }
     }
 
+    /// An id listed in `Scope::Resources` that has no `resources` row but
+    /// does have an index row counts as absent, not skipped, and its row is
+    /// reported as a stray (rule 2) and counted in `rows_checked`. The
+    /// negative case lists the seeded `Patient/p`, live and clean in the
+    /// same tenant, which is not absent and has no defect. The second
+    /// positive checks the same tenant in `Scope::Tenant`, where the row
+    /// reaches the same defect through the unknown-id branch instead. The
+    /// tenant is `test-planted-`, so the post-suite check skips the planted
+    /// row.
+    #[tokio::test]
+    async fn an_absent_listed_id_with_rows_is_reported_as_a_stray() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let t = tenant_id("planted-consistency-absent-stray");
+        let (_, lu1, ts1, _) = seeded(&backend, &t).await;
+        plant_x1(&backend, &t, lu1, "ghost", 1, ts1).await;
+        let report = index_consistency(
+            &backend,
+            &t,
+            Scope::Resources(&[("Patient", "ghost")]),
+            ScanMode::Full,
+            Registry::Fixed,
+        )
+        .await;
+        assert_eq!(report.absent, 1, "{report}");
+        // The one row planted for `ghost`.
+        assert_eq!(report.rows_checked, 1, "{report}");
+        assert_eq!(report.kinds(), vec!["stray_row"], "{report}");
+        let clean = index_consistency(
+            &backend,
+            &t,
+            Scope::Resources(&[("Patient", "p")]),
+            ScanMode::Full,
+            Registry::Fixed,
+        )
+        .await;
+        assert_eq!(
+            (clean.live, clean.absent, clean.kinds()),
+            (1, 0, Vec::<&str>::new()),
+            "{clean}"
+        );
+        let whole = check(&backend, &t).await;
+        assert_eq!(whole.kinds(), vec!["stray_row"], "{whole}");
+    }
+
+    /// Rule 6 compares a row's write time with the `write_ts` of the version
+    /// its tag names, not only the current version's: a type row tagged with
+    /// version 1 of a resource now at version 2, written at the wrong time,
+    /// is reported as `wrong_write_time` against version 1's `write_ts`.
+    /// The tenant is `test-planted-`, so the post-suite check skips it.
+    #[tokio::test]
+    async fn an_older_tagged_row_at_the_wrong_write_time_is_reported() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let t = tenant_id("planted-consistency-old-tag-write-time");
+        let (stored, lu1, ts1, _) = seeded(&backend, &t).await;
+        backend
+            .update(&context(&t), &stored, changed())
+            .await
+            .expect("update p");
+        let ts2 = backend
+            .read_resource_row(&t, "Patient", "p")
+            .await
+            .unwrap()
+            .unwrap()
+            .write_ts
+            .expect("write_ts");
+        assert!(ts2 > ts1);
+        // Version 1's type row, deleted by the update at `ts2`, planted back
+        // with tag 1 above that tombstone, so it is written at `ts2 + 5`, not
+        // at version 1's `ts1`.
+        plant_x1(&backend, &t, lu1, "p", 1, ts2 + 5).await;
+        let report = check(&backend, &t).await;
+        assert_eq!(
+            report.kinds(),
+            vec!["stray_row", "wrong_write_time"],
+            "{report}"
+        );
+        let wrong = report
+            .defects
+            .iter()
+            .find_map(|defect| match defect {
+                Defect::WrongWriteTime { row, expected } => Some((row, *expected)),
+                _ => None,
+            })
+            .expect("a wrong_write_time defect");
+        assert_eq!(
+            (wrong.0.version_id, wrong.0.written, wrong.1),
+            (1, ts2 + 5, ts1)
+        );
+    }
+
     /// A `Full` scan scoped to some ids drops the other ids' rows before
     /// decoding them, so a row of another id that cannot be decoded does not
     /// fail the check. The rows are type rows with no `version_id`, of

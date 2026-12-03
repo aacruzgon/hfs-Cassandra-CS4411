@@ -2894,7 +2894,13 @@ const LISTED_SEARCHES_AT_ONCE: usize = 8;
 /// is compared with what the search modules answer, not with `validate`
 /// alone, so a listed parameter that a module answers 400 or 501 fails here.
 /// `2020` parses as every type Cassandra lists: a code, a year and a relative
-/// URI; `_list=2020` and `_in=2020` name a List that does not exist. The
+/// URI; `_list=2020` and `_in=2020` name a List that does not exist. Each
+/// search sends `Prefer: handling=strict`, which upstream's check does not:
+/// leniently, REST drops a parameter it does not know and answers 200
+/// (`unknown_search_params`, `crates/rest/src/handlers/search.rs`), so a
+/// listed name REST does not recognise would pass; strictly it is a 400 here.
+/// The strict and lenient answers agree for every listed parameter on R4 to
+/// R6, `_list` and R5's `_in` included, since REST resolves both. The
 /// statement "SHALL" say what the server supports
 /// (https://hl7.org/fhir/R4/http.html, the same in R4B and R5), and a client
 /// is to consult it before relying on a parameter
@@ -2936,6 +2942,7 @@ async fn listed_searches_through_rest(rest: &Rest<'_>) {
             let search = format!("{resource_type}?{name}=2020");
             match client
                 .get(&url)
+                .header("Prefer", "handling=strict")
                 .query(&[(name.as_str(), "2020"), ("_count", "1")])
                 .send()
                 .await

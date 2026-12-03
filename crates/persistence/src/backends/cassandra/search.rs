@@ -465,9 +465,9 @@ fn refusal_by_name(name: &str) -> Option<StorageError> {
 /// for it. Every modifier is refused, but the hook is asked about a
 /// parameter without one, and `modifiers_for_param_type` advertises none.
 ///
-/// The answer follows [`validate`], not the modules: a URI parameter is
-/// `true` here though `uri::compile` answers 501 until 6c (#131) lands, so
-/// the commit that declares `BasicSearch` must merge with or after 6c.
+/// The answer follows [`validate`], not the modules. Since 6c (#166,
+/// `f97573dc5`) every type it answers `true` for has a module, URI
+/// included, so the two agree.
 fn serves_param(code: &str, param_type: SearchParamType) -> bool {
     refusal_by_name(code).is_none() && SUPPORTED_PARAM_TYPES.contains(&param_type)
 }
@@ -508,7 +508,8 @@ impl SearchProvider for CassandraBackend {
     /// (#514): one declaration, which `/metadata` reads. Cassandra does not
     /// declare it until Step 6's last commit (Step 7's phase 4,
     /// ADR-aacruzgon-0085, 0104), though `search` already serves `_id`,
-    /// `_lastUpdated`, the unfiltered search and date. Until then `/metadata`
+    /// `_lastUpdated`, the unfiltered search and the date, token and URI
+    /// parameters. Until then `/metadata`
     /// lists no `search-type`, `searchParam`, `searchInclude` or
     /// `searchRevInclude`. That commit turns this `true` (roadmap Step 7,
     /// row 7.2), and `/metadata` then lists what `serves_search_param`
@@ -2312,7 +2313,7 @@ mod validation_tests {
     /// hook answers `false`, for every type and for the names `validate`
     /// treats apart. Modifiers are left out: every one is refused, and the
     /// hook is asked about a parameter without one. A URI parameter passes
-    /// both here though `uri::compile` answers 501 until 6c (#131).
+    /// both, and `uri::compile` serves it since #166 (`f97573dc5`).
     #[test]
     fn serves_search_param_agrees_with_validate() {
         // A date `validate_date_values` accepts, which is also a token,

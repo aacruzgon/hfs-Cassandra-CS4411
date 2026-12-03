@@ -54,7 +54,10 @@ use cdrs_tokio::types::map::Map;
 use cdrs_tokio::types::rows::Row;
 use cdrs_tokio::types::value::Value;
 use cdrs_tokio::types::{AsRustType, IntoRustByName};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use helios_persistence::backends::cassandra::{
+    CasStats, CassandraBackend, SweepOptions, SweepReport, SweepScope,
+};
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -657,6 +660,138 @@ pub async fn pending_version(
         }
     }
     Ok(None)
+}
+
+/// The intent rows `pending_index_writes` keeps for `tenant` enqueued at or
+/// after `since`, as `(resource_type, id, version_id)`. Reads this hour's and
+/// the previous hour's buckets, every shard, as [`pending_version`] does, but
+/// only from `since` on: `enqueued_at` leads the clustering key so that a
+/// reader skips the tombstones of finished intents (`schema.cql`).
+pub async fn intents_of(
+    session: &TestSession,
+    tenant: &TenantContext,
+    since: DateTime<Utc>,
+) -> Result<Vec<(String, String, i32)>, String> {
+    let tenant_id = tenant.tenant_id().as_str();
+    // Whole milliseconds, as `sweep_pass` reads them.
+    let from = since.format("%Y-%m-%d %H:%M:%S%.3f+0000");
+    let now = Utc::now();
+    let mut kept = Vec::new();
+    for at in [now - chrono::Duration::hours(1), now] {
+        let bucket = at.format("%Y-%m-%dT%H").to_string();
+        for shard in 0..INTENT_SHARDS {
+            let intents = select_values(
+                session,
+                &format!(
+                    "SELECT tenant_id, resource_type, id, version_id \
+                     FROM {KEYSPACE}.pending_index_writes WHERE bucket = ? AND shard = ? \
+                     AND enqueued_at >= minTimeuuid('{from}')"
+                ),
+                vec![Value::from(bucket.as_str()), Value::from(shard)],
+            )
+            .await?;
+            for intent in &intents {
+                if text(intent, "tenant_id")? == tenant_id {
+                    kept.push((
+                        text(intent, "resource_type")?,
+                        text(intent, "id")?,
+                        int(intent, "version_id")?,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// Whether a grace-0 sweep is safe after attempts whose counters moved by
+/// `delta` (issue #89, ADR-aacruzgon-0081): not when an attempt ended on
+/// HFS's own deadline or a dropped connection
+/// (`CasStats::client_side_unknowns`), since its compare-and-swap may still be
+/// waiting at a coordinator. An unknown outcome the node itself answered does
+/// not block it. `Err` carries the reason.
+pub fn grace_zero_is_safe(delta: &CasStats) -> Result<(), String> {
+    match delta.client_side_unknowns() {
+        0 => Ok(()),
+        n => Err(format!(
+            "{n} attempt(s) ended on HFS's own deadline or a dropped connection \
+             (unknown_deadline={}, unknown_connection={}), so a grace-0 sweep is not safe",
+            delta.unknown_deadline, delta.unknown_connection
+        )),
+    }
+}
+
+/// One `sweep_pass` over `tenant` only, at grace 0, from `since` (SW28).
+async fn sweep_tenant(
+    backend: &CassandraBackend,
+    tenant: &TenantContext,
+    since: DateTime<Utc>,
+    case: &str,
+) -> SweepReport {
+    backend
+        .sweep_pass(SweepOptions {
+            scope: SweepScope::Tenants(vec![tenant.tenant_id().as_str().to_string()]),
+            grace: Duration::ZERO,
+            // `sweep_pass` reads whole milliseconds: an intent stamped in
+            // this one is still in the window.
+            now: Utc::now() + chrono::Duration::milliseconds(1),
+            since,
+            allow_short_grace: true,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{case}: the grace-0 pass was refused: {error}"))
+}
+
+/// Settles one race round on Cassandra (issue #89): the one scoped sweep of
+/// SW28 and RV19 (ADR-sam-michaels-0006), with ADR-aacruzgon-0081's wider
+/// precondition. Call it once every writer of the round has returned, with
+/// `since` and `before` taken before the round's first write.
+///
+/// - If an attempt since `before` ended on HFS's own deadline or a dropped
+///   connection ([`grace_zero_is_safe`]), nothing is swept, and the reason is
+///   returned as `Err`.
+/// - Otherwise one `sweep_pass` over `tenant` only, at grace 0, from `since`,
+///   must finish every intent in scope, and no intent enqueued since `since`
+///   may be left for `tenant`. A pass with transient failures (a slice it
+///   could not read, an intent it could not finish), which a loaded cluster
+///   can give, is run once more; an invariant failure is not.
+///
+/// Prints `[race sweep case=<case> swept=<bool> …]` for the CI logs, in the
+/// `key=value` form of the `[cas …]` lines; `case` has no other spaces.
+pub async fn settle_race(
+    backend: &CassandraBackend,
+    session: &TestSession,
+    tenant: &TenantContext,
+    since: DateTime<Utc>,
+    before: &CasStats,
+    case: &str,
+) -> Result<SweepReport, String> {
+    let delta = backend.cas_stats().since(before);
+    if let Err(reason) = grace_zero_is_safe(&delta) {
+        eprintln!(
+            "[race sweep case={case} swept=false client_side_unknowns={}]",
+            delta.client_side_unknowns()
+        );
+        return Err(reason);
+    }
+    let mut report = sweep_tenant(backend, tenant, since, case).await;
+    if !report.is_complete() && report.invariant == 0 {
+        eprintln!("[race sweep case={case} swept=true retry=true] {report}");
+        report = sweep_tenant(backend, tenant, since, case).await;
+    }
+    eprintln!("[race sweep case={case} swept=true] {report}");
+    assert!(
+        report.is_complete(),
+        "{case}: the sweep finishes every intent in scope: {report}"
+    );
+    let left = intents_of(session, tenant, since)
+        .await
+        .unwrap_or_else(|error| panic!("{case}: intents of {tenant:?}: {error}"));
+    assert!(
+        left.is_empty(),
+        "{case}: no intent of the round is left for the tenant after the sweep: {left:?}"
+    );
+    Ok(report)
 }
 
 /// Keyspace `helios` as recorded in `system_schema`, in the format of

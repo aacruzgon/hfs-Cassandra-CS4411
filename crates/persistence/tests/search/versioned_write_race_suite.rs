@@ -20,6 +20,13 @@
 //! function runs it with [`RacePolicy::strict`]. Only a backend whose
 //! compare-and-swap can answer an unknown outcome under contention by design
 //! passes anything else: Cassandra at RF 3 (issue #77).
+//!
+//! A policy can also carry a [`SettleRounds`] hook, which finishes the work a
+//! round's writes left for a sweeper before the round is checked. Only
+//! Cassandra passes one (issue #89). After a round it settled, the history is
+//! checked with no pending allowance and every version in it must read back;
+//! while every round so far was settled, `count` must be the number of the
+//! test's live resources.
 
 #![allow(dead_code)]
 
@@ -49,25 +56,64 @@ pub trait PendingWrites: Send + Sync {
     async fn pending_version(&self, tenant: &TenantContext, id: &str) -> Option<String>;
 }
 
+/// Finishes what a round's writes left for a sweeper, so the round can be
+/// checked exactly (issue #89). Implemented by a backend whose writes can
+/// leave such work: Cassandra, whose sweeper replays a write's intent.
+#[async_trait::async_trait]
+pub trait SettleRounds: Send + Sync {
+    /// Called before a round's first write, its seed included.
+    fn round_starts(&self);
+
+    /// Called once every writer of round `round` has returned, on
+    /// `Patient/{id}` in `tenant`. `Ok` when the work the round's writes
+    /// left is finished. `Err` with the reason when it could not safely be
+    /// finished; the round is then checked as with no hook.
+    async fn settle(&self, tenant: &TenantContext, id: &str, round: usize) -> Result<(), String>;
+}
+
 /// What the race checks accept from a writer answered
-/// `BackendError::Timeout` (504).
-pub enum RacePolicy {
-    /// A 504 fails the test, as any other error does.
-    Strict,
-    /// A 504 is an unknown outcome, which may have applied. The checks then
-    /// decide from the stored body which write landed, and allow the history
-    /// to lack its newest version only when `PendingWrites` reports that
-    /// version as pending.
-    AcceptTimeouts(Arc<dyn PendingWrites>),
+/// `BackendError::Timeout` (504), and whether each round is settled before
+/// it is checked.
+#[derive(Clone)]
+pub struct RacePolicy {
+    /// With `Some`, a 504 is an unknown outcome, which may have applied. The
+    /// checks then decide from the stored body which write landed, and allow
+    /// the history to lack its newest version only when `PendingWrites`
+    /// reports that version as pending. With `None`, a 504 fails the test, as
+    /// any other error does.
+    pending: Option<Arc<dyn PendingWrites>>,
+    settle: Option<Arc<dyn SettleRounds>>,
 }
 
 impl RacePolicy {
     pub fn strict() -> Self {
-        RacePolicy::Strict
+        RacePolicy {
+            pending: None,
+            settle: None,
+        }
+    }
+
+    pub fn accept_timeouts(pending: Arc<dyn PendingWrites>) -> Self {
+        RacePolicy {
+            pending: Some(pending),
+            settle: None,
+        }
+    }
+
+    /// This policy, with every round settled by `settle` before its checks.
+    pub fn settled_by(self, settle: Arc<dyn SettleRounds>) -> Self {
+        RacePolicy {
+            settle: Some(settle),
+            ..self
+        }
     }
 
     pub fn accepts_timeouts(&self) -> bool {
-        matches!(self, RacePolicy::AcceptTimeouts(_))
+        self.pending.is_some()
+    }
+
+    pub fn settles_rounds(&self) -> bool {
+        self.settle.is_some()
     }
 
     /// Whether this error is an unknown outcome under this policy.
@@ -75,23 +121,63 @@ impl RacePolicy {
         self.accepts_timeouts()
             && matches!(error, StorageError::Backend(BackendError::Timeout { .. }))
     }
+
+    fn round_starts(&self) {
+        if let Some(settle) = &self.settle {
+            settle.round_starts();
+        }
+    }
+
+    /// Settles the round. `true` when it was settled, so its checks are
+    /// exact; `false` with no hook, or when the hook could not settle it.
+    async fn settle(&self, t: &TenantContext, id: &str, round: usize) -> bool {
+        let Some(settle) = &self.settle else {
+            return false;
+        };
+        match settle.settle(t, id, round).await {
+            Ok(()) => true,
+            Err(reason) => {
+                eprintln!("round {round}: not settled, so checked as with no sweep: {reason}");
+                false
+            }
+        }
+    }
 }
 
-/// The history of `Patient/{id}`, with the version [`PendingWrites`] reports
-/// appended when it is the next one, and whether it was.
+/// The history of `Patient/{id}`, and whether its newest version is pending.
+///
+/// After a settled round (`exact`) it is `list_versions` as it stands, and
+/// every version in it must read back with `vread`. Otherwise the version
+/// [`PendingWrites`] reports is appended when it is the next one. That
+/// version is read before `list_versions`: a sweep between the two reads
+/// writes the version row before it drops the intent, so the version is
+/// always in one of them (issue #89).
 async fn history<S: VersionedStorage>(
     backend: &S,
     policy: &RacePolicy,
     t: &TenantContext,
     id: &str,
+    exact: bool,
 ) -> (Vec<String>, bool) {
+    let pending = match &policy.pending {
+        Some(pending) if !exact => pending.pending_version(t, id).await,
+        _ => None,
+    };
     let mut versions = backend
         .list_versions(t, "Patient", id)
         .await
         .expect("list versions");
-    if let RacePolicy::AcceptTimeouts(pending) = policy
-        && let Some(version) = pending.pending_version(t, id).await
-    {
+    if exact {
+        for version in &versions {
+            assert!(
+                is_delete_marker(backend, t, id, version).await.is_some(),
+                "Patient/{id}: version {version} is in the history but does not read back: \
+                 {versions:?}"
+            );
+        }
+        return (versions, false);
+    }
+    if let Some(version) = pending {
         let next = (versions.len() + 1).to_string();
         if version == next {
             versions.push(version);
@@ -99,6 +185,26 @@ async fn history<S: VersionedStorage>(
         }
     }
     (versions, false)
+}
+
+/// After a run of settled rounds, `count` is the number of the test's
+/// resources left live (issue #89). Checked only while every round so far
+/// was settled: a round checked with the pending allowance can leave `count`
+/// one off for the rest of the test.
+async fn assert_exact_count<S: ResourceStorage>(
+    backend: &S,
+    t: &TenantContext,
+    every_round_settled: bool,
+    live: u64,
+    context: &str,
+) {
+    if every_round_settled {
+        assert_eq!(
+            backend.count(t, Some("Patient")).await.expect("count"),
+            live,
+            "{context}: after the sweep, count is the test's live resources"
+        );
+    }
 }
 
 /// What `vread` finds at `version` of `Patient/{id}`: `Some(true)` for a
@@ -245,9 +351,11 @@ pub async fn concurrent_updates_from_the_same_version_admit_one_with<S>(
     S: ResourceStorage + VersionedStorage + Send + Sync + 'static,
 {
     let t = tenant(base, "update-race");
+    let mut every_round_settled = policy.settles_rounds();
 
     for round in 0..rounds {
         let id = format!("race-{round}");
+        policy.round_starts();
         let current = seed(backend.as_ref(), &t, &id).await;
         let barrier = Arc::new(Barrier::new(WRITERS));
 
@@ -276,6 +384,8 @@ pub async fn concurrent_updates_from_the_same_version_admit_one_with<S>(
             outcomes.push(task.await.expect("writer task"));
         }
         let context = format!("round {round}");
+        let exact = policy.settle(&t, &id, round).await;
+        every_round_settled &= exact;
 
         let winners: Vec<&StoredResource> = outcomes
             .iter()
@@ -315,7 +425,7 @@ pub async fn concurrent_updates_from_the_same_version_admit_one_with<S>(
         }
 
         let landed = stored.version_id() == "2";
-        let (versions, pending) = history(backend.as_ref(), policy, &t, &id).await;
+        let (versions, pending) = history(backend.as_ref(), policy, &t, &id, exact).await;
         assert_eq!(
             versions,
             versions_up_to(if landed { 2 } else { 1 }),
@@ -333,6 +443,8 @@ pub async fn concurrent_updates_from_the_same_version_admit_one_with<S>(
                 "{context}: history's version 2 is the winner's content"
             );
         }
+        let live = round as u64 + 1;
+        assert_exact_count(backend.as_ref(), &t, every_round_settled, live, &context).await;
     }
 }
 
@@ -370,9 +482,12 @@ pub async fn concurrent_update_and_versioned_delete_admit_one_with<S>(
     S: ResourceStorage + VersionedStorage + Send + Sync + 'static,
 {
     let t = tenant(base, "delete-race");
+    let mut every_round_settled = policy.settles_rounds();
+    let mut live_resources = 0;
 
     for round in 0..rounds {
         let id = format!("race-{round}");
+        policy.round_starts();
         let current = seed(backend.as_ref(), &t, &id).await;
         let barrier = Arc::new(Barrier::new(WRITERS));
 
@@ -408,6 +523,8 @@ pub async fn concurrent_update_and_versioned_delete_admit_one_with<S>(
             outcomes.push(task.await.expect("writer task"));
         }
         let context = format!("round {round}");
+        let exact = policy.settle(&t, &id, round).await;
+        every_round_settled &= exact;
 
         let winners: Vec<&Outcome> = outcomes
             .iter()
@@ -465,12 +582,21 @@ pub async fn concurrent_update_and_versioned_delete_admit_one_with<S>(
         let landed = live
             .as_ref()
             .is_none_or(|stored| stored.version_id() == "2");
-        let (versions, _) = history(backend.as_ref(), policy, &t, &id).await;
+        let (versions, _) = history(backend.as_ref(), policy, &t, &id, exact).await;
         assert_eq!(
             versions,
             versions_up_to(if landed { 2 } else { 1 }),
             "{context}: one write landed, as version 2"
         );
+        live_resources += u64::from(!deleted);
+        assert_exact_count(
+            backend.as_ref(),
+            &t,
+            every_round_settled,
+            live_resources,
+            &context,
+        )
+        .await;
     }
 }
 
@@ -507,9 +633,12 @@ pub async fn concurrent_update_and_plain_delete_stay_consistent_with<S>(
     S: ResourceStorage + VersionedStorage + Send + Sync + 'static,
 {
     let t = tenant(base, "plain-delete-race");
+    let mut every_round_settled = policy.settles_rounds();
+    let mut live_resources = 0;
 
     for round in 0..rounds {
         let id = format!("race-{round}");
+        policy.round_starts();
         let current = seed(backend.as_ref(), &t, &id).await;
         let barrier = Arc::new(Barrier::new(WRITERS));
 
@@ -545,6 +674,8 @@ pub async fn concurrent_update_and_plain_delete_stay_consistent_with<S>(
             outcomes.push(task.await.expect("writer task"));
         }
         let context = format!("round {round}");
+        let exact = policy.settle(&t, &id, round).await;
+        every_round_settled &= exact;
 
         let updates = outcomes
             .iter()
@@ -578,7 +709,7 @@ pub async fn concurrent_update_and_plain_delete_stay_consistent_with<S>(
             deletes == 0 || deleted,
             "{context}: a delete landed, so nothing is live: {after:?}"
         );
-        let (versions, pending) = history(backend.as_ref(), policy, &t, &id).await;
+        let (versions, pending) = history(backend.as_ref(), policy, &t, &id, exact).await;
         let landed_deletes = usize::from(deleted);
         let landed_updates = versions.len().saturating_sub(1 + landed_deletes);
         let unknown_updates = unknown.iter().filter(|n| *n % 2 == 0).count();
@@ -664,6 +795,15 @@ pub async fn concurrent_update_and_plain_delete_stay_consistent_with<S>(
                 "{context}"
             );
         }
+        live_resources += u64::from(!deleted);
+        assert_exact_count(
+            backend.as_ref(),
+            &t,
+            every_round_settled,
+            live_resources,
+            &context,
+        )
+        .await;
     }
 }
 
@@ -706,9 +846,11 @@ pub async fn concurrent_puts_onto_a_tombstone_all_succeed_with<S>(
     S: ResourceStorage + VersionedStorage + Send + Sync + 'static,
 {
     let t = tenant(base, "restore-race");
+    let mut every_round_settled = policy.settles_rounds();
 
     for round in 0..rounds {
         let id = format!("race-{round}");
+        policy.round_starts();
         seed(backend.as_ref(), &t, &id).await;
         backend
             .seed_delete(&t, "Patient", &id)
@@ -746,6 +888,8 @@ pub async fn concurrent_puts_onto_a_tombstone_all_succeed_with<S>(
             puts.push(task.await.expect("writer task"));
         }
         let context = format!("round {round}");
+        let exact = policy.settle(&t, &id, round).await;
+        every_round_settled &= exact;
 
         let mut unknown = 0;
         let puts: Vec<(StoredResource, bool)> = puts
@@ -771,7 +915,7 @@ pub async fn concurrent_puts_onto_a_tombstone_all_succeed_with<S>(
         versions.sort_unstable();
         versions.dedup();
 
-        let (chain, pending) = history(backend.as_ref(), policy, &t, &id).await;
+        let (chain, pending) = history(backend.as_ref(), policy, &t, &id, exact).await;
         let landed = chain.len().saturating_sub(2);
         assert!(
             (puts.len().max(1)..=puts.len() + unknown).contains(&landed),
@@ -810,6 +954,8 @@ pub async fn concurrent_puts_onto_a_tombstone_all_succeed_with<S>(
                 "{context}: the newest history entry is the live body"
             );
         }
+        let live = round as u64 + 1;
+        assert_exact_count(backend.as_ref(), &t, every_round_settled, live, &context).await;
     }
 }
 

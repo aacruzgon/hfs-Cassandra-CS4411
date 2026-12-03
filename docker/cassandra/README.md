@@ -219,15 +219,20 @@ writer that won. On RF 3 this is an accepted answer (issue #77,
 ADR-aacruzgon-0072 decision 4), so these tests read the keyspace's replication
 factor and, at RF 2 or more, accept the 504 and check the invariants instead:
 no history gap, one winner per version, no lost write. Each prints its mode,
-`[race policy case=race:<test> rf=3 accept_504=true]`. A 504'd write that
-applied can leave its version out of the history until the sweeper replays its
-intent (Step 5), so the history may lack its newest version only when the
+`[race policy case=race:<test> rf=3 accept_504=true sweep=true]`. Once every
+writer of a round has returned, the test runs one `sweep_pass` over the round's
+tenant only, at grace 0, from just before the round's first write (a second
+pass only if the first had transient failures), which finishes a 504'd write
+that applied. It then requires that no intent of the round is left for the
+tenant, the exact history with every version readable, and the exact `count`
+(issue #89, ADR-sara-lahourpour-0004). A round in which an attempt ended on
+HFS's own deadline or a dropped connection is not swept, since that attempt's
+compare-and-swap may still be waiting at a coordinator (ADR-aacruzgon-0081):
+at RF 2 or more its history may lack its newest version only when the
 `resources` row's `write_id` matches a kept intent row for it
-(ADR-sara-lahourpour-0001). The race tests check no `count`: a write that
-applied without its index step, followed by a clean write on top, leaves
-`count` off with nothing pending. Only the concurrent-create test checks it,
-since a create has one version. The exact history and `count` wait for Step 5's
-sweep (issue #89). At RF 1 the 504 still fails the test.
+(ADR-sara-lahourpour-0001), and `count` is not checked exactly for the rest of
+that test (the concurrent-create test then allows 0 only while version 1 is
+pending). At RF 1 the 504 still fails the test.
 
 ### Docker Desktop with WSL 2
 

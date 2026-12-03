@@ -41,7 +41,7 @@ use crate::core::search::SearchProvider;
 use crate::core::{ResourceStorage, VersionedStorage};
 use crate::error::{BackendError, ConcurrencyError, StorageError, StorageResult};
 use crate::tenant::TenantContext;
-use crate::types::StoredResource;
+use crate::types::{SearchParamType, SearchParameter, SearchQuery, SearchValue, StoredResource};
 
 const SKIP: &str = "skipping: HFS_TEST_CASSANDRA_URL is not set";
 
@@ -134,6 +134,36 @@ async fn rbt_rows(backend: &CassandraBackend, t: &str, id: &str) -> Vec<(DateTim
         })
         .collect();
     found.sort_by(|a, b| b.cmp(a));
+    found
+}
+
+/// The ids `Patient?<code>=<value>` finds through the backend's real `search` (token), sorted, following the
+/// next cursor to the end.
+async fn search_ids(backend: &CassandraBackend, t: &str, code: &str, value: &str) -> Vec<String> {
+    let tenant = context(t);
+    let mut found = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut query = SearchQuery::new("Patient")
+            .with_parameter(SearchParameter {
+                name: code.to_string(),
+                param_type: SearchParamType::Token,
+                modifier: None,
+                values: vec![SearchValue::eq(value)],
+                ..Default::default()
+            })
+            .with_count(100);
+        if let Some(cursor) = cursor.take() {
+            query = query.with_cursor(cursor);
+        }
+        let result = backend.search(&tenant, &query).await.expect("search");
+        found.extend(result.resources.items.iter().map(|r| r.id().to_string()));
+        match result.resources.page_info.next_cursor {
+            Some(next) if result.resources.page_info.has_next => cursor = Some(next),
+            _ => break,
+        }
+    }
+    found.sort();
     found
 }
 
@@ -392,10 +422,17 @@ async fn cas_then_crash_on_create_is_readable_at_once_and_indexed_after_the_swee
     );
     assert!(rbt_rows(&backend, &t, "p").await.is_empty());
     assert_eq!(intents(&backend, &t, "p", since).await, vec![1]);
+    // Section 6: not searchable until the sweep (no index row exists yet).
+    assert!(
+        !search_ids(&backend, &t, "gender", "male")
+            .await
+            .contains(&"p".to_string())
+    );
 
     let report = pass(&backend, &t, since).await;
     assert_eq!((report.current, report.done), (1, 1), "{report}");
     assert!(report.is_complete(), "{report}");
+    assert_eq!(search_ids(&backend, &t, "gender", "male").await, vec!["p"]);
 
     let stored = r1(&backend, &t, "p").await;
     let keys = index_keys::decode(stored.index_keys.as_deref().expect("K1")).expect("K1");
@@ -414,6 +451,62 @@ async fn cas_then_crash_on_create_is_readable_at_once_and_indexed_after_the_swee
     assert_healed(&backend, &t, "p", since, &[1], 1, Registry::Fixed).await;
     eprintln!(
         "[crash case=cas-create {}]",
+        backend.sweeper_stats().since(&before)
+    );
+}
+
+/// Row "CAS then crash" on an update: version 2 is current but has no version row and no index rows. Before the
+/// sweep a search for the old value misses the resource (its rows carry version 1's tag and repair skips the
+/// resource, `NoVersionRow`, IW24) and one for the new value misses it too (no rows yet); `read` answers
+/// version 2 at once. After the sweep only the new value finds it.
+#[tokio::test]
+async fn cas_then_crash_on_update_hides_the_resource_from_search_until_the_sweep() {
+    let Some((backend, since, before)) = start().await else {
+        return;
+    };
+    let t = tenant_id("crash-cas-update");
+    let tenant = context(&t);
+    let version = test_fhir_version();
+    let v1 = backend
+        .create(&tenant, "Patient", body("p", true, "male"), version)
+        .await
+        .unwrap();
+    assert_eq!(search_ids(&backend, &t, "gender", "male").await, vec!["p"]);
+    let (b, ten) = (backend.clone(), tenant.clone());
+    crash(&backend, Checkpoint::AfterCas, &t, "p", 2, async move {
+        b.update(&ten, &v1, body("p", false, "female")).await
+    })
+    .await;
+
+    let read = backend
+        .read(&tenant, "Patient", "p")
+        .await
+        .unwrap()
+        .expect("readable at once");
+    assert_eq!(read.version_id(), "2");
+    assert_eq!(gender(&read), "female");
+    assert!(search_ids(&backend, &t, "gender", "male").await.is_empty());
+    assert!(
+        search_ids(&backend, &t, "gender", "female")
+            .await
+            .is_empty()
+    );
+    assert_eq!(tags(&backend, &t, "p").await, BTreeSet::from([1]));
+    assert_eq!(intents(&backend, &t, "p", since).await, vec![2]);
+
+    let report = pass(&backend, &t, since).await;
+    assert_eq!((report.current, report.done), (1, 1), "{report}");
+    assert!(report.is_complete(), "{report}");
+
+    assert_eq!(
+        search_ids(&backend, &t, "gender", "female").await,
+        vec!["p"]
+    );
+    assert!(search_ids(&backend, &t, "gender", "male").await.is_empty());
+    assert_eq!(tags(&backend, &t, "p").await, BTreeSet::from([2]));
+    assert_healed(&backend, &t, "p", since, &[1, 2], 1, Registry::Fixed).await;
+    eprintln!(
+        "[crash case=cas-update-search {}]",
         backend.sweeper_stats().since(&before)
     );
 }
@@ -518,6 +611,24 @@ async fn a_writer_killed_between_its_version_row_and_its_index_rows_heals_after_
     assert_eq!(r1(&backend, &t, "p").await.version_id, 2);
     assert_eq!(tags(&backend, &t, "p").await, BTreeSet::from([1]));
     assert_eq!(intents(&backend, &t, "p", since).await, vec![2]);
+    // RV1 (repair on read) writes this version's index rows on a search, but only one that reads a stale row
+    // (version 1's unfound rows and the intent stay for the sweeper): section 6's
+    // "search hides the resource until the sweeper runs" holds for kills before step 4; after step 4, repair on
+    // read can make it visible sooner. A search for the new value reads no row (none exists yet) and repairs
+    // nothing; one for the old value reads a row tagged 1, hides it, and repairs; the next search finds it.
+    assert!(
+        search_ids(&backend, &t, "gender", "female")
+            .await
+            .is_empty()
+    );
+    assert_eq!(tags(&backend, &t, "p").await, BTreeSet::from([1]));
+    assert!(search_ids(&backend, &t, "gender", "male").await.is_empty());
+    assert_eq!(tags(&backend, &t, "p").await, BTreeSet::from([1, 2]));
+    assert_eq!(
+        search_ids(&backend, &t, "gender", "female").await,
+        vec!["p"]
+    );
+    assert!(search_ids(&backend, &t, "gender", "male").await.is_empty());
 
     let report = pass(&backend, &t, since).await;
     assert_eq!((report.current, report.done), (1, 1), "{report}");
@@ -728,6 +839,12 @@ async fn sweeper_outage_processes_two_hour_old_intents_on_startup() {
 
     assert_healed(&backend, &t, "p", since, &[1], 2, Registry::Fixed).await;
     assert_healed(&backend, &t, "q", since, &[1, 2], 2, Registry::Fixed).await;
+    // Section 6: a crashed create becomes searchable (p's gender is male, q's now female).
+    assert_eq!(search_ids(&backend, &t, "gender", "male").await, vec!["p"]);
+    assert_eq!(
+        search_ids(&backend, &t, "gender", "female").await,
+        vec!["q"]
+    );
 }
 
 /// Row "Stale batch ordering": a writer paused after its CAS finishes after a successor has landed. Its
@@ -794,6 +911,12 @@ async fn stale_batch_ordering_ignores_the_late_writer() {
     assert_eq!((report.intents, report.done), (0, 0), "{report}");
     assert!(report.is_complete(), "{report}");
     assert_healed(&backend, &t, "p", since, &[1, 2, 3], 1, Registry::Fixed).await;
+    assert_eq!(search_ids(&backend, &t, "gender", "other").await, vec!["p"]);
+    assert!(
+        search_ids(&backend, &t, "gender", "female")
+            .await
+            .is_empty()
+    );
     eprintln!(
         "[crash case=stale-batch {}]",
         backend.sweeper_stats().since(&before)
@@ -1025,6 +1148,10 @@ async fn concurrent_updates_end_with_the_index_equal_to_a_fresh_extraction() {
     );
     let spent = backend.cas_stats().since(&at);
     assert_eq!(spent.client_side_unknowns(), 0, "{spent}");
+    // Section 6: a PUT answers 409 only after four definite misses (ADR-aacruzgon-0024), so every conflict
+    // seen is one request's budget running out, and no request ended undecidable. This backend is the test's own.
+    assert_eq!(spent.miss_budget_exhausted, conflicts as u64, "{spent}");
+    assert_eq!(spent.undecidable, 0, "{spent}");
     let current = r1(&backend, &t, "p").await;
     assert_eq!(current.version_id, last);
     assert_eq!(
@@ -1049,6 +1176,95 @@ async fn concurrent_updates_end_with_the_index_equal_to_a_fresh_extraction() {
         "[crash case=concurrent oks={} conflicts={conflicts} {spent}]",
         oks.len()
     );
+}
+
+/// Row "Concurrent updates" with If-Match: 10 rounds, in each of which 32 clients read the same current version
+/// and send `update_with_match` for it, released together. Exactly one wins and 31 get `VersionConflict`
+/// (`update_with_match` runs the same read, compare and `update` as the If-Match PUT handler, which answers 412
+/// or 409); the history is versions 1 to 11 and each `vread` is that round's winner's body. On the cluster
+/// (row 8.3) a 504 would also be an accepted answer; on the single node any error but the conflict fails it.
+#[tokio::test]
+async fn thirty_two_if_match_writers_per_round_give_one_winner_and_no_gap() {
+    let Some((backend, since, _)) = start().await else {
+        return;
+    };
+    let t = tenant_id("crash-if-match");
+    let tenant = context(&t);
+    let version = test_fhir_version();
+    backend
+        .create(&tenant, "Patient", body("p", true, "male"), version)
+        .await
+        .unwrap();
+    let genders = ["male", "female", "other", "unknown"];
+    let mut winners: Vec<Json> = Vec::new();
+    for round in 0..10usize {
+        let current = backend
+            .read(&tenant, "Patient", "p")
+            .await
+            .unwrap()
+            .expect("current");
+        let expected = current.version_id().to_string();
+        assert_eq!(expected, (round + 1).to_string());
+        let barrier = Arc::new(tokio::sync::Barrier::new(32));
+        let mut tasks = Vec::new();
+        for n in 0..32usize {
+            let (b, ten, gate, expected) = (
+                backend.clone(),
+                tenant.clone(),
+                barrier.clone(),
+                expected.clone(),
+            );
+            // Each writer sends its own body.
+            let resource = body("p", (n + round) % 2 == 0, genders[(n + round) % 4]);
+            let sent = resource.clone();
+            tasks.push(tokio::spawn(async move {
+                gate.wait().await;
+                let result = b
+                    .update_with_match(&ten, "Patient", "p", &expected, resource)
+                    .await;
+                (sent, result)
+            }));
+        }
+        let (mut won, mut lost) = (Vec::new(), 0usize);
+        for task in tasks {
+            let (sent, result) = task.await.unwrap();
+            match result {
+                Ok(stored) => won.push((sent, stored)),
+                Err(StorageError::Concurrency(ConcurrencyError::VersionConflict { .. })) => {
+                    lost += 1
+                }
+                other => panic!("round {round}: an If-Match update ended with {other:?}"),
+            }
+        }
+        assert_eq!((won.len(), lost), (1, 31), "round {round}");
+        let (sent, stored) = won.remove(0);
+        assert_eq!(
+            stored.version_id(),
+            (round + 2).to_string(),
+            "round {round}"
+        );
+        winners.push(sent);
+    }
+
+    let report = pass(&backend, &t, since).await;
+    assert!(report.is_complete(), "{report}");
+    let versions: Vec<i32> = (1..=11).collect();
+    assert_eq!(
+        backend
+            .list_versions(&tenant, "Patient", "p")
+            .await
+            .unwrap(),
+        versions.iter().map(i32::to_string).collect::<Vec<_>>()
+    );
+    for (round, sent) in winners.iter().enumerate() {
+        let stored = backend
+            .vread(&tenant, "Patient", "p", &(round + 2).to_string())
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("version {}", round + 2));
+        assert_eq!(stored.content(), sent, "version {}", round + 2);
+    }
+    assert_healed(&backend, &t, "p", since, &versions, 1, Registry::Fixed).await;
 }
 
 /// Issue #77: a write whose CAS applied but whose answer timed out, and whose serial read timed out too,

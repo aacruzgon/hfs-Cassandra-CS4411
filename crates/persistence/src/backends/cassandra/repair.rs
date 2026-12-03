@@ -1449,6 +1449,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_index_row_keeps_its_version() {
+        assert_eq!(s(token("t", "a"), Some(lu(1)), 7).version_id(), 7);
+        assert_eq!(s(token("t", "a"), Some(lu(1)), 3).version_id(), 3);
+    }
+
+    #[test]
+    fn skip_reasons_have_their_log_names() {
+        // No wildcard: a new variant fails to compile here until it is listed.
+        let all = |reason: SkipReason| match reason {
+            SkipReason::TagAhead
+            | SkipReason::NoRow
+            | SkipReason::WriteTsMismatch
+            | SkipReason::UndecodableKeys
+            | SkipReason::NotStale
+            | SkipReason::Budget
+            | SkipReason::NoVersionRow => reason,
+        };
+        assert_eq!(all(SkipReason::TagAhead).as_str(), "tag_ahead");
+        assert_eq!(all(SkipReason::NoRow).as_str(), "no_row");
+        assert_eq!(all(SkipReason::WriteTsMismatch).as_str(), "write_ts");
+        assert_eq!(
+            all(SkipReason::UndecodableKeys).as_str(),
+            "undecodable_keys"
+        );
+        assert_eq!(all(SkipReason::NotStale).as_str(), "not_stale");
+        assert_eq!(all(SkipReason::Budget).as_str(), "budget");
+        assert_eq!(all(SkipReason::NoVersionRow).as_str(), "no_version_row");
+    }
+
+    #[test]
     fn a_stale_row_must_name_a_row() {
         assert!(StaleIndexRow::new(token("t", "a"), None, 1).is_err());
         assert!(StaleIndexRow::new(date("d"), None, 1).is_ok());
@@ -1602,6 +1632,22 @@ mod tests {
         // Every row again, including those the scan appended: nothing new.
         context.queue("Patient", "a", None, numbered_rows(0..20));
         assert_eq!(context.queued[0].stale, numbered_rows(0..20));
+    }
+
+    /// A call of only duplicates builds the set without growing `stale`; a later small call must still use it.
+    #[test]
+    fn queue_keeps_using_the_set_once_built_even_below_queue_scan_rows() {
+        let mut context = RepairContext::new("test-repair-queue-set-kept");
+        context.queue("Patient", "a", None, numbered_rows(0..10));
+        assert!(context.queued[0].seen.is_none());
+        // 10 queued plus 12 duplicates: past QUEUE_SCAN_ROWS, so the set is built and nothing is added.
+        context.queue("Patient", "a", None, numbered_rows((0..10).chain(0..2)));
+        assert!(context.queued[0].seen.is_some());
+        assert_eq!(context.queued[0].stale, numbered_rows(0..10));
+        // 10 queued plus 2 new is within QUEUE_SCAN_ROWS, but the set exists, so it must be the one updated.
+        context.queue("Patient", "a", None, numbered_rows(10..12));
+        context.queue("Patient", "a", None, numbered_rows((10..12).chain(0..10)));
+        assert_eq!(context.queued[0].stale, numbered_rows(0..12));
     }
 
     #[test]

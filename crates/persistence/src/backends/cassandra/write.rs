@@ -810,7 +810,9 @@ impl CasKind {
 pub(crate) struct PreviousVersion {
     /// `N`, the version the CAS is conditioned on.
     pub(crate) version_id: i32,
-    /// `N`'s content; `None` for a delete marker.
+    /// `N`'s content, the `resources` row's `data`. A delete marker's row
+    /// still holds the deleted version's body there (G29); a marker's V3
+    /// leaves it out ([`version_row`]).
     pub(crate) data: Option<Arc<str>>,
     /// `lu(N)`.
     pub(crate) last_updated: DateTime<Utc>,
@@ -1788,8 +1790,10 @@ impl CasRequest<'_> {
     }
 
     /// `N`'s stored content, parsed: what `update_attempt` merges the
-    /// labels from (#2562). `None` for a delete marker. A body that does not
-    /// parse is a server fault, answered through
+    /// labels from (#2562). `None` only when the row has no `data`; a delete
+    /// marker's `resources` row still holds the deleted version's body (G29),
+    /// but no caller passes a marker: `update_attempt` runs only on a live
+    /// row. A body that does not parse is a server fault, answered through
     /// [`after_unknown`](Self::after_unknown) as
     /// [`previous_version`](Self::previous_version) is.
     pub(crate) fn previous_content(

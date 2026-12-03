@@ -60,8 +60,10 @@
 //! instead. All `VersionedStorage` methods are overridden. Among the
 //! `ResourceStorage` defaults, `count_by_types` and `tenant_has_resources`
 //! count through `count`, `count_by_day` and `list_tenants` answer empty, and
-//! `update_verbatim` (which `$meta-delete` needs to remove a label) and the
-//! tenant-registry writes refuse.
+//! the tenant-registry writes refuse. `update` merges the current version's
+//! tags and security labels (HeliosSoftware/hfs#2562), and `update_verbatim`,
+//! which `$meta-delete` calls, stores the body as given (`update.rs`,
+//! ADR-aacruzgon-0115).
 //!
 //! `/metadata` reads the declaration. `declared_capabilities()`
 //! (`backend.rs`) names `BasicSearch`, `DateSearch` and `CursorPagination`.

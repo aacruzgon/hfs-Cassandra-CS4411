@@ -2562,8 +2562,12 @@ fn search_statement_rows(statement: &Value, hfs: &Hfs) {
     );
     // Every listed parameter's `name:type` that is neither token, date nor
     // uri, nor `_list`, nor `_in` from R5, once each across the types. On R5
-    // and R6 `_profile` stays `uri`: the spec bundles type it `reference`,
-    // but the registry's embedded fallback wins (roadmap Step 6, 6c URI).
+    // and R6 `_profile` is listed as `uri` because `/metadata` takes the
+    // common parameters' types from REST's own list
+    // (`build_common_search_params`, `capabilities.rs`), not from the
+    // registry. Its search answers because the registry's embedded
+    // `_profile` is `uri` on every version and wins over the R5 and R6 spec
+    // bundles' `reference` (roadmap Step 6, 6c URI).
     let unserved: Vec<String> = types
         .iter()
         .flat_map(params)

@@ -45,9 +45,11 @@ STILL_RUNNING = re.compile(r"^test (\S+) has been running for over \d+ seconds$"
 # node tests' cases (c4-r2-timeout, r2-503-…) fail a serial read on purpose.
 CAS_LINE = re.compile(r"\[cas case=(race:\S+) ([^\]]*)\]")
 # A race test that accepts the 504 says so ("[race policy case=race:<test> rf=3
-# accept_504=true]"); one that prints no [cas] line too (the create race,
-# create_read.rs) is not in the count, and the report names it.
-RACE_POLICY = re.compile(r"\[race policy case=(race:\S+) rf=\d+ accept_504=true\]")
+# accept_504=true sweep=true]" since PR #187, issue #89; "… accept_504=true]"
+# before it, so a key after accept_504 is optional); one that prints no [cas]
+# line too (the create race, create_read.rs) is not in the count, and the
+# report names it.
+RACE_POLICY = re.compile(r"\[race policy case=(race:\S+) rf=\d+ accept_504=true(?: [^\]]*)?\]")
 SERIAL_READ_FAILURES = re.compile(r"(?:^| )serial_read_failures=(\d+)(?= |$)")
 BLOCK = re.compile(r"^---- (\S+) std(?:out|err) ----$")
 PANIC_NEW = re.compile(r"^thread '([^']*)' (?:\(\d+\) )?panicked at (\S+?):?$")

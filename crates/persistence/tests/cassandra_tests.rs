@@ -755,7 +755,7 @@ mod step3_suites {
 
     use crate::cassandra_node::{self, CassandraNode, TEST_TENANT_PREFIX, URL_VAR};
     use crate::cassandra_testable::CassandraTestBackend;
-    use crate::versioned_write_race_suite::{PendingWrites, RacePolicy};
+    use crate::versioned_write_race_suite::{PendingWrites, RacePolicy, SettleRounds};
     use crate::{tenant_existence_suite, tenant_id_fidelity_suite, versioned_write_race_suite};
     use helios_persistence::tenant::TenantContext;
 
@@ -834,27 +834,159 @@ mod step3_suites {
         }
     }
 
-    /// The race checks' policy on this node: a 504 is an accepted outcome at
-    /// RF 2 or more, where a superseded `LOCAL_SERIAL` read answers it by
-    /// design (issue #77, ADR-aacruzgon-0072 decision 4), and fails the test
-    /// at RF 1, where it is always a bug (ADR-sara-lahourpour-0001). Prints
-    /// `[race policy case=race:<test> rf=<n> accept_504=<bool>]` beside the
-    /// `[cas …]` line, so a log shows which check ran.
-    pub(crate) async fn race_policy(node: &CassandraNode, test: &str) -> RacePolicy {
+    /// Settles each race round with one scoped sweep at grace 0
+    /// ([`cassandra_node::settle_race`], issue #89), on the race's own
+    /// backend, so `CasStats` counts only that race's attempts.
+    struct SweepEachRound {
+        backend: Arc<CassandraTestBackend>,
+        session: cassandra_node::TestSession,
+        test: String,
+        round: std::sync::Mutex<RoundStart>,
+    }
+
+    /// Taken before a round's first write, its seed included.
+    struct RoundStart {
+        since: chrono::DateTime<chrono::Utc>,
+        before: CasStats,
+    }
+
+    impl SweepEachRound {
+        async fn new(
+            node: &CassandraNode,
+            test: &str,
+            backend: &Arc<CassandraTestBackend>,
+        ) -> Self {
+            SweepEachRound {
+                backend: Arc::clone(backend),
+                session: node.session().await,
+                test: test.to_string(),
+                round: std::sync::Mutex::new(RoundStart {
+                    since: chrono::Utc::now(),
+                    before: backend.inner().cas_stats(),
+                }),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SettleRounds for SweepEachRound {
+        fn round_starts(&self) {
+            *self.round.lock().unwrap() = RoundStart {
+                since: chrono::Utc::now(),
+                before: self.backend.inner().cas_stats(),
+            };
+        }
+
+        async fn settle(
+            &self,
+            tenant: &TenantContext,
+            _id: &str,
+            round: usize,
+        ) -> Result<(), String> {
+            let (since, before) = {
+                let start = self.round.lock().unwrap();
+                (start.since, start.before)
+            };
+            cassandra_node::settle_race(
+                self.backend.inner(),
+                &self.session,
+                tenant,
+                since,
+                &before,
+                &format!("race:{} round={round}", self.test),
+            )
+            .await
+            .map(|_| ())
+        }
+    }
+
+    /// The race checks' policy on this node, without the sweep: a 504 is an
+    /// accepted outcome at RF 2 or more, where a superseded `LOCAL_SERIAL`
+    /// read answers it by design (issue #77, ADR-aacruzgon-0072 decision 4),
+    /// and fails the test at RF 1, where it is always a bug
+    /// (ADR-sara-lahourpour-0001). Returns the RF as well.
+    async fn policy_for_rf(node: &CassandraNode) -> (RacePolicy, u32) {
         let session = node.session().await;
         let rf = cassandra_node::replication_factor(&session)
             .await
             .unwrap_or_else(|error| panic!("replication factor: {error}"));
-        let policy = if cassandra_node::accepts_504_at(rf) {
-            RacePolicy::AcceptTimeouts(Arc::new(IntentProbe(session)))
+        if cassandra_node::accepts_504_at(rf) {
+            (
+                RacePolicy::accept_timeouts(Arc::new(IntentProbe(session))),
+                rf,
+            )
         } else {
-            RacePolicy::strict()
-        };
+            (RacePolicy::strict(), rf)
+        }
+    }
+
+    /// [`policy_for_rf`], with each round settled by one scoped sweep of
+    /// `backend`'s writes before its checks (issue #89, ADR-sara-lahourpour-0004).
+    /// Prints `[race policy case=race:<test> rf=<n> accept_504=<bool> sweep=true]`
+    /// beside the `[cas …]` line, so a log shows which check ran.
+    pub(crate) async fn race_policy(
+        node: &CassandraNode,
+        test: &str,
+        backend: &Arc<CassandraTestBackend>,
+    ) -> RacePolicy {
+        let (policy, rf) = policy_for_rf(node).await;
+        let policy = policy.settled_by(Arc::new(SweepEachRound::new(node, test, backend).await));
         eprintln!(
-            "[race policy case=race:{test} rf={rf} accept_504={}]",
-            policy.accepts_timeouts()
+            "[race policy case=race:{test} rf={rf} accept_504={} sweep={}]",
+            policy.accepts_timeouts(),
+            policy.settles_rounds()
         );
         policy
+    }
+
+    /// Leaves round `refused` unsettled, as a round that hit HFS's own
+    /// deadline or a dropped connection is, and settles the others.
+    struct LeaveOneRoundUnsettled {
+        sweep: SweepEachRound,
+        refused: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl SettleRounds for LeaveOneRoundUnsettled {
+        fn round_starts(&self) {
+            self.sweep.round_starts();
+        }
+
+        async fn settle(
+            &self,
+            tenant: &TenantContext,
+            id: &str,
+            round: usize,
+        ) -> Result<(), String> {
+            if round == self.refused {
+                return Err("left unsettled by the test".to_string());
+            }
+            self.sweep.settle(tenant, id, round).await
+        }
+    }
+
+    /// D1 of ADR-sara-lahourpour-0004: a round left unsettled is checked as
+    /// with no sweep, `count` is no longer checked after it, and the rounds
+    /// after it are settled as before. Such a round comes only from a
+    /// client-side deadline or a dropped connection, which no race here can
+    /// cause, so the hook refuses round 1 of 3 itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn cassandra_a_round_left_unsettled_is_checked_without_the_sweep() {
+        const TEST: &str = "cassandra_a_round_left_unsettled_is_checked_without_the_sweep";
+        let node = node_or_skip!("cassandra_a_round_left_unsettled_is_checked_without_the_sweep");
+        let backend = race_backend(node, "race-unsettled").await;
+        let (policy, _) = policy_for_rf(node).await;
+        let policy = policy.settled_by(Arc::new(LeaveOneRoundUnsettled {
+            sweep: SweepEachRound::new(node, TEST, &backend).await,
+            refused: 1,
+        }));
+        versioned_write_race_suite::concurrent_update_and_plain_delete_stay_consistent_with(
+            Arc::clone(&backend),
+            &unique_base("unset"),
+            3,
+            &policy,
+        )
+        .await;
     }
 
     /// A probe for [`only_a_504_is_an_unknown_outcome`], which never asks it:
@@ -877,6 +1009,34 @@ mod step3_suites {
         assert!(!cassandra_node::accepts_504_at(1), "RF 1 stays strict");
         assert!(cassandra_node::accepts_504_at(2));
         assert!(cassandra_node::accepts_504_at(3));
+    }
+
+    /// The precondition of each round's grace-0 sweep (issue #89,
+    /// ADR-aacruzgon-0081): an attempt that ended on HFS's own deadline or a
+    /// dropped connection blocks it; an unknown outcome the node answered
+    /// does not. The races reach the blocked case only when a request
+    /// outlasts HFS's deadline or a connection drops, so they cannot be
+    /// counted on to test it.
+    #[test]
+    fn only_a_client_side_unknown_blocks_the_grace_zero_sweep() {
+        let mut deadline = CasStats::default();
+        deadline.unknown_deadline = 1;
+        let mut connection = CasStats::default();
+        connection.unknown_connection = 1;
+        for (name, delta) in [("deadline", deadline), ("connection", connection)] {
+            assert!(
+                cassandra_node::grace_zero_is_safe(&delta).is_err(),
+                "an attempt ended on HFS's own {name}"
+            );
+        }
+        let mut node_answered = CasStats::default();
+        node_answered.unknown_write_timeout_cas = 1;
+        node_answered.unknown_read_timeout = 1;
+        node_answered.unknown_write_failure = 1;
+        node_answered.unknown_server_error = 1;
+        node_answered.undecidable = 1;
+        assert!(cassandra_node::grace_zero_is_safe(&node_answered).is_ok());
+        assert!(cassandra_node::grace_zero_is_safe(&CasStats::default()).is_ok());
     }
 
     /// `RacePolicy::is_unknown`: at RF 2 or more only a 504
@@ -924,7 +1084,7 @@ mod step3_suites {
             ),
         ];
 
-        let cluster = RacePolicy::AcceptTimeouts(Arc::new(NoPendingWrites));
+        let cluster = RacePolicy::accept_timeouts(Arc::new(NoPendingWrites));
         assert!(cluster.is_unknown(&timeout), "a 504 at RF 2 or more");
         for (name, error) in &not_unknown {
             assert!(
@@ -948,6 +1108,7 @@ mod step3_suites {
         let policy = race_policy(
             node,
             "cassandra_concurrent_updates_from_the_same_version_admit_one",
+            &backend,
         )
         .await;
         let before = backend.inner().cas_stats();
@@ -973,6 +1134,7 @@ mod step3_suites {
         let policy = race_policy(
             node,
             "cassandra_concurrent_update_and_versioned_delete_admit_one",
+            &backend,
         )
         .await;
         let before = backend.inner().cas_stats();
@@ -999,6 +1161,7 @@ mod step3_suites {
         let policy = race_policy(
             node,
             "cassandra_concurrent_update_and_plain_delete_stay_consistent",
+            &backend,
         )
         .await;
         let before = backend.inner().cas_stats();
@@ -1026,6 +1189,7 @@ mod step3_suites {
         let policy = race_policy(
             node,
             "cassandra_concurrent_puts_onto_a_tombstone_all_succeed",
+            &backend,
         )
         .await;
         let before = backend.inner().cas_stats();

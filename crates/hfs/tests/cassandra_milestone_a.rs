@@ -19,7 +19,8 @@
 //!
 //! `step3_crud_through_rest` (roadmap Step 3, D24 of its plan) runs update,
 //! delete, revive, PATCH, HEAD, `Prefer`, `If-Match`, the id check, one batch,
-//! the batches with `ifMatch`, and `/metadata` through the same `hfs`, each
+//! the batches with `ifMatch`, `/metadata`, Patient `$everything` and one
+//! search of every parameter `/metadata` lists through the same `hfs`, each
 //! check against its HL7 FHIR R4 rule, and prints one
 //! `[spec row=… expected=… got=…]` line per check. A `DELETE` of an unknown
 //! id, and of an already-deleted one, answers 204 and writes no version
@@ -558,6 +559,8 @@ async fn step3_crud_through_rest() {
     batch_through_rest(&rest, &suffix).await;
     batch_if_match_through_rest(&rest, &suffix).await;
     metadata_through_rest(&rest).await;
+    everything_through_rest(&rest, &suffix).await;
+    listed_searches_through_rest(&rest).await;
 }
 
 /// Step 6, row 6.1: each search Cassandra refuses answers its documented
@@ -890,9 +893,10 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     // under lenient, so this departs from a SHOULD (`coverage.md` section 6;
     // ADR-anastasiabryz-0009). HeliosSoftware/hfs#2594, open, would make this
     // a 200 that drops `name` from the query and the self link and reports
-    // it, under lenient only (ADR-aacruzgon-0106). This row changes once both
-    // #2594 and Cassandra's `serves_search_param` override (Step 7 phase 4)
-    // are in, since Cassandra keeps the hook's default `true` until then.
+    // it, under lenient only (ADR-aacruzgon-0106). This row changes once
+    // #2594 is in: #2594 reads `serves_search_param`, and Cassandra's
+    // override, in since Step 6's last commit (#177), already answers `false`
+    // for a string parameter. REST's search path doesn't ask the hook today.
     let lenient = rest
         .send(
             rest.client
@@ -1672,6 +1676,11 @@ impl<'a> Rest<'a> {
         self.send(self.client.get(self.url(path))).await
     }
 
+    /// `GET` of a whole URL, such as a bundle's `next` link.
+    async fn get_url(&self, url: &str) -> Answer {
+        self.send(self.client.get(url)).await
+    }
+
     /// [`Rest::get`] with `token` as the bearer.
     async fn get_as(&self, token: &str, path: &str) -> Answer {
         self.send(self.client.get(self.url(path)).bearer_auth(token))
@@ -2363,33 +2372,41 @@ async fn batch_if_match_through_rest(rest: &Rest<'_>, suffix: &str) {
 /// `transaction`. Step 7 (ADR-aacruzgon-0085): no history interaction on any
 /// resource or at system level, since the backend refuses all three, while
 /// `vread`, `readHistory: true` and `versioning: versioned` stay
-/// (ADR-aacruzgon-0025; https://hl7.org/fhir/R4/http.html#capabilities); and
-/// no `search-type`, `searchParam`, `searchInclude` or `searchRevInclude` on
-/// any type.
+/// (ADR-aacruzgon-0025; https://hl7.org/fhir/R4/http.html#capabilities).
 ///
-/// The search rows follow the declaration, not what a search answers.
-/// `supports_search()` is the declared `BasicSearch`, which the backend
-/// declares only in Step 6's last commit, Step 7's phase 4, together with
-/// `DateSearch`, `CursorPagination` and the `serves_search_param` override
-/// (ADR-aacruzgon-0085 and 0104). Declared any earlier, `BasicSearch` would
-/// list `search-type` and every registered parameter, string and reference
-/// ones included, though the statement says what the server supports
-/// (https://hl7.org/fhir/R4/http.html: "Servers SHALL provide a Capability
-/// Statement that specifies which interactions and resources are
-/// supported", the same in R4B and R5). Phase 4 changes the
-/// `CS-4:no-search-*` rows below.
+/// The search rows are Step 7's exit criterion (roadmap row 7.2), since Step
+/// 6's last commit, Step 7's phase 4, declares `BasicSearch`, `DateSearch` and
+/// `CursorPagination` and overrides `serves_search_param` (ADR-aacruzgon-0085
+/// and 0104). `supports_search()` is the declared `BasicSearch`, so every type
+/// lists `search-type`. Each `searchParam` is token, date or uri, besides
+/// `_list` (`special`) and, from R5, `_in` (`reference`): REST resolves both
+/// into an `_id` filter before the backend runs, so `build_search_params`
+/// asks about them as `_id` of type token. `_text` and `_content` are never
+/// listed, though R4 types them `string`, since `search()` refuses them by
+/// name (501). `_filter` is not checked: `/metadata` never lists a registry
+/// code starting with `_` on any backend (`capabilities.rs:664`), and
+/// `_filter` is not one of the common parameters, so a row could not fail. No
+/// type lists `searchInclude` or `searchRevInclude`: each `Type:code` is
+/// dropped when its reference parameter is not served (roadmap Step 7, task
+/// 2), and Cassandra serves no reference parameter. No `searchParam` carries
+/// the modifier extension, since Cassandra keeps the empty
+/// `modifiers_for_param_type` default and refuses every modifier (400). A
+/// statement "SHALL" say what the server supports ("Servers SHALL provide a
+/// Capability Statement that specifies which interactions and resources are
+/// supported", https://hl7.org/fhir/R4/http.html, the same in R4B and R5),
+/// and `searchParam` lists the "Search parameters for implementations to
+/// support and/or make use of"
+/// (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.searchParam).
+/// Whether R5's `_in` is expected is read from the statement's own
+/// `fhirVersion`, so the rows hold on R4, R4B, R5 and R6 alike.
 ///
-/// Until then a search still reaches `search()`: the REST search handler
-/// does not read `supports_search()`. It answers 501 while `search()`
-/// refuses it; once the framework (#128) serves it, its results, or the
-/// documented 400, 422 or 501 for what Cassandra refuses (roadmap row 6.1;
-/// `cassandra-discussion.md`, "Capabilities and rejection"). REST's own
-/// checks answer 400 before `search()` runs, whatever the backend: a
-/// modifier the parameter's type does not allow, since a server SHALL reject
-/// an unsupported modifier (https://hl7.org/fhir/R4/search.html#modifiers),
-/// and an unknown parameter under `Prefer: handling=strict`, which a server
-/// SHOULD honour (https://hl7.org/fhir/R4/search.html#errors). R4B and R5
-/// give both rules too.
+/// REST's own checks answer 400 before `search()` runs, whatever the
+/// backend: a modifier the parameter's type does not allow, since a server
+/// SHALL reject an unsupported modifier
+/// (https://hl7.org/fhir/R4/search.html#modifiers), and an unknown parameter
+/// under `Prefer: handling=strict`, which a server SHOULD honour
+/// (https://hl7.org/fhir/R4/search.html#errors). R4B and R5 give both rules
+/// too.
 async fn metadata_through_rest(rest: &Rest<'_>) {
     let hfs = rest.hfs;
     let metadata = rest.get("metadata").await;
@@ -2453,30 +2470,7 @@ async fn metadata_through_rest(rest: &Rest<'_>) {
         hfs,
     );
     spec("CS-2:readHistory", true, text(&patient["readHistory"]), hfs);
-    spec(
-        "CS-4:no-search-type",
-        false,
-        interactions.contains(&"search-type"),
-        hfs,
-    );
-    let with_search: Vec<&str> = types
-        .iter()
-        .filter(|t| {
-            t["interaction"]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|i| i["code"] == "search-type"))
-                || ["searchParam", "searchInclude", "searchRevInclude"]
-                    .iter()
-                    .any(|key| t.get(key).is_some())
-        })
-        .filter_map(|t| t["type"].as_str())
-        .collect();
-    spec(
-        "CS-4:no-search-on-any-type",
-        "[]",
-        format!("{with_search:?}"),
-        hfs,
-    );
+    search_statement_rows(&metadata.body, hfs);
     spec(
         "CS-3:updateCreate",
         true,
@@ -2528,6 +2522,502 @@ async fn metadata_through_rest(rest: &Rest<'_>) {
         "CS-4:no-history-system",
         false,
         system.contains(&"history-system"),
+        hfs,
+    );
+}
+
+/// Step 7's exit criterion on `statement`'s search lists (roadmap row 7.2),
+/// as [`metadata_through_rest`]'s doc lays out. Each row's `got` is a sorted
+/// list of what breaks it, expected `[]`, so the row count is the same on
+/// every FHIR version and a failure prints what was listed.
+fn search_statement_rows(statement: &Value, hfs: &Hfs) {
+    let types = statement["rest"][0]["resource"]
+        .as_array()
+        .expect("rest.resource");
+    let from_r5 = statement["fhirVersion"]
+        .as_str()
+        .is_some_and(|version| !version.starts_with("4."));
+    let type_name = |t: &Value| t["type"].as_str().unwrap_or("-").to_owned();
+    let params = |t: &Value| -> Vec<(String, String)> {
+        t["searchParam"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| (text(&p["name"]), text(&p["type"])))
+            .collect()
+    };
+    let without_search_type: Vec<String> = types
+        .iter()
+        .filter(|t| {
+            !t["interaction"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|i| i["code"] == "search-type"))
+        })
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:search-type-on-every-type",
+        "[]",
+        format!("{without_search_type:?}"),
+        hfs,
+    );
+    // Every listed parameter's `name:type` that is neither token, date nor
+    // uri, nor `_list`, nor `_in` from R5, once each across the types. On R5
+    // and R6 `_profile` is listed as `uri` because `/metadata` takes the
+    // common parameters' types from REST's own list
+    // (`build_common_search_params`, `capabilities.rs`), not from the
+    // registry. Its search answers because the registry's embedded
+    // `_profile` is `uri` on every version and wins over the R5 and R6 spec
+    // bundles' `reference` (roadmap Step 6, 6c URI). That `uri` departs from
+    // R5's own definition, which types `_profile` `reference` (R5
+    // search.html#_profile), as R6's bundle does: `searchParam.type` "SHALL
+    // be the same as the type in the search parameter definition" (R5
+    // capabilitystatement-definitions.html, the same in R4 and R4B). So on R5
+    // and R6 the control row below, `CS-4:patient-lists-token-date-uri`, pins
+    // upstream's list (HeliosSoftware/hfs#3437), on every backend.
+    let unserved: Vec<String> = types
+        .iter()
+        .flat_map(params)
+        .filter(|(name, param_type)| {
+            !matches!(param_type.as_str(), "token" | "date" | "uri")
+                && name != "_list"
+                && !(from_r5 && name == "_in")
+        })
+        .map(|(name, param_type)| format!("{name}:{param_type}"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:search-params-token-date-uri",
+        "[]",
+        format!("{unserved:?}"),
+        hfs,
+    );
+    let refused_by_name: Vec<String> = types
+        .iter()
+        .flat_map(params)
+        // `_filter` is left out: `/metadata` never lists a `_` registry code
+        // (`capabilities.rs:664`) and it is not a common parameter.
+        .filter(|(name, _)| matches!(name.as_str(), "_text" | "_content"))
+        .map(|(name, _)| name)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:no-text-or-content",
+        "[]",
+        format!("{refused_by_name:?}"),
+        hfs,
+    );
+    let without_list: Vec<String> = types
+        .iter()
+        .filter(|t| !params(t).iter().any(|(name, _)| name == "_list"))
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:_list-on-every-type",
+        "[]",
+        format!("{without_list:?}"),
+        hfs,
+    );
+    // `_in` exists from R5 (https://hl7.org/fhir/R5/search.html#_in); R4 and
+    // R4B have no such parameter.
+    let in_mismatch: Vec<String> = types
+        .iter()
+        .filter(|t| params(t).iter().any(|(name, _)| name == "_in") != from_r5)
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:_in-exactly-from-R5",
+        "[]",
+        format!("{in_mismatch:?}"),
+        hfs,
+    );
+    let with_includes: Vec<String> = types
+        .iter()
+        .filter(|t| t.get("searchInclude").is_some() || t.get("searchRevInclude").is_some())
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:no-searchInclude-or-searchRevInclude",
+        "[]",
+        format!("{with_includes:?}"),
+        hfs,
+    );
+    let with_modifiers: Vec<String> = types
+        .iter()
+        .flat_map(|t| t["searchParam"].as_array().into_iter().flatten())
+        .filter(|p| p.get("extension").is_some())
+        .map(|p| text(&p["name"]))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:no-modifier-extension",
+        "[]",
+        format!("{with_modifiers:?}"),
+        hfs,
+    );
+    // The control: the lists are not empty. Patient's id and meta parameters
+    // and a token and a date parameter of its own, each with its type, the
+    // same in R4, R4B, R5 and R6.
+    let patient = types
+        .iter()
+        .find(|t| t["type"] == "Patient")
+        .expect("Patient in /metadata");
+    let mut patient_params: Vec<String> = params(patient)
+        .into_iter()
+        .filter(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "_id" | "_lastUpdated" | "_profile" | "birthdate" | "identifier"
+            )
+        })
+        .map(|(name, param_type)| format!("{name}:{param_type}"))
+        .collect();
+    patient_params.sort_unstable();
+    spec(
+        "CS-4:patient-lists-token-date-uri",
+        "_id:token,_lastUpdated:date,_profile:uri,birthdate:date,identifier:token",
+        patient_params.join(","),
+        hfs,
+    );
+}
+
+/// Patient `$everything`, which `/metadata` lists once the storage searches
+/// (`capabilities.rs`, `build_resource_capability`; roadmap Step 7, "`$everything` is
+/// listed only when the storage searches"). It is composed in REST over a
+/// `read` of the Patient, a per-type `search` with the Patient compartment,
+/// which Cassandra serves as a residual filter (ADR-aacruzgon-0026), and a
+/// `read` of each resource the matches reference outside the compartment.
+///
+/// The rows are those of upstream's `crates/rest/tests/patient_everything.rs`
+/// (`instance_level_returns_patient_members_and_supporting_resources`,
+/// `paging_walks_to_exhaustion_without_gaps_or_duplicates`, over the seed of
+/// `crates/rest/tests/common/everything.rs`), on fresh ids and only with
+/// Patient, Observation, Practitioner and Organization, which R4 to R6 all
+/// define. p1 has a `managingOrganization` and two Observations whose
+/// `performer` is a Practitioner; p2 has one Observation; one Organization is
+/// referenced by nothing. p1's `$everything` is 200, a searchset whose first
+/// `match` is p1, whose matches are p1 and its Observations, and whose
+/// `include` entries are the Practitioner and the referenced Organization;
+/// p2, p2's Observation and the other Organization are absent; `total` is the
+/// number of matches; and `?_count=1`, walked through each `next` link, has
+/// at most one match on each page, so the three matches take at least three
+/// pages, and gives the same matches and includes, each once. An unknown
+/// Patient is 404.
+///
+/// The spec: "The response is a bundle of type "searchset"", "At a minimum,
+/// the patient resource(s) itself is returned, along with any other resources
+/// that the server has that are related to the patient(s), and that are
+/// available for the given user", and "The server SHOULD return at least all
+/// resources that it has that are in the patient compartment for the
+/// identified patient(s), and any resource referenced from those, including
+/// binaries and attachments"
+/// (https://hl7.org/fhir/R4/patient-operation-everything.html, the same in
+/// R4B and R5), and "Paging through the results is done the same as for
+/// Searching, using the _count parameter, and Bundle links". That page says
+/// nothing of `Bundle.total`: its row follows upstream's handler, which
+/// gives the exact match count on an unpaged answer.
+async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
+    let hfs = rest.hfs;
+    let metadata = rest.get("metadata").await;
+    let listed = metadata.body["rest"][0]["resource"]
+        .as_array()
+        .and_then(|types| types.iter().find(|t| t["type"] == "Patient"))
+        .and_then(|patient| patient["operation"].as_array())
+        .is_some_and(|operations| operations.iter().any(|o| o["name"] == "everything"));
+    spec("PE-1:everything-listed", true, listed, hfs);
+
+    let (p1, p2) = (format!("pe-a-{suffix}"), format!("pe-b-{suffix}"));
+    let (org, other_org, dr) = (
+        format!("pe-org-{suffix}"),
+        format!("pe-org-x-{suffix}"),
+        format!("pe-dr-{suffix}"),
+    );
+    let observation = |id: &str, patient: &str| {
+        json!({"resourceType": "Observation", "id": id, "status": "final",
+            "code": {"text": "everything"},
+            "subject": {"reference": format!("Patient/{patient}")},
+            "performer": [{"reference": format!("Practitioner/{dr}")}]})
+    };
+    let seeds = [
+        json!({"resourceType": "Organization", "id": org, "name": "Everything"}),
+        json!({"resourceType": "Organization", "id": other_org, "name": "Nobody's"}),
+        json!({"resourceType": "Practitioner", "id": dr, "name": [{"family": "Who"}]}),
+        json!({"resourceType": "Patient", "id": p1,
+            "managingOrganization": {"reference": format!("Organization/{org}")}}),
+        json!({"resourceType": "Patient", "id": p2}),
+        observation(&format!("{p1}-o1"), &p1),
+        observation(&format!("{p1}-o2"), &p1),
+        observation(&format!("{p2}-o1"), &p2),
+    ];
+    let mut not_written = Vec::new();
+    for seed in &seeds {
+        let path = format!("{}/{}", text(&seed["resourceType"]), text(&seed["id"]));
+        let answer = rest.put(&path, seed, &[]).await;
+        if answer.code() != 201 {
+            not_written.push(format!("{path}: {}", answer.code()));
+        }
+    }
+    spec("PE-1:seed", "[]", format!("{not_written:?}"), hfs);
+
+    let path = format!("Patient/{p1}/$everything");
+    let everything = rest.get(&path).await;
+    spec("PE-1:everything", 200, everything.code(), hfs);
+    spec(
+        "PE-1:everything-searchset",
+        "Bundle searchset",
+        searchset(&everything),
+        hfs,
+    );
+    let matches = entries_in_mode(&everything.body, "match");
+    spec(
+        "PE-1:everything-patient-first",
+        format!("Patient/{p1}"),
+        matches.first().map_or("-", String::as_str),
+        hfs,
+    );
+    let sorted = |mut list: Vec<String>| {
+        list.sort_unstable();
+        list.join(",")
+    };
+    let expected_matches = sorted(vec![
+        format!("Observation/{p1}-o1"),
+        format!("Observation/{p1}-o2"),
+        format!("Patient/{p1}"),
+    ]);
+    spec(
+        "PE-1:everything-matches",
+        &expected_matches,
+        sorted(matches.clone()),
+        hfs,
+    );
+    let includes = entries_in_mode(&everything.body, "include");
+    let expected_includes = sorted(vec![
+        format!("Organization/{org}"),
+        format!("Practitioner/{dr}"),
+    ]);
+    spec(
+        "PE-1:everything-includes",
+        &expected_includes,
+        sorted(includes.clone()),
+        hfs,
+    );
+    let strangers: Vec<&String> = matches
+        .iter()
+        .chain(&includes)
+        .filter(|entry| entry.contains(&p2) || entry.ends_with(&other_org))
+        .collect();
+    spec(
+        "PE-1:everything-no-other-patient-or-unreferenced",
+        "[]",
+        format!("{strangers:?}"),
+        hfs,
+    );
+    spec(
+        "PE-1:everything-total",
+        matches.len(),
+        text(&everything.body["total"]),
+        hfs,
+    );
+
+    // `?_count=1`, walked through each `next` link: at most one match on each
+    // page, so the three matches take at least three pages, and together the
+    // pages give the same matches and includes, each match once.
+    let mut url = rest.url(&format!("{path}?_count=1"));
+    let (mut paged_matches, mut paged_includes, mut pages) = (Vec::new(), Vec::new(), 0);
+    let mut over_count: Vec<String> = Vec::new();
+    loop {
+        let page = rest.get_url(&url).await;
+        pages += 1;
+        if page.code() != 200 || pages > 20 {
+            paged_matches.push(format!("page {pages}: {}", page.code()));
+            break;
+        }
+        let on_page = entries_in_mode(&page.body, "match");
+        if on_page.len() > 1 {
+            over_count.push(format!("page {pages}: {} matches", on_page.len()));
+        }
+        paged_matches.extend(on_page);
+        paged_includes.extend(entries_in_mode(&page.body, "include"));
+        match next_link(&page.body) {
+            Some(next) => url = next,
+            None => break,
+        }
+    }
+    println!("everything-paged: {pages} pages at _count=1");
+    spec(
+        "PE-1:everything-paged-one-match-per-page",
+        "[]",
+        format!("{over_count:?}"),
+        hfs,
+    );
+    spec(
+        "PE-1:everything-paged-at-least-3-pages",
+        true,
+        pages >= 3,
+        hfs,
+    );
+    spec(
+        "PE-1:everything-paged-matches",
+        &expected_matches,
+        sorted(paged_matches),
+        hfs,
+    );
+    paged_includes.sort_unstable();
+    paged_includes.dedup();
+    spec(
+        "PE-1:everything-paged-includes",
+        &expected_includes,
+        paged_includes.join(","),
+        hfs,
+    );
+
+    let unknown = rest
+        .get(&format!("Patient/pe-none-{suffix}/$everything"))
+        .await;
+    spec("PE-1:everything-unknown-patient", 404, unknown.code(), hfs);
+}
+
+/// The `Type/id` of each entry of `bundle` whose `search.mode` is `mode`, in
+/// bundle order.
+fn entries_in_mode(bundle: &Value, mode: &str) -> Vec<String> {
+    bundle["entry"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["search"]["mode"] == mode)
+        .map(|entry| {
+            format!(
+                "{}/{}",
+                text(&entry["resource"]["resourceType"]),
+                text(&entry["resource"]["id"])
+            )
+        })
+        .collect()
+}
+
+/// A bundle's `next` link, if it has one.
+fn next_link(bundle: &Value) -> Option<String> {
+    bundle["link"]
+        .as_array()?
+        .iter()
+        .find(|link| link["relation"] == "next")?["url"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The fewest searches [`listed_searches_through_rest`] must have run, so a
+/// statement that lists far fewer parameters than Cassandra serves fails
+/// rather than passing on what little it lists.
+const LISTED_SEARCHES_AT_LEAST: usize = 1000;
+
+/// How many listed searches run at once, as upstream's
+/// `crates/rest/tests/metadata_search_params_served.rs` sends them.
+const LISTED_SEARCHES_AT_ONCE: usize = 8;
+
+/// Every `searchParam` `/metadata` lists is one `search()` serves: each
+/// listed `(type, name)` is searched once, as `GET [type]?[name]=2020&_count=1`,
+/// and must answer 200. This is upstream's
+/// `crates/rest/tests/metadata_search_params_served.rs` check (HeliosSoftware/hfs#2775),
+/// which has no Cassandra case, run through this `hfs`: `serves_search_param`
+/// is compared with what the search modules answer, not with `validate`
+/// alone, so a listed parameter that a module answers 400 or 501 fails here.
+/// `2020` parses as every type Cassandra lists: a code, a year and a relative
+/// URI; `_list=2020` and `_in=2020` name a List that does not exist. Each
+/// search sends `Prefer: handling=strict`, which upstream's check does not:
+/// leniently, REST drops a parameter it does not know and answers 200
+/// (`unknown_search_params`, `crates/rest/src/handlers/search.rs`), so a
+/// listed name REST does not recognise would pass; strictly it is a 400 here.
+/// The strict and lenient answers agree for every listed parameter on R4 to
+/// R6, `_list` and R5's `_in` included, since REST resolves both. The
+/// statement "SHALL" say what the server supports
+/// (https://hl7.org/fhir/R4/http.html, the same in R4B and R5), and a client
+/// is to consult it before relying on a parameter
+/// (https://hl7.org/fhir/R4/search.html#errors).
+///
+/// One row's `got` is the sorted list of searches that did not answer 200,
+/// expected `[]`, so the row count stays fixed on every FHIR version; another
+/// checks that more than [`LISTED_SEARCHES_AT_LEAST`] searches ran. The count
+/// and the wall time are printed as a `listed-searches:` line.
+async fn listed_searches_through_rest(rest: &Rest<'_>) {
+    let hfs = rest.hfs;
+    let metadata = rest.get("metadata").await;
+    let searches: Vec<(String, String)> = metadata.body["rest"][0]["resource"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| {
+            let resource_type = text(&t["type"]);
+            t["searchParam"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |p| (resource_type.clone(), text(&p["name"])))
+        })
+        .collect();
+    let count = searches.len();
+    let started = Instant::now();
+    let permits = Arc::new(tokio::sync::Semaphore::new(LISTED_SEARCHES_AT_ONCE));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (resource_type, name) in searches {
+        let client = rest.client.clone();
+        let url = rest.url(&resource_type);
+        let permits = permits.clone();
+        tasks.spawn(async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .expect("the semaphore stays open");
+            let search = format!("{resource_type}?{name}=2020");
+            match client
+                .get(&url)
+                .header("Prefer", "handling=strict")
+                .query(&[(name.as_str(), "2020"), ("_count", "1")])
+                .send()
+                .await
+            {
+                Ok(response) if response.status() == StatusCode::OK => None,
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let body: Value = response.json().await.unwrap_or(Value::Null);
+                    let details = body["issue"][0]["details"]["text"]
+                        .as_str()
+                        .or_else(|| body["issue"][0]["diagnostics"].as_str())
+                        .unwrap_or("-")
+                        .chars()
+                        .take(120)
+                        .collect::<String>();
+                    Some(format!("{search}: {status} {details}"))
+                }
+                Err(error) => Some(format!("{search}: {error}")),
+            }
+        });
+    }
+    let mut refused = Vec::new();
+    while let Some(answer) = tasks.join_next().await {
+        if let Some(refusal) = answer.expect("a search task") {
+            refused.push(refusal);
+        }
+    }
+    refused.sort_unstable();
+    println!(
+        "listed-searches: {} searches, {} at a time, in {} ms",
+        count,
+        LISTED_SEARCHES_AT_ONCE,
+        started.elapsed().as_millis()
+    );
+    spec(
+        "CS-4:listed-searches-refused",
+        "[]",
+        format!("{refused:?}"),
+        hfs,
+    );
+    spec(
+        &format!("CS-4:listed-searches-more-than-{LISTED_SEARCHES_AT_LEAST}"),
+        true,
+        count > LISTED_SEARCHES_AT_LEAST,
         hfs,
     );
 }

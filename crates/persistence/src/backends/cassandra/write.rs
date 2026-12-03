@@ -3855,6 +3855,13 @@ mod tests {
         }
     }
 
+    /// ADR-aacruzgon-0053's value. The boundary test below computes its sizes from the
+    /// constant, so it moves with a changed constant and cannot catch one.
+    #[test]
+    fn max_cas_payload_bytes_is_8_mib() {
+        assert_eq!(MAX_CAS_PAYLOAD_BYTES, 8 * 1024 * 1024);
+    }
+
     /// D14: what a CAS carries is bounded before anything is written.
     #[test]
     fn what_a_cas_carries_is_bounded_at_8_mib() {
@@ -4255,6 +4262,41 @@ mod tests {
             statements[0].values()[8],
             Value::from(ts),
             "USING TIMESTAMP"
+        );
+    }
+
+    /// Roadmap 5.1: every index statement of an update, insert or delete, carries
+    /// a fixed `USING TIMESTAMP`, and it is `ts(N+1)`, the new version's
+    /// `write_ts_of(last_updated)` (the module doc, step 5; the same `ts` the
+    /// write path passes `write_index_delta`). A delete is not at the old row's
+    /// timestamp: it is at the new version's, so it wins over the old insert.
+    #[test]
+    fn every_index_statement_of_an_update_carries_the_new_versions_write_ts() {
+        let lu1 = at("2026-11-16T10:00:00.000Z");
+        let lu2 = at("2026-11-16T10:00:00.007Z");
+        let ts = write_ts_of(lu2);
+        assert_ne!(ts, write_ts_of(lu1));
+        let old = [IndexKey::ResourcesByType, gender("male"), gender("other")];
+        let new = [IndexKey::ResourcesByType, gender("female"), gender("other")];
+        let previous: Vec<IndexRow<'_>> = old.iter().map(|k| (k, lu1)).collect();
+        let delta = index_delta(&previous, version_keys(&new, lu2));
+        let packed = index_batches(&key(), &delta, ts);
+        let statements: Vec<&IndexStatement> = packed.batches.iter().flatten().collect();
+        let (mut inserts, mut deletes) = (0, 0);
+        for statement in statements {
+            let (cql, values) = (statement.cql(), statement.values());
+            assert!(cql.contains("USING TIMESTAMP ?"), "{cql}");
+            if cql.starts_with("INSERT") {
+                inserts += 1;
+                assert_eq!(values.last(), Some(&Value::from(ts)), "{cql}");
+            } else {
+                deletes += 1;
+                assert_eq!(values.first(), Some(&Value::from(ts)), "{cql}");
+            }
+        }
+        assert!(
+            inserts >= 3 && deletes >= 2,
+            "{inserts} inserts, {deletes} deletes"
         );
     }
 

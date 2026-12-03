@@ -965,8 +965,15 @@ ALLOW_FILTERING = re.compile(r"\bALLOW\s+FILTERING\b", re.IGNORECASE)
 # inside it cannot be ruled out, and it may have applied: a logged batch that
 # timed out is still replayed from the batchlog (verified on 5.0.9: 400
 # DELETEs on resources, applied about a minute after the WriteTimeout). Under
-# --check it fails the check as unverifiable. The backend sends no native
-# batch, so the backend never trips it.
+# --check it fails the check as unverifiable. The backend sends native
+# batches for index rows (CassandraSession::batch, 3dfe4c1ee;
+# ADR-sam-michaels-0006), and one that fails still fails the check, rightly:
+# a timed-out write may apply later, logged or not (a batch to one partition
+# runs without the batchlog). Its statements can only be index-table rows
+# (IW20, batch.rs only_index_table_statements_can_reach_a_batch), and a
+# genuine failure gets one recorded re-run (ADR-aacruzgon-0081). Run
+# 46221689431 failed here on two 8 MiB pieces of a node test's unit that
+# timed out under the lib run, and passed on its re-run.
 FAILED_BATCH = re.compile(r"^BATCH of \d+ statements\b")
 
 

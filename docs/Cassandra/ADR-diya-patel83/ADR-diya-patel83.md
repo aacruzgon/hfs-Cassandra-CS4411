@@ -50,3 +50,4 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 | [ADR-diya-patel83-0006](2026-11-27/0006-date-raw-cursor.md) | 2026-11-27 | Separate raw row resume from the public cursor | proposed |
 | [ADR-diya-patel83-0007](2026-11-27/0007-date-final-millisecond.md) | 2026-11-27 | Handle the final millisecond in Cassandra comparisons | proposed |
 | [ADR-diya-patel83-0008](2026-11-28/0008-grouped-live-tenant-discovery.md) | 2026-11-28 | Use a paged grouped count for live tenant discovery | proposed |
+| [ADR-diya-patel83-0009](2026-12-03/0009-schema-sign-off.md) | 2026-12-03 | Sign off on the Cassandra schema at `67f9e0532` | accepted |

@@ -1,6 +1,6 @@
 # Query coverage table
 
-**Status: signed off by Alan and Anastasia with the schema (ADR-aacruzgon-0028, ADR-anastasiabryz-0010); three sign-offs pending, recorded against `67f9e0532` (roadmap item 1.4), and item 1.3 is done when they are in.** Open items carry an ID: `C1`, `C2`, … are specific to this table (section 7); `G1`, `G2`, … are gaps in [`walkthrough.md`](walkthrough.md) section 8. The directory overview is [`README.md`](README.md).
+**Status: Alan, Anastasia, and Diya signed off with the schema against `67f9e0532` (ADR-aacruzgon-0028, ADR-anastasiabryz-0010, ADR-diya-patel83-0009). Two sign-offs are pending for roadmap item 1.4. Item 1.3 is done when they are in.** Open items carry an ID: `C1`, `C2`, … are specific to this table (section 7); `G1`, `G2`, … are gaps in [`walkthrough.md`](walkthrough.md) section 8. The directory overview is [`README.md`](README.md).
 
 For every search the backend must serve or refuse, this says which tables serve it and what the client gets. It follows the design in [`cassandra-discussion.md`](../cassandra-discussion.md) ("Proposed Cassandra data model" and "Consistency, failure handling and rejection") and the roadmap's Step 1 **Spec.** paragraph: the rows are the [Patient](https://hl7.org/fhir/R4/patient.html#search) and [Observation](https://hl7.org/fhir/R4/observation.html#search) parameters of type token, date or uri, plus `_id` and `_lastUpdated` from [R4 search.html#all](https://hl7.org/fhir/R4/search.html#all). The parameter list comes from `data/search-parameters-r4.json`.
 

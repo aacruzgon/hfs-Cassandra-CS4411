@@ -1,0 +1,38 @@
+# ADR-aacruzgon-0114: Row 6a and its exit criterion name only the cases of `token_system_only_suite` that use no modifier and no composite; section 5 gains its "Partly" row
+
+- **Date:** 2026-12-03
+- **Status:** proposed
+- **Context:**
+    - **What the row says.** Row 6a (`development-roadmap.md:100`) and its exit criterion (`:516`) say "with upstream's shared `token_system_only_suite`", with no exclusions. Section 5 had no row for the suite.
+    - **What the copy runs.** 6a's copy, `cassandra_system_only_tokens_match_system_pipe` (`tests/cassandra/search_token.rs`, #156), runs 12 of the suite's 25 cases. The other 13 cannot run on Cassandra:
+        - `cases()` holds 22 cases. Two use `:not` (lines 110-123), five `:missing` (125-138, 154-160, 200-206, 230-236) and three `:text` (208-229). Cassandra refuses every modifier with 400 (row 6.1).
+        - The three `code-value-quantity` composite cases (lines 449-485) are refused too (✗).
+        - I counted these on `main` `0c60af4f9`. The file there is upstream's at `a5adb75d5`, the 2026-11-30 sync (#160, ADR-aacruzgon-0111).
+    - **Already flagged.** ADR-aacruzgon-0109 listed this under "Also to revisit", and Sara raised it on #130. I gave her the row's text on #156 (comment 7269058126, updated for `a5adb75d5` in 7291254978). It was to come with an entry in her log.
+    - **Who does it now.** On 2026-12-03 I decided we do 6a's last two items ourselves, so this entry is mine. ADR-aacruzgon-0091's REST-level test is the other one.
+    - **Why it isn't routine.** By ADR-aacruzgon-0104 a row is met only by tests that run, and the row's words name the whole suite. Ticking 6a against the copy means changing what the criterion says.
+- **Decision:**
+    - **Rows `:100` and `:516`** read: "with the cases of upstream's shared `token_system_only_suite` that use no modifier and no composite passing as a copy in `tests/cassandra/` (section 5)". This is the wording I proposed in 7269058126.
+    - **Section 5** gains a "Partly" row for the suite after `token_code_system_suite.rs`'s row. It uses the text from 7291254978, unchanged, plus one sentence: the REST-level rows `S6a-0091-*` in `step6_search_rejections_through_rest` (ADR-aacruzgon-0091).
+- **Alternatives considered:**
+    - **Keep the wording and run the whole suite:** lost. 13 of its 25 cases use a modifier or a composite, which Step 6 refuses by design (row 6.1, roadmap section 5).
+    - **Drop the suite from 6a:** lost. The 12 cases it serves pin the converter fix (HeliosSoftware/hfs#3026) on Cassandra, and the copy's parity test catches upstream changes.
+    - **Leave it to Sara, as planned on #130:** overtaken by my decision of 2026-12-03 to finish 6a now.
+- **Consequences:**
+    - **Easier:** row 6a can be ticked against tests that run, with its words matching them.
+    - **To revisit:** when the suite changes upstream, the copy's parity hash fails (`search_token.rs`, `UPSTREAM`). The row's line numbers and counts change with it.
+- **AI involvement:**
+    - **Tools:** Claude Code (Claude Opus 5.5), the `step6-closeout` Rex worker.
+    - **What it did:** it checked every claim in my 7291254978 text against `main` `0c60af4f9`:
+        - the case count and line ranges, by parsing `cases()`;
+        - the composite range;
+        - the six positive controls (`:393-414`);
+        - the decoys `ob-cq-sysonly` and `ob-cq-coded`, in the copy at `search_token.rs:668`, `:672`;
+        - that the file at `a5adb75d5` equals `main`'s (`git diff` empty).
+      The older text's `ae3e4ef4c` file differs (111 lines), so the newer text is the one used.
+    - **What it added:** the sentence on the `S6a-0091-*` rows.
+    - **What I changed:** Decided on 2026-12-03 to finish 6a's last two items ourselves rather than wait for Sara, and kept my #156 wording.
+- **Links:**
+    - `docs/Cassandra/development-roadmap.md` `:100`, `:516`, section 5;
+    - ADR-aacruzgon-0091, 0104, 0109, 0111;
+    - #130, #156 (comments 7269058126 and 7291254978), #188.

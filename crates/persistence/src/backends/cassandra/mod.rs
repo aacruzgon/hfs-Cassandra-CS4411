@@ -47,12 +47,13 @@
 //! `_revinclude` with `SearchError::IncludeNotSupported`. A parameter of
 //! another type, any modifier, `_offset`, and a `_sort` other than the native
 //! order are refused with 400 (`validate` in `search.rs`;
-//! `search_param_registry` is real). A page, `_count=0` or `_summary=count`
-//! past `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` (an `_id` list longer than the
-//! cap included) answers 422 `TooManyResults` (a `_total` count past it is left
-//! out instead, and the page served), a cursor `search` did not mint 400
-//! `InvalidCursor`, and a chain 400 at its reference hop;
-//! `docs/Cassandra/schema/coverage.md` sections 5 and 6 list them all. The
+//! `search_param_registry` is real). A page, or a filtered `_count=0` or
+//! `_summary=count`, that point-reads more than
+//! `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` candidates answers 422
+//! `TooManyResults`, as does an `_id` list longer than the cap (a `_total`
+//! count past the cap is left out instead, and the page served), a cursor
+//! `search` did not mint 400 `InvalidCursor`, and a chain 400 at its reference
+//! hop; `docs/Cassandra/schema/coverage.md` sections 5 and 6 list them all. The
 //! traits in `stubs.rs` refuse for good, since none is planned: conditional
 //! operations, `_include` and `_revinclude`, history, and bulk export; a
 //! transaction Bundle is refused with `TransactionError::AtomicityUnsupported`

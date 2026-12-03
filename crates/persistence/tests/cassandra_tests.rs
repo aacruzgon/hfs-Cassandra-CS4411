@@ -71,6 +71,13 @@ mod search_paging;
 #[path = "cassandra/search_basic.rs"]
 mod search_basic;
 
+/// Section 5's `fhir_version_filter_suite.rs` row: the suite without its
+/// offset and `_contained` sections and its backward cursor walk, which
+/// needs the `R4` and `R5` features (the FHIR versions job), and its parity
+/// test, which runs in every build.
+#[path = "cassandra/search_fhir_version.rs"]
+mod search_fhir_version;
+
 /// Step 6 (#128): `total_mode_suite.rs`, the shared suite, and its wrapper
 /// in `search_suites.rs` (the exit criterion). The suite calls
 /// `FhirVersion::default()`, which needs R4.

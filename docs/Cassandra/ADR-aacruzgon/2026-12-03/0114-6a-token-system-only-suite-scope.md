@@ -1,7 +1,7 @@
 # ADR-aacruzgon-0114: Row 6a and its exit criterion name only the cases of `token_system_only_suite` that use no modifier and no composite; section 5 gains its "Partly" row
 
 - **Date:** 2026-12-03
-- **Status:** proposed
+- **Status:** accepted
 - **Context:**
     - **What the row says.** Row 6a (`development-roadmap.md:100`) and its exit criterion (`:516`) say "with upstream's shared `token_system_only_suite`", with no exclusions. Section 5 had no row for the suite.
     - **What the copy runs.** 6a's copy, `cassandra_system_only_tokens_match_system_pipe` (`tests/cassandra/search_token.rs`, #156), runs 12 of the suite's 25 cases. The other 13 cannot run on Cassandra:

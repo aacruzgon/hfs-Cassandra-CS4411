@@ -329,7 +329,7 @@ A letter after a D-number (D1 b, D9 a′) is one of that decision's options; the
 | DS-7 | PATCH works through `update`, and neither the design nor the roadmap named it (0060) |
 | DS-8 | `check_id`'s 400, where SQLite answers 201 (0064 item 1) |
 | DS-12 | The design said a missed compare-and-swap had written nothing; it has written V3 and its intent row (0051) |
-| MM-1 to MM-6, MD-1 to MD-6 | Not the matrix's: `step3_crud_through_rest`'s rows for tags and security labels kept across an update (HeliosSoftware/hfs#2562's `update_meta_merge.rs` cases) and for `$meta-delete` (`meta_operations.rs`), added with ADR-aacruzgon-0115 |
+| MM-1 to MM-7, MD-1 to MD-6 | Not the matrix's: `step3_crud_through_rest`'s rows for tags and security labels kept across an update (HeliosSoftware/hfs#2562's `update_meta_merge.rs` cases), for a revive that keeps none of the deleted version's (`MM-7`), and for `$meta-delete` (`meta_operations.rs`), added with ADR-aacruzgon-0115 |
 
 ### Steps 4 and 5 in parallel: what Step 3 hands over (2026-11-07)
 

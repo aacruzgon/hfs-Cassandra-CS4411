@@ -2129,7 +2129,8 @@ async fn mm_found(rest: &Rest<'_>, param: &str, system: &str, code: &str) -> Str
 /// (HeliosSoftware/hfs#2562, ADR-aacruzgon-0115). The `MM` rows are the
 /// cases of upstream's `crates/rest/tests/update_meta_merge.rs` that reach
 /// Cassandra (its conditional `PUT` and transaction cases answer 501 here),
-/// and a JSON Patch that removes the labels; the `MD` rows are
+/// a JSON Patch that removes the labels, and a revive, which keeps none of
+/// the deleted version's labels (`MM-7`); the `MD` rows are
 /// `meta_operations.rs`'s `$meta-delete` cases, one per kind of entry, then
 /// upstream's own. After each, `_tag` and `_security` search answers from the
 /// stored labels.
@@ -2581,6 +2582,41 @@ async fn meta_through_rest(rest: &Rest<'_>, suffix: &str) {
         "MD-6:delete-again-versionId",
         "3",
         text(&mm_returned(&again)["versionId"]),
+        hfs,
+    );
+
+    // A revive merges nothing: the deleted version's labels, which its
+    // `resources` row still holds (G29), stay behind, as with every other
+    // backend's `restore_deleted`.
+    let task = id("7");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("7a")], "security": [mm_label("7R")]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-7:setup", 201, created.code(), hfs);
+    let deleted = rest.delete(&path, &[]).await;
+    spec("MM-7:delete", 204, deleted.code(), hfs);
+    let revived = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MM-7:revive", 201, revived.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-7:revive-tags", "-", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MM-7:revive-security",
+        "-",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MM-7:search-tag",
+        "-",
+        mm_found(rest, "_tag", MM_TAGS, "7a").await,
         hfs,
     );
 }

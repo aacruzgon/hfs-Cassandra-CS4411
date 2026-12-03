@@ -7,9 +7,9 @@
 //! `supports_search` answers the declared `BasicSearch`, which Step 6's
 //! last commit declares (roadmap Step 7, ADR-aacruzgon-0085, 0104), so
 //! `/metadata` lists `search-type`, and `serves_search_param` picks the
-//! parameters it lists: the token,
-//! date and URI ones, less those `validate` refuses by name, plus `_list`
-//! (and `_in` from R5), which REST asks about as `_id`.
+//! parameters it lists: the token, date and URI ones, less those `validate`
+//! refuses by name, plus `_list` (and `_in` from R5), which REST asks about
+//! as `_id`.
 //! `search_param_registry` is real from Step 2 on, because the
 //! CapabilityStatement, batch, compartment, `$everything`, bulk export and
 //! SQL-on-FHIR all call it, with or without search (roadmap Step 2, item 2.3).
@@ -2325,12 +2325,6 @@ mod validation_tests {
         }
     }
 
-    /// The hook answers what `validate` does: a query with one parameter,
-    /// with no modifier and a value every gate accepts, is refused iff the
-    /// hook answers `false`, for every type and for the names `validate`
-    /// treats apart. Modifiers are left out: every one is refused, and the
-    /// hook is asked about a parameter without one. A URI parameter passes
-    /// both, and `uri::compile` serves it since #166 (`f97573dc5`).
     /// `resource_search_capabilities` lists what the hook serves. R4B's
     /// bundle types `_filter` `token`, which type alone would keep; under
     /// every type, `_text`, `_content` and `_filter` are left out by name,
@@ -2371,6 +2365,12 @@ mod validation_tests {
         );
     }
 
+    /// The hook answers what `validate` does: a query with one parameter,
+    /// with no modifier and a value every gate accepts, is refused iff the
+    /// hook answers `false`, for every type and for the names `validate`
+    /// treats apart. Modifiers are left out: every one is refused, and the
+    /// hook is asked about a parameter without one. A URI parameter passes
+    /// both, and `uri::compile` serves it since #166 (`f97573dc5`).
     #[test]
     fn serves_search_param_agrees_with_validate() {
         // A date `validate_date_values` accepts, which is also a token,

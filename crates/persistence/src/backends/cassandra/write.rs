@@ -1787,15 +1787,39 @@ impl CasRequest<'_> {
         self.after_unknown(PreviousVersion::from_row(row))
     }
 
+    /// `N`'s stored content, parsed: what `update_attempt` merges the
+    /// labels from (#2562). `None` for a delete marker. A body that does not
+    /// parse is a server fault, answered through
+    /// [`after_unknown`](Self::after_unknown) as
+    /// [`previous_version`](Self::previous_version) is.
+    pub(crate) fn previous_content(
+        &self,
+        previous: &PreviousVersion,
+    ) -> StorageResult<Option<Json>> {
+        self.after_unknown(
+            previous
+                .data
+                .as_deref()
+                .map(|data| {
+                    serde_json::from_str(data).map_err(|error| {
+                        internal(format!("{}: stored JSON: {error}", self.operation))
+                    })
+                })
+                .transpose(),
+        )
+    }
+
     /// The result of a step the backend runs itself between its turns:
     /// decoding a later turn's R1 row ([`pre_read_row`](Self::pre_read_row))
     /// and that row into the next plan
-    /// ([`previous_version`](Self::previous_version)). Unchanged until an
-    /// attempt's outcome was unknown; from then on a backend error answers
-    /// as R2's does (ADR-aacruzgon-0067). The 503 then replaces the error's
-    /// message, and nothing else has logged it, so it is logged here, once
-    /// (#84). A statement's driver error never comes here: this is private,
-    /// and its only callers are those two, whose errors the backend built;
+    /// ([`previous_version`](Self::previous_version), and the content an
+    /// update merges from, [`previous_content`](Self::previous_content)).
+    /// Unchanged until an attempt's outcome was unknown; from then on a
+    /// backend error answers as R2's does (ADR-aacruzgon-0067). The 503 then
+    /// replaces the error's message, and nothing else has logged it, so it is
+    /// logged here, once (#84). A statement's driver error never comes here:
+    /// this is private, and its only callers are those three, whose errors
+    /// the backend built;
     /// [`statement_error`](Self::statement_error) maps a statement's error,
     /// and [`map_driver_error`] has logged it. Its other errors (a
     /// permission, a validation) are the request's own, so they are kept.

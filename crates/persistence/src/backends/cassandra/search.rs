@@ -4,10 +4,10 @@
 //! `search` and `search_count` validate the query (row 6.1), then serve
 //! `_id`, `_lastUpdated`, the unfiltered type search and the date, token
 //! and URI parameters, each through its module.
-//! `supports_search` stays `false` until Step 6's last commit declares
-//! `BasicSearch`, so `/metadata` lists no `search-type` and no search
-//! parameters (roadmap Step 7, ADR-aacruzgon-0085, 0104). From then on
-//! `serves_search_param` picks the parameters `/metadata` lists: the token,
+//! `supports_search` answers the declared `BasicSearch`, which Step 6's
+//! last commit declares (roadmap Step 7, ADR-aacruzgon-0085, 0104), so
+//! `/metadata` lists `search-type`, and `serves_search_param` picks the
+//! parameters it lists: the token,
 //! date and URI ones, less those `validate` refuses by name, plus `_list`
 //! (and `_in` from R5), which REST asks about as `_id`.
 //! `search_param_registry` is real from Step 2 on, because the
@@ -529,15 +529,12 @@ fn pagination() -> Vec<PaginationCapability> {
 #[async_trait]
 impl SearchProvider for CassandraBackend {
     /// From the declared [`BackendCapability::BasicSearch`], as S3 answers
-    /// (#514): one declaration, which `/metadata` reads. Cassandra does not
-    /// declare it until Step 6's last commit (Step 7's phase 4,
-    /// ADR-aacruzgon-0085, 0104), though `search` already serves `_id`,
-    /// `_lastUpdated`, the unfiltered search and the date, token and URI
-    /// parameters. Until then `/metadata`
-    /// lists no `search-type`, `searchParam`, `searchInclude` or
-    /// `searchRevInclude`. That commit turns this `true` (roadmap Step 7,
-    /// row 7.2), and `/metadata` then lists what `serves_search_param`
-    /// answers `true` for.
+    /// (#514): one declaration, which `/metadata` reads. Cassandra declares
+    /// it in Step 6's last commit (Step 7's phase 4, ADR-aacruzgon-0085,
+    /// 0104), so this is `true`, and `/metadata` lists `search-type` and the
+    /// parameters `serves_search_param` answers `true` for (roadmap row 7.2).
+    /// It lists no `searchInclude` or `searchRevInclude`, since no reference
+    /// parameter is served.
     ///
     /// [`BackendCapability::BasicSearch`]: crate::core::BackendCapability::BasicSearch
     fn supports_search(&self) -> bool {
@@ -554,8 +551,8 @@ impl SearchProvider for CassandraBackend {
     /// (`crates/rest/src/handlers/capabilities.rs`, `build_search_params`
     /// and `build_common_search_params`). `_contained` and `_containedType`
     /// are never asked: `supports_contained_search` is `false`, so REST
-    /// leaves them out. Nothing reads this while
-    /// [`supports_search`](Self::supports_search) is `false`.
+    /// leaves them out. REST asks this only while
+    /// [`supports_search`](Self::supports_search) is `true`.
     fn serves_search_param(
         &self,
         _resource_type: &str,

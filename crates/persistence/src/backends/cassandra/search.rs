@@ -8,7 +8,8 @@
 //! `BasicSearch`, so `/metadata` lists no `search-type` and no search
 //! parameters (roadmap Step 7, ADR-aacruzgon-0085, 0104). From then on
 //! `serves_search_param` picks the parameters `/metadata` lists: the token,
-//! date and URI ones, less those `validate` refuses by name.
+//! date and URI ones, less those `validate` refuses by name, plus `_list`
+//! (and `_in` from R5), which REST asks about as `_id`.
 //! `search_param_registry` is real from Step 2 on, because the
 //! CapabilityStatement, batch, compartment, `$everything`, bulk export and
 //! SQL-on-FHIR all call it, with or without search (roadmap Step 2, item 2.3).
@@ -522,10 +523,13 @@ impl SearchProvider for CassandraBackend {
 
     /// Token, date and URI parameters, less `_text`, `_content` and
     /// `_filter`, which [`validate`] refuses by name whatever their type
-    /// ([`serves_param`]). So a reference parameter is in neither
-    /// `searchParam` nor `searchInclude`/`searchRevInclude`, as `_include`
-    /// and `_revinclude` are refused too. `_list` and `_in` are asked about
-    /// as `_id` (token) and so are listed. `_contained` and `_containedType`
+    /// ([`serves_param`]). So no reference parameter is in
+    /// `searchInclude`/`searchRevInclude`, as `_include` and `_revinclude`
+    /// are refused too, and none is in `searchParam` other than `_in`, which
+    /// REST types `reference` and lists from R5. REST asks about `_in` and
+    /// `_list` as `_id` (token), so both are listed
+    /// (`crates/rest/src/handlers/capabilities.rs`, `build_search_params`
+    /// and `build_common_search_params`). `_contained` and `_containedType`
     /// are never asked: `supports_contained_search` is `false`, so REST
     /// leaves them out. Nothing reads this while
     /// [`supports_search`](Self::supports_search) is `false`.

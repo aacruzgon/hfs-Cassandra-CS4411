@@ -967,9 +967,13 @@ ALLOW_FILTERING = re.compile(r"\bALLOW\s+FILTERING\b", re.IGNORECASE)
 # DELETEs on resources, applied about a minute after the WriteTimeout). Under
 # --check it fails the check as unverifiable. The backend sends native
 # batches for index rows (CassandraSession::batch, 3dfe4c1ee;
-# ADR-sam-michaels-0006), so one that fails, such as a WriteTimeout during a
-# node stall (run 46221689431), fails the check: rightly, since it may still
-# apply.
+# ADR-sam-michaels-0006), and one that fails still fails the check, rightly:
+# a timed-out write may apply later, logged or not (a batch to one partition
+# runs without the batchlog). Its statements can only be index-table rows
+# (IW20, batch.rs only_index_table_statements_can_reach_a_batch), and a
+# genuine failure gets one recorded re-run (ADR-aacruzgon-0081). Run
+# 46221689431 failed here on two 8 MiB pieces of a node test's unit that
+# timed out under the lib run, and passed on its re-run.
 FAILED_BATCH = re.compile(r"^BATCH of \d+ statements\b")
 
 

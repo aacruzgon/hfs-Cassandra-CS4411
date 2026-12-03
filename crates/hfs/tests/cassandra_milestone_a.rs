@@ -2695,8 +2695,10 @@ fn search_statement_rows(statement: &Value, hfs: &Hfs) {
 /// `match` is p1, whose matches are p1 and its Observations, and whose
 /// `include` entries are the Practitioner and the referenced Organization;
 /// p2, p2's Observation and the other Organization are absent; `total` is the
-/// number of matches; and `?_count=1`, walked through each `next` link, gives
-/// the same matches and includes, each once. An unknown Patient is 404.
+/// number of matches; and `?_count=1`, walked through each `next` link, has
+/// at most one match on each page, so the three matches take at least three
+/// pages, and gives the same matches and includes, each once. An unknown
+/// Patient is 404.
 ///
 /// The spec: "The response is a bundle of type "searchset"", "At a minimum,
 /// the patient resource(s) itself is returned, along with any other resources
@@ -2813,10 +2815,12 @@ async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
         hfs,
     );
 
-    // `?_count=1`, walked through each `next` link: the same matches and
-    // includes, each match once.
+    // `?_count=1`, walked through each `next` link: at most one match on each
+    // page, so the three matches take at least three pages, and together the
+    // pages give the same matches and includes, each match once.
     let mut url = rest.url(&format!("{path}?_count=1"));
     let (mut paged_matches, mut paged_includes, mut pages) = (Vec::new(), Vec::new(), 0);
+    let mut over_count: Vec<String> = Vec::new();
     loop {
         let page = rest.get_url(&url).await;
         pages += 1;
@@ -2824,7 +2828,11 @@ async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
             paged_matches.push(format!("page {pages}: {}", page.code()));
             break;
         }
-        paged_matches.extend(entries_in_mode(&page.body, "match"));
+        let on_page = entries_in_mode(&page.body, "match");
+        if on_page.len() > 1 {
+            over_count.push(format!("page {pages}: {} matches", on_page.len()));
+        }
+        paged_matches.extend(on_page);
         paged_includes.extend(entries_in_mode(&page.body, "include"));
         match next_link(&page.body) {
             Some(next) => url = next,
@@ -2832,6 +2840,18 @@ async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
         }
     }
     println!("everything-paged: {pages} pages at _count=1");
+    spec(
+        "PE-1:everything-paged-one-match-per-page",
+        "[]",
+        format!("{over_count:?}"),
+        hfs,
+    );
+    spec(
+        "PE-1:everything-paged-at-least-3-pages",
+        true,
+        pages >= 3,
+        hfs,
+    );
     spec(
         "PE-1:everything-paged-matches",
         &expected_matches,

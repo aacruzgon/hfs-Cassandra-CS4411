@@ -120,6 +120,7 @@ module HfsCassandraTestKit
       fhir_update(patient('Second', id:), id)
       assert_response_status(200)
       vid2 = resource.meta&.versionId
+      assert vid2.to_s != '' && vid2 != vid1, "the update answered versionId #{vid2.inspect} after the create's #{vid1.inspect}"
       { vid1 => 'First', vid2 => 'Second' }.each do |vid, family|
         fhir_vread(:patient, id, vid)
         assert_response_status(200)

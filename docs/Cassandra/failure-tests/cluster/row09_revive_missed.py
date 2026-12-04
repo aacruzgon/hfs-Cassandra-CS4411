@@ -68,7 +68,35 @@ def main():
                                  save_to=f"{a.out}/node{n}-own-copy-{label}.txt")
         return (rows[0] if rows else None), local
 
+    def restore():
+        """Puts back what the row changed, inside the guarded body, so it runs
+        before Report.finish closes the row's files: hinted handoff on each
+        node still off, and gc_grace_seconds if it is still 0. A setting stays
+        pending until its restore is confirmed, the other is tried anyway, and
+        one not restored fails the row."""
+        if state["handoff_off"] or state["altered"]:
+            c.heal_all()
+        for n in list(state["handoff_off"]):
+            if c.handoff(n, True):
+                state["handoff_off"].remove(n)
+        if state["altered"] and state["gc_grace"] is not None:
+            applied, _ = c.alter_table("resources", "gc_grace_seconds", state["gc_grace"])
+            r.log(f"gc_grace_seconds restored after the row ended early: {applied}")
+            if applied:
+                state["altered"] = False
+        left = ([f"hinted handoff on node {n}" for n in state["handoff_off"]]
+                + (["gc_grace_seconds of resources"] if state["altered"] else []))
+        if left:
+            r.check("the row put back what it changed (hinted handoff, gc_grace_seconds)", False,
+                    f"not restored: {left}; restore them by hand (README, \"Use test clusters only\")")
+
     def body():
+        try:
+            run_row()
+        finally:
+            restore()
+
+    def run_row():
         ftlib.preflight(r, c, h)
         # Live, then deleted, with every node up.
         resp, rid = h.create(ten, "row9-v1", phase="setup")
@@ -157,9 +185,9 @@ def main():
         if not c.start_and_wait(3):
             raise ftlib.NotReady("node 3 did not come back UN")
         c.schema_agreement()
-        for n in (1, 2):
-            c.handoff(n, True)
-        state["handoff_off"] = []
+        # Handoff on again; a node whose restore is not confirmed stays pending
+        # for restore() to try again and report.
+        state["handoff_off"] = [n for n in (1, 2) if not c.handoff(n, True)]
         deliveries, t_wait = {}, ftlib.now()
         while ftlib.now() - t_wait < 90:
             deliveries = {n: c.hint_deliveries(n, marks[n]) for n in (1, 2)}
@@ -214,16 +242,7 @@ def main():
                 and at_all.get(rid, {}).get("deleted_at") == 0, f"{at_all}")
         ftlib.check_index_final(r, h, c, ten, {rid: "row9-v4"}, old_values={rid: ["row9-v1", "row9-v3"]})
 
-    rc = ftlib.main_guard(r, body)
-    if state["handoff_off"] or state["altered"]:
-        c.heal_all()
-    for n in state["handoff_off"]:
-        c.handoff(n, True)
-    if state["altered"] and state["gc_grace"] is not None:
-        # The row ended before restoring it: put it back whatever happened.
-        applied, _ = c.alter_table("resources", "gc_grace_seconds", state["gc_grace"])
-        r.log(f"gc_grace_seconds restored after the row ended early: {applied}")
-    return rc
+    return ftlib.main_guard(r, body)
 
 
 if __name__ == "__main__":

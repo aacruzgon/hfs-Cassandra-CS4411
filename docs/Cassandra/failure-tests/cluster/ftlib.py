@@ -92,8 +92,9 @@ class Report:
         line = f"{time.strftime('%H:%M:%S', time.gmtime())} +{self.rel():8.2f}s {msg}"
         with self._lock:
             print(line, flush=True)
-            self._timeline.write(line + "\n")
-            self._timeline.flush()
+            if not self._timeline.closed:  # a step after finish() still reaches stdout
+                self._timeline.write(line + "\n")
+                self._timeline.flush()
 
     def event(self, name, **fields):
         """A fault or recovery step, with its time, for the phases below."""

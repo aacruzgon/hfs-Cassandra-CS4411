@@ -49,11 +49,22 @@ class Worker:
         self.gone = {}  # id -> last value, deleted
         self.acked = []  # (id, version, value) of every 2xx write
         self.bad = []  # requests that did not answer as expected
+        # A write that answered 504 may or may not have applied (issue #77,
+        # ADR-aacruzgon-0072 decision 4): it is recorded here, not as bad,
+        # its resource is read again before anything else touches it, and the
+        # invariants below judge it (read-back, resources at ALL, vread of
+        # every acknowledged write, intents, search, count).
+        self.unknown = []  # {t, op, id, value, applied}
+        self.uncertain = set()  # ids whose state a read has not yet settled
         self.lwt_ok = 0
         self.n = 0
 
-    def expect(self, resp, want, op):
+    def expect(self, resp, want, op, rid=None, value=None):
         if resp.status not in want:
+            if resp.status == 504 and rid is not None:
+                self.unknown.append({"t": self.r.rel(resp.t0), "op": op, "id": rid, "value": value, "applied": None})
+                self.uncertain.add(rid)
+                return False
             self.bad.append({"t": self.r.rel(resp.t0), "op": op, "status": resp.status, "error": resp.error,
                              "path": resp.path})
             return False
@@ -65,17 +76,30 @@ class Worker:
             self.live[rid] = (g.version, ftlib.Hfs.ident(g.json))
         elif g.status == 410:
             self.gone[rid] = self.live.pop(rid, (None, None))[1]
+        elif g.status == 404 and rid not in self.live:
+            pass  # a create that never applied
+        else:
+            return False  # still unknown: read again before using it
+        self.uncertain.discard(rid)
+        for u in self.unknown:
+            if u["id"] == rid and u["applied"] is None:
+                u["applied"] = (rid in self.gone) if u["op"] == "delete" else self.live.get(rid, (None, None))[1] == u["value"]
+        return True
 
     def step(self):
         self.n += 1
         value = f"w{self.k}-n{self.n}"
+        if self.uncertain:
+            # A write whose outcome is unknown is settled first.
+            self.resync(sorted(self.uncertain)[0])
+            return
         op = self.rng.choices(["create", "read", "update", "delete", "search", "count"], [1, 4, 6, 1, 3, 1])[0]
         if op == "create" or len(self.live) < 3:
             # A client-chosen id (PUT, update as create), so a create whose
             # outcome is unknown can be read back by its id.
             rid = f"ft11-w{self.k}-n{self.n}"
             resp = self.h.put(self.ten, rid, value, worker=self.k, create=True)
-            if self.expect(resp, (201,), "create"):
+            if self.expect(resp, (201,), "create", rid, value):
                 self.live[rid] = (resp.version, value)
                 self.acked.append((rid, resp.version, value))
             else:
@@ -90,7 +114,7 @@ class Worker:
                                  "detail": f"{rid} reads {ftlib.Hfs.ident(resp.json)!r}, last write {cur!r}"})
         elif op == "update":
             resp = self.h.put(self.ten, rid, value, if_match=version, worker=self.k)
-            if self.expect(resp, (200,), "update If-Match"):
+            if self.expect(resp, (200,), "update If-Match", rid, value):
                 self.live[rid] = (resp.version, value)
                 self.acked.append((rid, resp.version, value))
                 self.lwt_ok += 1
@@ -98,7 +122,7 @@ class Worker:
                 self.resync(rid)
         elif op == "delete":
             resp = self.h.delete(self.ten, rid, worker=self.k)
-            if self.expect(resp, (200, 204), "delete"):
+            if self.expect(resp, (200, 204), "delete", rid):
                 self.gone[rid] = self.live.pop(rid)[1]
                 g = self.h.get(self.ten, rid, worker=self.k)
                 self.expect(g, (410,), "read after delete")
@@ -204,6 +228,24 @@ def main():
                        and t_fault + SETTLE_S <= x["t0"] < t_start)
         r.check("LWTs continue: If-Match updates answered 200 while the node was down", lwt_down > 0,
                 f"{lwt_down} after the first {SETTLE_S} s and before the restart")
+
+        # Writes whose outcome was unknown: each resource read until it settles.
+        unsettled = []
+        for w in workers:
+            for rid in sorted(w.uncertain):
+                for _ in range(5):
+                    if w.resync(rid):
+                        break
+                    time.sleep(2)
+                else:
+                    unsettled.append(rid)
+        unknown = [u for w in workers for u in w.unknown]
+        r.measure("writes_with_unknown_outcome", {"answered_504": len(unknown),
+                                                  "applied": sum(1 for u in unknown if u["applied"]),
+                                                  "by_phase": ftlib.histogram(ftlib.phase_of(u["t"], bounds)
+                                                                              for u in unknown)})
+        r.check("every write that answered 504 settled: a read shows whether it applied", not unsettled,
+                f"{len(unknown)} answered 504; unsettled: {unsettled[:5]}")
 
         # No data loss.
         live = {rid: v for w in workers for rid, v in w.live.items()}

@@ -5,6 +5,7 @@ PASS restart and repair at once, within 3 h of the stop
 PASS every request answered as expected in the first 30 s after the stop
 PASS every request answered as expected before, during and after the outage
 PASS LWTs continue: If-Match updates answered 200 while the node was down
+PASS every write that answered 504 settled: a read shows whether it applied
 PASS every resource reads back as last acknowledged (live at its version, deleted 410)
 PASS resources at ALL equal REST for every live resource
 PASS every acknowledged write reads back by vread with its content

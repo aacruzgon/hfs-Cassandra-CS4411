@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Row 14, "Node kill, RF 1", on the single node (roadmap section 6).
+"""Row 14, "Node kill, RF 1", on the single node (roadmap section 6), in two variants.
 
 Section 6: "Cassandra killed with `kill -9` under write load on the single node, then restarted" ->
 "Up to one `commitlog_sync_period` (10 s) of acknowledged writes lost, LWTs included, as a clean
@@ -7,8 +7,25 @@ prefix (`spike-findings.md`, B4 and C); no half-applied batch; no index row for 
 was lost, since the intent row is written before the CAS (inferred from the shared commit log, to be
 measured here)".
 
-FT_WRITERS clients (default 8) each create a Patient and update it twice, then the next one, through
-one hfs with its sweeper off, logging when each write was sent and acknowledged. A random
+Measured on #193: under `commitlog_sync: periodic` that inference does not hold. A table flushed after
+the commit log's last sync keeps writes the commit log loses for every other table, so after the kill
+the tables disagree, and no intent is left for the sweeper to repair it (the resource reads at a
+version that `vread`, search and `count` do not have). Under `batch` the commit log is synced before a
+write reaches any memtable, and the gap closed in every run. Alan's decision on #193, option (b): the
+single node under `periodic` is not durable across tables after a `kill -9`; RF 3 is the production
+answer. So:
+
+- `row14` (the default) runs the node with `commitlog_sync: batch`, a test-node setting
+  (ftlib.set_commitlog_sync), and checks: no acknowledged write lost, no cross-table disagreement.
+- `row14periodic` (FT_ROW14_RECORD=1) runs the same scenario under `periodic`, the shipped default that
+  the benchmark keeps (ADR-aacruzgon-0001, 0005), and records the same properties as `record:` lines
+  without failing on them. Only its harness lines are checks.
+
+FT_ROW14_SYNC overrides the mode (periodic or batch), for a mutant run. FT_WRITERS clients (default 8)
+each create a Patient and update it twice, then the next one, through one hfs with its sweeper off,
+logging when each write was sent and acknowledged. FT_FLUSH_LEAD seconds (default 2) before the kill,
+`nodetool flush` of FT_FLUSH_BEFORE_KILL (default "helios resources"; "none" for no flush) makes one
+table durable past the commit log's last sync, the case that broke `periodic`. A random
 FT_KILL_MIN..FT_KILL_MAX seconds in (default 12..25), `docker kill -s KILL` the node, then `docker
 start` it. The same hfs must reconnect. Then it compares what survived with what was acknowledged,
 before and after the grace-0 sweep and consistency check.
@@ -29,14 +46,29 @@ SAMPLE = 400  # searches per check at most
 
 def main():
     cfg = ftlib.Config()
-    res = ftlib.Result(cfg, "row14", "Node kill, RF 1 (kill -9 under write load)")
-    tenant = cfg.tenant("row14")
+    record = os.environ.get("FT_ROW14_RECORD", "") == "1"
+    row = "row14periodic" if record else "row14"
+    sync = os.environ.get("FT_ROW14_SYNC", "").strip() or ("periodic" if record else "batch")
+    res = ftlib.Result(cfg, row, "Node kill, RF 1 (kill -9 under write load), commitlog_sync " + sync
+                       + (", recorded" if record else ""))
+    tenant = cfg.tenant(row)
+
+    def claim(name, ok, detail=""):
+        """A check in the strict variant; a record line, which never fails, in the periodic one."""
+        return res.record(name, ok, detail) if record else res.check(name, ok, detail)
+
+    res.measure("node_restart_for_commitlog_sync_seconds", ftlib.set_commitlog_sync(cfg, sync))
+    settings = ftlib.node_settings(cfg)
+    res.measure("commitlog_sync", settings.get("commitlog_sync"))
+    res.measure("commitlog_sync_period", settings.get("commitlog_sync_period"))
+    res.check("the node runs the commit-log mode this variant asks for", settings.get("commitlog_sync") == sync,
+              f"{settings} vs {sync}")
     writers = int(os.environ.get("FT_WRITERS", "8"))
     rand, seed = ftlib.rng(cfg, "row14")
     res.measure("seed", seed)
     kill_after = rand.uniform(float(os.environ.get("FT_KILL_MIN", "12")), float(os.environ.get("FT_KILL_MAX", "25")))
     res.measure("kill_after_seconds", round(kill_after, 2))
-    hfs = ftlib.Hfs(cfg, "row14", sweeper=False)
+    hfs = ftlib.Hfs(cfg, row, sweeper=False)
     hfs.start()
     base = hfs.base
     ops_by_writer = [[] for _ in range(writers)]
@@ -61,11 +93,13 @@ def main():
                     return  # the first failure ends this writer, so its acknowledged writes are a sequence
             i += 1
 
-    # FT_FLUSH_BEFORE_KILL: `nodetool flush` arguments (e.g. "helios resources", or "helios" for every table)
-    # run FT_FLUSH_LEAD seconds (default 2) before the kill, to make one table durable past the commit-log
-    # sync on purpose; unset, only Cassandra's own flushes happen. The node log's flushes in the last
+    # FT_FLUSH_BEFORE_KILL: `nodetool flush` arguments ("helios resources" by default, "helios" for every
+    # table) run FT_FLUSH_LEAD seconds before the kill, to make one table durable past the commit-log sync
+    # on purpose; "none", only Cassandra's own flushes happen. The node log's flushes in the last
     # commitlog_sync_period before the kill are recorded either way.
-    flush_args = os.environ.get("FT_FLUSH_BEFORE_KILL", "").split()
+    flush_args = os.environ.get("FT_FLUSH_BEFORE_KILL", "helios resources").split()
+    if flush_args == ["none"]:
+        flush_args = []
     flush_lead = float(os.environ.get("FT_FLUSH_LEAD", "2"))
     t_start = clock()
     wall_start = time.time()
@@ -135,9 +169,10 @@ def main():
         res.measure("lost_window_seconds", round(window, 2))
     else:
         window = 0.0
-        res.note("no acknowledged write was lost (the kill came right after a commit-log sync)")
-    res.check(f"lost acknowledged writes were all acknowledged in the last {ftlib.COMMITLOG_SYNC_PERIOD_S:.0f} s",
-              window <= ftlib.COMMITLOG_SYNC_PERIOD_S + SLACK_S, f"{window:.2f} s")
+        res.note("no acknowledged write was lost")
+    claim("no acknowledged write was lost", not lost, f"{len(lost)} lost, window {window:.2f} s")
+    claim(f"lost acknowledged writes were all acknowledged in the last {ftlib.COMMITLOG_SYNC_PERIOD_S:.0f} s",
+          window <= ftlib.COMMITLOG_SYNC_PERIOD_S + SLACK_S, f"{window:.2f} s")
 
     prefix_ok = True
     for w in ops_by_writer:
@@ -149,14 +184,14 @@ def main():
                 seen_lost = True
             elif seen_lost:
                 prefix_ok = False
-    res.check("per client, the surviving writes are a prefix of its acknowledged writes", prefix_ok)
+    claim("per client, the surviving writes are a prefix of its acknowledged writes", prefix_ok)
     if lost:
         cut = min(op.acked for op in lost)
         late = [op for op in ops if survived(op) and op.sent > cut]
-        res.check("across clients, no write sent after a lost write's acknowledgement survived (clean cut)",
-                  not late, f"{len(late)} e.g. {late[0].as_dict() if late else ''}")
+        claim("across clients, no write sent after a lost write's acknowledgement survived (clean cut)",
+          not late, f"{len(late)} e.g. {late[0].as_dict() if late else ''}")
     else:
-        res.check("across clients, no write sent after a lost write's acknowledgement survived (clean cut)", True)
+        claim("across clients, no write sent after a lost write's acknowledgement survived (clean cut)", True)
 
     # No half-applied write: the current row's body is its own version's. Before the sweep only the current
     # version's row may be missing: a CAS that survived while its version row, written after it (step 4), was
@@ -176,11 +211,11 @@ def main():
 
     body_ok = all(body["identifier"][0]["value"] == f"{pid}-v{cur}"
                   for pid, (status, cur, body) in current.items() if status == 200)
-    res.check("every read body is its own version's", body_ok)
+    claim("every read body is its own version's", body_ok)
     before = vread_gaps()
     res.measure("before_sweep_missing_version_rows", len(before))
-    res.check("before the sweep: no version row is missing but a current version's (row 2's state)",
-              all(v == cur for _, v, cur in before), f"{before[:5]}")
+    claim("before the sweep: no version row is missing but a current version's (row 2's state)",
+          all(v == cur for _, v, cur in before), f"{before[:5]}")
 
     # No index row for a lost write, before any sweep.
     lost_values = [f"{op.id}-v{op.version}" for op in lost][:SAMPLE]
@@ -189,11 +224,13 @@ def main():
         ids, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{value}")
         if ids or err:
             found.append((value, ids, err))
-    res.check("before the sweep: a lost write's identifier finds nothing", not found, f"{found[:3]}")
+    claim("before the sweep: a lost write's identifier finds nothing", not found, f"{found[:3]}")
     res.measure("lost_writes_searched", len(lost_values))
     hfs.stop()
 
-    ftlib.consistency_check(cfg, res, "after-sweep")
+    consistent = ftlib.consistency_check(cfg, res, "after-sweep", as_check=not record)
+    if record:
+        res.record("after-sweep: grace-0 sweep and consistency check pass", consistent)
 
     hfs.start()
     # Re-read every id: the sweep's LOCAL_SERIAL read finishes a CAS whose Paxos accept survived the kill
@@ -207,22 +244,23 @@ def main():
     res.measure("writes_completed_by_the_sweep", len(completed))
     lost_after = [op for op in acked if current[op.id][1] < op.version]
     res.measure("lost_acknowledged_writes_after_the_sweep", len(lost_after))
-    res.check("after the sweep: no resource went back a version",
-              all(current[p][1] >= before_versions[p] for p in current), f"{completed[:5]}")
+    claim("after the sweep: no acknowledged write was lost", not lost_after, f"{len(lost_after)}")
+    claim("after the sweep: no resource went back a version",
+          all(current[p][1] >= before_versions[p] for p in current), f"{completed[:5]}")
     after = vread_gaps()
-    res.check("after the sweep: every surviving version reads with vread, with no gap", not after, f"{after[:5]}")
+    claim("after the sweep: every surviving version reads with vread, with no gap", not after, f"{after[:5]}")
     live = [pid for pid, (status, cur, _) in current.items() if status == 200]
     missing = []
     for pid in live[:SAMPLE]:
         ids, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{pid}-v{current[pid][1]}")
         if ids != [pid]:
             missing.append((pid, ids, err))
-    res.check("after the sweep: each surviving resource is found by its current identifier", not missing,
-              f"{missing[:3]}")
+    claim("after the sweep: each surviving resource is found by its current identifier", not missing,
+          f"{missing[:3]}")
     total, status = ftlib.count(base, tenant)
-    res.check("after the sweep: count is the surviving resources", total == len(live), f"{total} vs {len(live)}")
+    claim("after the sweep: count is the surviving resources", total == len(live), f"{total} vs {len(live)}")
     hfs.stop()
-    with open(os.path.join(cfg.out, f"row14-ops-{cfg.run_id}.jsonl"), "w") as f:
+    with open(os.path.join(cfg.out, f"{row}-ops-{cfg.run_id}.jsonl"), "w") as f:
         for op in ops:
             d = op.as_dict()
             d["survived"] = survived(op)

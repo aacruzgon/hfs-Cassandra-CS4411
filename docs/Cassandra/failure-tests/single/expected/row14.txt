@@ -3,12 +3,19 @@
 # as a clean prefix (`spike-findings.md`, B4 and C); no half-applied batch; no index row for a resource
 # whose CAS was lost, since the intent row is written before the CAS (inferred from the shared commit log,
 # to be measured here)".
+# Measured on #193: under `periodic` a table flushed after the commit log's last sync keeps writes the
+# others lose, and the tables disagree after the kill with no intent left to repair them. Alan's decision
+# on #193, option (b): this variant runs the test node with `commitlog_sync: batch` (a test-node setting,
+# ftlib.set_commitlog_sync), where that gap closed in every run, and checks that no acknowledged write is
+# lost and no table disagrees. The same scenario under `periodic` is recorded by row14periodic.
+# Defaults: FT_FLUSH_BEFORE_KILL="helios resources" 2 s before the kill (the case that broke `periodic`).
 # A surviving CAS whose version row was lost reads 404 on vread until the sweep: section 6 row 2's state.
 # The sweep's LOCAL_SERIAL read can finish a CAS whose Paxos accept survived the kill: the checks after
 # the sweep re-read every resource.
-# Survivors are the prefix; the lost writes are a suffix of each client's acknowledged writes.
+check: the node runs the commit-log mode this variant asks for ... PASS
 check: hfs serves requests again without a restart ... PASS
 check: load: writes were acknowledged before the kill ... PASS
+check: no acknowledged write was lost ... PASS
 check: lost acknowledged writes were all acknowledged in the last 10 s ... PASS
 check: per client, the surviving writes are a prefix of its acknowledged writes ... PASS
 check: across clients, no write sent after a lost write's acknowledgement survived (clean cut) ... PASS
@@ -16,6 +23,7 @@ check: every read body is its own version's ... PASS
 check: before the sweep: no version row is missing but a current version's (row 2's state) ... PASS
 check: before the sweep: a lost write's identifier finds nothing ... PASS
 check: after-sweep: grace-0 sweep and consistency check pass ... PASS
+check: after the sweep: no acknowledged write was lost ... PASS
 check: after the sweep: no resource went back a version ... PASS
 check: after the sweep: every surviving version reads with vread, with no gap ... PASS
 check: after the sweep: each surviving resource is found by its current identifier ... PASS

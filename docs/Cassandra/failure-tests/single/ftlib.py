@@ -12,9 +12,10 @@ Every script reads its setup from the environment (README.md, "Setup"):
                    default: README.md, "The consistency check"
     FT_RUN_ID      a suffix for the tenants of this run (default: the time)
 
-A script prints `check: <name> ... PASS|FAIL`, `measure: <key>=<value>` and
-`verdict: PASS|FAIL` lines; run.py compares the check and verdict lines with
-expected/<row>.txt.
+A script prints `check: <name> ... PASS|FAIL`, `record: <name> ... held|BROKEN`,
+`measure: <key>=<value>` and `verdict: PASS|FAIL` lines; run.py compares the check
+and verdict lines with expected/<row>.txt. A record line is a property the script
+observes and reports without failing on it (row 14 under `periodic`).
 """
 
 import json
@@ -38,6 +39,8 @@ DEFAULT_CHECK_CMD = (
 # commitlog_sync: periodic, commitlog_sync_period 10000ms (docker/cassandra/docker-compose.yml,
 # "Unchanged"; cassandra_latest.yaml as shipped).
 COMMITLOG_SYNC_PERIOD_S = 10.0
+NODE_SETTINGS = ("commitlog_sync", "commitlog_sync_period", "commitlog_sync_group_window",
+                 "commitlog_disk_access_mode", "paxos_variant")
 
 
 def env(name, default=None):
@@ -75,7 +78,7 @@ class Result:
 
     def __init__(self, cfg, row, title):
         self.cfg, self.row, self.title = cfg, row, title
-        self.checks, self.measures, self.notes = [], {}, []
+        self.checks, self.records, self.measures, self.notes = [], [], {}, []
         self.started = time.time()
         print(f"== {row}: {title}", flush=True)
 
@@ -86,6 +89,15 @@ class Result:
         if detail and not ok:
             print(f"  detail: {detail}", flush=True)
         return ok
+
+    def record(self, name, held, detail=""):
+        """A property observed and reported, never failing the script: not compared with expected/."""
+        held = bool(held)
+        self.records.append({"name": name, "held": held, "detail": detail})
+        print(f"record: {name} ... {'held' if held else 'BROKEN'}", flush=True)
+        if detail and not held:
+            print(f"  detail: {detail}", flush=True)
+        return held
 
     def measure(self, key, value):
         self.measures[key] = value
@@ -110,6 +122,7 @@ class Result:
                     "pass": ok,
                     "seconds": seconds,
                     "checks": self.checks,
+                    "records": self.records,
                     "measures": self.measures,
                     "notes": self.notes,
                 },
@@ -296,6 +309,47 @@ def wait_cql(cfg, wait=300.0):
             return round(time.time() - started, 1)
         time.sleep(2)
     raise SystemExit(f"{cfg.container} did not answer CQL within {wait} s")
+
+
+def node_settings(cfg, names=NODE_SETTINGS):
+    """The node's running values of `names`, from system_views.settings."""
+    quoted = ", ".join(f"'{n}'" for n in names)
+    out = cqlsh(cfg, f"SELECT name, value FROM system_views.settings WHERE name IN ({quoted})")
+    rows = [l.split("|") for l in out.splitlines() if l.count("|") == 1]
+    return {k.strip(): v.strip() for k, v in rows if k.strip() != "name"}
+
+
+def set_commitlog_sync(cfg, mode):
+    """Test node only: runs the node with `commitlog_sync: mode` (periodic, the shipped default, or batch).
+
+    Edits the container's own /etc/cassandra/cassandra_latest.yaml, which docker/cassandra/entrypoint.sh
+    copies over cassandra.yaml on every boot, from a copy of the shipped file kept beside it; then
+    `nodetool drain`, `docker stop` and `docker start`. The change lasts until the container is recreated
+    (`--fresh-node`, `down`). batch takes no commitlog_sync_period (DatabaseDescriptor rejects one), so its
+    line is commented out. Returns the restart's seconds, or 0 when the node already ran `mode`.
+    """
+    if mode not in ("periodic", "batch"):
+        raise SystemExit(f"commitlog_sync {mode!r}: the failure tests run periodic or batch")
+    if node_settings(cfg).get("commitlog_sync") == mode:
+        return 0.0
+    started = time.time()
+    y = "/etc/cassandra/cassandra_latest.yaml"
+    script = (
+        f"set -eu; y={y}; [ -f $y.ft-shipped ] || cp $y $y.ft-shipped; cp $y.ft-shipped $y; "
+        "grep -qx 'commitlog_sync: periodic' $y; grep -qx 'commitlog_sync_period: 10000ms' $y; "
+        f"sed -i -E 's|^commitlog_sync: .*|commitlog_sync: {mode}|' $y"
+    )
+    if mode != "periodic":
+        script += f"; sed -i -E 's|^commitlog_sync_period: .*|# commitlog_sync_period: none for {mode} (failure tests)|' $y"
+    docker("exec", "-u", "root", cfg.container, "sh", "-c", script)
+    nodetool(cfg, "drain")
+    docker("stop", cfg.container)
+    docker("start", cfg.container)
+    wait_cql(cfg)
+    got = node_settings(cfg).get("commitlog_sync")
+    if got != mode:
+        raise SystemExit(f"{cfg.container} runs commitlog_sync {got} after the restart, not {mode}")
+    return round(time.time() - started, 1)
 
 
 def node_logs(cfg, since_epoch):

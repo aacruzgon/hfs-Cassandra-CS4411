@@ -4,10 +4,12 @@ criterion, "failure-test log committed"; section 11, "the failure tests in secti
 expected outputs").
 
     python3 docs/Cassandra/failure-tests/single/run.py --log failure-test-log.md [--crash-tests]
-        [--rows row04,row13,kill9,row14,row15] [--fresh-node --compose-project P --cql-port N]
+        [--rows row04,row13,kill9,row14,row14periodic,row15,row15limit]
+        [--fresh-node --compose-project P --cql-port N]
 
-Reads the FT_* settings of ftlib.py from the environment. Each row's script runs as its own process;
-its `check:` and `verdict:` lines must equal expected/<row>.txt (lines starting with # are comments).
+Reads the FT_* settings of ftlib.py from the environment. Each row's script runs as its own process,
+with the row's own settings below unless the environment sets them; its `check:` and `verdict:` lines
+must equal expected/<row>.txt (lines starting with # are comments). `record:` lines are not compared.
 `--crash-tests` also runs the in-process crash tests (crash_tests.rs) against FT_CQL first.
 `--fresh-node` recreates the Compose project's node with `down -v` and applies the schema first.
 Exits 1 if any row fails.
@@ -27,13 +29,20 @@ sys.path.insert(0, HERE)
 import ftlib  # noqa: E402
 
 ROWS = {
-    # Ordered: row 15 leaves hundreds of thousands of tombstones in its tenant, which every later
-    # post-suite check would scan, so it runs last.
-    "row04": ("row04_concurrent_updates.py", "4", "Concurrent updates"),
-    "row13": ("row13_restart.py", "13", "Restart"),
-    "kill9": ("kill9_hfs.py", "1, 2, 5, 6", "Helios killed (random-point kill -9 of hfs)"),
-    "row14": ("row14_node_kill.py", "14", "Node kill, RF 1"),
-    "row15": ("row15_tombstone_pressure.py", "15", "Tombstone pressure"),
+    # Ordered: row 14's batch variant switches the node to `commitlog_sync: batch`, and the periodic one
+    # back to the shipped `periodic`, which row 15 needs (and sets if it is not). The periodic variant
+    # leaves its cross-table disagreements in its tenant, where only row 15's recorded consistency check
+    # still scans them. Row 15 leaves hundreds of thousands of tombstones in its tenants, which every
+    # later consistency check would scan, so it runs last, and its limit variant after it.
+    "row04": ("row04_concurrent_updates.py", "4", "Concurrent updates", {}),
+    "row13": ("row13_restart.py", "13", "Restart", {}),
+    "kill9": ("kill9_hfs.py", "1, 2, 5, 6", "Helios killed (random-point kill -9 of hfs)", {}),
+    "row14": ("row14_node_kill.py", "14", "Node kill, RF 1, commitlog_sync batch", {"FT_ROW14_SYNC": "batch"}),
+    "row14periodic": ("row14_node_kill.py", "14", "Node kill, RF 1, commitlog_sync periodic (recorded)",
+                      {"FT_ROW14_RECORD": "1", "FT_ROW14_SYNC": "periodic"}),
+    "row15": ("row15_tombstone_pressure.py", "15", "Tombstone pressure, 100 updates/s", {}),
+    "row15limit": ("row15_tombstone_pressure.py", "15", "Tombstone pressure past the limit (clean 503)",
+                   {"FT_ROW15_LIMIT": "1"}),
 }
 CRASH_CMD = (
     "cargo test -p helios-persistence --features cassandra --lib -- backends::cassandra::crash_tests "
@@ -76,11 +85,7 @@ def context(cfg):
     ctx["cassandra"] = sh(f"docker exec {cfg.container} cqlsh -e 'SELECT release_version FROM system.local'").stdout.split()[2:3]
     ctx["image"] = sh(f"docker inspect -f '{{{{.Config.Image}}}}' {cfg.container}").stdout.strip()
     ctx["host"] = sh("uname -sm").stdout.strip()
-    settings = sh(f"docker exec {cfg.container} cqlsh -e \"SELECT name, value FROM system_views.settings "
-                  f"WHERE name IN ('commitlog_sync', 'commitlog_sync_period', 'commitlog_sync_group_window', "
-                  f"'commitlog_disk_access_mode', 'paxos_variant')\"").stdout
-    ctx["node_settings"] = {l.split("|")[0].strip(): l.split("|")[1].strip()
-                            for l in settings.splitlines() if l.count("|") == 1 and "name" not in l}
+    ctx["node_settings"] = ftlib.node_settings(cfg)
     return ctx
 
 
@@ -122,12 +127,13 @@ def main():
         crash = run_crash_tests(cfg, cfg.out)
         print(f"{crash['summary']}", flush=True)
     for row in [r.strip() for r in args.rows.split(",") if r.strip()]:
-        script, section_row, title = ROWS[row]
+        script, section_row, title, row_env = ROWS[row]
         log_path = os.path.join(cfg.out, f"{row}-{cfg.run_id}.log")
         started = time.time()
         with open(log_path, "w") as log:
             proc = subprocess.Popen([sys.executable, os.path.join(HERE, script)], stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, cwd=REPO)
+                                    stderr=subprocess.STDOUT, text=True, cwd=REPO,
+                                    env={**row_env, **os.environ})
             for line in proc.stdout:
                 sys.stdout.write(line)
                 log.write(line)
@@ -143,6 +149,7 @@ def main():
             "exit": proc.returncode, "matches_expected": match, "pass": proc.returncode == 0 and match,
             "seconds": round(time.time() - started, 1), "measures": rec.get("measures", {}),
             "failed_checks": [c for c in rec.get("checks", []) if not c["pass"]],
+            "records": rec.get("records", []),
             "unexpected": [l for l in got if l not in want], "missing": [l for l in want if l not in got],
             "log": log_path,
         })
@@ -158,14 +165,18 @@ def write_log(path, ctx, cfg, crash, results):
     L = [f"# Failure-test log, single node ({ctx['date_utc']} UTC)", ""]
     L += [f"- Commit: `{ctx['commit']}`{' (with local changes)' if ctx['dirty'] else ''}",
           f"- Cassandra: {' '.join(ctx['cassandra'])}, image `{ctx['image']}`",
-          f"- Node settings: {', '.join(f'`{k}` {v}' for k, v in ctx['node_settings'].items())}",
+          f"- Node settings at the start: {', '.join(f'`{k}` {v}' for k, v in ctx['node_settings'].items())} "
+          "(row 14 switches `commitlog_sync`; each row's `commitlog_sync` measure says what it ran on)",
           f"- hfs: `{ctx['hfs_bin']}`", f"- Host: {ctx['host']}", f"- Run id: `{cfg.run_id}`", ""]
     L += ["| Section 6 row | Test | Result | Seconds |", "| --- | --- | --- | ---: |"]
     if crash:
         L.append(f"| 1, 2, 4, 5, 6, 7, 8, 10 (in process) | `crash_tests.rs` ({len(crash['tests'])} tests) | "
                  f"{'pass' if crash['pass'] else 'FAIL'} | {crash['seconds']} |")
     for r in results:
-        L.append(f"| {r['section6_row']} {r['title']} | `{r['script']}` | {'pass' if r['pass'] else 'FAIL'} | {r['seconds']} |")
+        broken = sum(not c["held"] for c in r["records"])
+        noted = f", {broken} recorded {'property' if broken == 1 else 'properties'} broken" if broken else ""
+        L.append(f"| {r['section6_row']} {r['title']} | `{r['script']}` (`{r['row']}`) | "
+                 f"{'pass' if r['pass'] else 'FAIL'}{noted} | {r['seconds']} |")
     L.append("")
     if crash:
         L += ["## In-process crash tests", "", f"`{crash['summary']}`", ""]
@@ -180,6 +191,10 @@ def write_log(path, ctx, cfg, crash, results):
             L.append(f"- Not expected: `{l}`")
         for l in r["missing"]:
             L.append(f"- Expected but missing: `{l}`")
+        if r["records"]:
+            L += ["", "Recorded, not checked (never fails the row):", ""]
+            L += [f"- {c['name']}: {'held' if c['held'] else 'BROKEN'}{(' (' + str(c['detail'])[:300] + ')') if c['detail'] and not c['held'] else ''}"
+                  for c in r["records"]]
         L += ["", "| Measure | Value |", "| --- | --- |"]
         for k, v in r["measures"].items():
             L.append(f"| {k} | `{json.dumps(v)[:600]}` |")

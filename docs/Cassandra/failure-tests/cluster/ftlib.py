@@ -374,18 +374,27 @@ class Cluster:
     def deletions_in_sstables(self, n, table, keys):
         """{key: True when a deletion appears in its partition, False when the
         partition has none, None when no sstable holds it}, from sstabledump of
-        every sstable of helios.<table> on node n, after a flush."""
-        self.nodetool(n, "flush", "helios", table)
+        every sstable of helios.<table> on node n, after a flush. When the
+        flush, the listing or any sstable's dump fails, the scan is incomplete
+        and every key is "incomplete: <why>" instead: a file not read may hold
+        the deletion, so neither False nor None may be reported then."""
+        rc, out = self.nodetool(n, "flush", "helios", table)
+        if rc != 0:
+            return {k: f"incomplete: flush exited {rc}" for k in keys}
         rc, files = run(["docker", "exec", self.node(n), "sh", "-c", f"ls /var/lib/cassandra/data/helios/{table}-*/*-Data.db"])
+        if rc != 0:
+            return {k: f"incomplete: listing exited {rc}" for k in keys}
         found = {k: None for k in keys}
         for path in files.split():
             rc, dump = run(["docker", "exec", "-e", "MAX_HEAP_SIZE=128m", self.node(n),
                             "/opt/cassandra/tools/bin/sstabledump", path], timeout=180)
             try:
+                if rc != 0:
+                    raise ValueError(f"exit {rc}")
                 parts = json.loads(dump[dump.index("["):])
-            except ValueError:
-                self.log(f"sstabledump {path}: unreadable ({dump[:200]})")
-                continue
+            except ValueError as e:
+                self.log(f"sstabledump {path}: unreadable ({e}; {dump[:200]})")
+                return {k: f"incomplete: sstabledump of {path} failed ({e})" for k in keys}
             for p in parts:
                 key = json.dumps((p.get("partition") or {}).get("key", ""))
                 for k in keys:

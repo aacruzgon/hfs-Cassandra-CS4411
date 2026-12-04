@@ -3043,8 +3043,10 @@ mod node_tests {
     /// A `resources_by_type` row of a live resource, tagged with a version
     /// it no longer has, is stale: the type scan's tag check hides it, so
     /// the resource comes back once, from its live row, and queues the stale
-    /// row for repair (walkthrough 5.1, step 4). Planted, so the tenant is
-    /// `test-planted-` (#127).
+    /// row for repair (walkthrough 5.1, step 4), which deletes it. The row
+    /// is tagged version 1 of a Patient at version 2 and written before it,
+    /// so repair's delete at version 2's timestamp removes it (RW10).
+    /// Planted, so the tenant is `test-planted-` (#127).
     #[tokio::test]
     async fn a_stale_type_row_of_a_live_resource_is_hidden_and_repaired() {
         let Some(backend) = backend().await else {
@@ -3052,44 +3054,28 @@ mod node_tests {
             return;
         };
         let tenant = fresh_tenant("test-planted-search-stale-tag");
-        let ids = create_patients(&backend, &tenant, 2).await;
-        let version = crate::backends::cassandra::test_support::test_fhir_version();
-        backend
-            .session
-            .execute(
-                "INSERT INTO resources_by_type \
-                 (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                vec![
-                    Value::from(tenant.tenant_id().as_str()),
-                    Value::from("Patient"),
-                    Value::from(Utc::now() + chrono::Duration::hours(1)),
-                    Value::from(ids[0].as_str()),
-                    Value::from(99_i32),
-                    Value::from(version.as_mime_param()),
-                ],
-                StatementKind::Write,
-            )
-            .await
-            .expect("plant");
+        let written_before = Utc::now();
+        let ids = updated_patients(&backend, &tenant, 2).await;
+        plant_stale_type_rows(&backend, &tenant, &ids[..1], written_before).await;
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 1);
         let before = backend.repair_stats();
 
         let page = backend
             .search(&tenant, &SearchQuery::new("Patient").with_count(10))
             .await
             .expect("search");
-        let mut found: Vec<String> = page
-            .resources
-            .items
-            .iter()
-            .map(|resource| resource.id().to_string())
-            .collect();
+        let mut found = ids_of(&page);
         found.sort();
         let mut expected = ids.clone();
         expected.sort();
         assert_eq!(found, expected, "each Patient once, the stale row hidden");
         let ran = backend.repair_stats().since(&before);
-        assert_eq!(ran.queued, 1, "the stale row was queued: {ran:?}");
+        assert_eq!(
+            (ran.queued, ran.repaired, ran.failed),
+            (1, 1, 0),
+            "the stale row was queued and repaired: {ran:?}"
+        );
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 0, "deleted");
     }
 
     /// A filtered `search_count` hides a stale type row and queues no
@@ -3998,6 +3984,7 @@ mod node_tests {
             return;
         };
         let tenant = fresh_tenant("test-planted-search-deadline");
+        let written_before = Utc::now();
         let stored = crate::core::ResourceStorage::create(
             &backend,
             &tenant,
@@ -4016,35 +4003,11 @@ mod node_tests {
         )
         .await
         .expect("update");
-        // A type row of version 1, below R1's 2: stale, and repairable.
-        let version = crate::backends::cassandra::test_support::test_fhir_version();
-        backend
-            .session
-            .execute(
-                "INSERT INTO resources_by_type \
-                 (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                vec![
-                    Value::from(tenant.tenant_id().as_str()),
-                    Value::from("Patient"),
-                    Value::from(Utc::now() + chrono::Duration::hours(1)),
-                    Value::from(id.as_str()),
-                    Value::from(1_i32),
-                    Value::from(version.as_mime_param()),
-                ],
-                StatementKind::Write,
-            )
-            .await
-            .expect("plant");
+        // A type row of version 1, below R1's 2, written before R1: stale,
+        // and repairable, so the second search's delete removes it.
+        plant_stale_type_rows(&backend, &tenant, std::slice::from_ref(&id), written_before).await;
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 1);
         let query = SearchQuery::new("Patient").with_count(10);
-        let ids_on = |result: &SearchResult| {
-            result
-                .resources
-                .items
-                .iter()
-                .map(|resource| resource.id().to_string())
-                .collect::<Vec<_>>()
-        };
 
         let before = backend.repair_stats();
         let late = StartedAgo::set(std::time::Duration::from_millis(
@@ -4054,17 +4017,22 @@ mod node_tests {
         drop(late);
         let ran = backend.repair_stats().since(&before);
         assert_eq!(
-            ids_on(&page),
+            ids_of(&page),
             std::slice::from_ref(&id),
             "the stale row hidden"
         );
         assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 1, 0), "{ran:?}");
+        // A cut repair is polled once before it is dropped (`drive_within`),
+        // and `send_repair` awaits two reads before its delete, so one poll
+        // can't reach the delete.
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 1, "cut: left");
 
         let before = backend.repair_stats();
         let page = backend.search(&tenant, &query).await.expect("search");
         let ran = backend.repair_stats().since(&before);
-        assert_eq!(ids_on(&page), [id]);
+        assert_eq!(ids_of(&page), [id]);
         assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 0, 1), "{ran:?}");
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 0, "deleted");
     }
 
     /// An `_id` list longer than the cap is 422 before any read, for search
@@ -4341,6 +4309,201 @@ mod node_tests {
             "the orphan was queued and the repair phase ran"
         );
         assert_eq!(ran.skipped_no_row, 1);
+    }
+
+    /// `n` Patients, each created and updated once, so each is at version 2;
+    /// returned in the type scan's order, newest first.
+    async fn updated_patients(
+        backend: &CassandraBackend,
+        tenant: &TenantContext,
+        n: usize,
+    ) -> Vec<String> {
+        stream::iter(0..n)
+            .map(|_| async {
+                let stored = crate::core::ResourceStorage::create(
+                    backend,
+                    tenant,
+                    "Patient",
+                    serde_json::json!({ "resourceType": "Patient" }),
+                    crate::backends::cassandra::test_support::test_fhir_version(),
+                )
+                .await
+                .expect("create");
+                let id = stored.id().to_string();
+                crate::core::ResourceStorage::update(
+                    backend,
+                    tenant,
+                    &stored,
+                    serde_json::json!({ "resourceType": "Patient", "id": id, "active": true }),
+                )
+                .await
+                .expect("update");
+            })
+            .buffer_unordered(16)
+            .collect::<Vec<()>>()
+            .await;
+        let order: Vec<String> =
+            every_page(backend, tenant, SearchQuery::new("Patient").with_count(100))
+                .await
+                .iter()
+                .flat_map(|page| &page.resources.items)
+                .map(|resource| resource.id().to_string())
+                .collect();
+        assert_eq!(order.len(), n);
+        order
+    }
+
+    /// Plants a `resources_by_type` row tagged version 1 for each of `ids`
+    /// (all at version 2), an hour ahead, so the type scan reads them first:
+    /// stale and repairable, as a resurrected row is (walkthrough G7). Its
+    /// write timestamp is `written_before`'s, taken before the Patients were
+    /// written, as a version-1 row's is below version 2's: repair deletes at
+    /// version 2's `write_ts` (RW10), which would not shadow a row written now.
+    pub(super) async fn plant_stale_type_rows(
+        backend: &CassandraBackend,
+        tenant: &TenantContext,
+        ids: &[String],
+        written_before: DateTime<Utc>,
+    ) {
+        let version = crate::backends::cassandra::test_support::test_fhir_version();
+        let ahead = Utc::now() + chrono::Duration::hours(1);
+        for id in ids {
+            backend
+                .session
+                .execute(
+                    "INSERT INTO resources_by_type \
+                     (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
+                     VALUES (?, ?, ?, ?, ?, ?) USING TIMESTAMP ?",
+                    vec![
+                        Value::from(tenant.tenant_id().as_str()),
+                        Value::from("Patient"),
+                        Value::from(ahead),
+                        Value::from(id.as_str()),
+                        Value::from(1_i32),
+                        Value::from(version.as_mime_param()),
+                        Value::from(crate::backends::cassandra::write::write_ts_of(
+                            written_before,
+                        )),
+                    ],
+                    StatementKind::Write,
+                )
+                .await
+                .expect("plant");
+        }
+    }
+
+    /// The tenant's `resources_by_type` rows tagged version 1: the planted
+    /// ones, since every live Patient is at version 2.
+    pub(super) async fn stale_type_rows(
+        backend: &CassandraBackend,
+        tenant: &TenantContext,
+    ) -> usize {
+        backend
+            .session
+            .rows(
+                "SELECT version_id FROM resources_by_type \
+                 WHERE tenant_id = ? AND resource_type = ?",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                ],
+                StatementKind::Read,
+            )
+            .await
+            .expect("read the type rows")
+            .iter()
+            .filter(|row| IntoRustByName::<i32>::get_r_by_name(*row, "version_id").unwrap() == 1)
+            .count()
+    }
+
+    /// Roadmap section 6, operations paragraph, and walkthrough G7 ("Search
+    /// can fail, not only count"): stale rows ahead of the live matches
+    /// count against the candidate cap, so a page can fail with 422
+    /// `TooManyResults`; repair on read runs after that page as after a
+    /// successful one and deletes them, for up to 32 resources and 512
+    /// index rows per search (ADR-sam-michaels-0006, RV5; this test reaches
+    /// the 32-resource limit, not the 512-row one), "so a retry gets
+    /// further once those repairs succeed". The stale rows are type rows
+    /// tagged version 1 of Patients at version 2, an hour ahead, for
+    /// Patients past the first page, so each one costs a candidate of its
+    /// own.
+    ///
+    /// First 4 such rows ahead of 8 Patients, cap 6, `_count=3`: the page
+    /// reads the 4, then 3 live ones, and fails on the 7th; the 4 are
+    /// repaired, and the retry answers the live Patients in order. Then 70
+    /// rows ahead of 74 Patients, cap 40: each search repairs 32 and skips
+    /// the rest for the budget, which leave their rows, so the first retry
+    /// still fails and the second answers. Planted, so the tenants are
+    /// `test-planted-` (#127).
+    #[tokio::test]
+    async fn a_retry_after_the_cap_gets_further_once_repairs_run() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let query = SearchQuery::new("Patient").with_count(3);
+
+        // Within the budget: one repair phase clears the way.
+        let tenant = fresh_tenant("test-planted-search-cap-retry");
+        let written_before = Utc::now();
+        let order = updated_patients(&backend, &tenant, 8).await;
+        plant_stale_type_rows(&backend, &tenant, &order[4..], written_before).await;
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 4);
+        let cap = TestCap::set(6);
+
+        let before = backend.repair_stats();
+        let result = backend.search(&tenant, &query).await;
+        assert!(is_too_many(&result, 7, 6), "{result:?}");
+        let ran = backend.repair_stats().since(&before);
+        assert_eq!(
+            (ran.queued, ran.repaired, ran.failed, ran.skipped_budget),
+            (4, 4, 0, 0),
+            "{ran:?}"
+        );
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 0, "repaired");
+
+        let before = backend.repair_stats();
+        let page = backend.search(&tenant, &query).await.expect("the retry");
+        assert_eq!(ids_of(&page), order[..3], "the live Patients, in order");
+        assert!(page.resources.page_info.next_cursor.is_some());
+        assert_eq!(backend.repair_stats().since(&before).queued, 0);
+        let found: Vec<String> = every_page(&backend, &tenant, query.clone())
+            .await
+            .iter()
+            .flat_map(ids_of)
+            .collect();
+        assert_eq!(found, order, "every page, under the cap");
+        drop(cap);
+
+        // Past the budget: a repair skipped for it leaves its row.
+        let tenant = fresh_tenant("test-planted-search-cap-retry-budget");
+        let written_before = Utc::now();
+        let order = updated_patients(&backend, &tenant, 74).await;
+        plant_stale_type_rows(&backend, &tenant, &order[4..], written_before).await;
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 70);
+        let _cap = TestCap::set(40);
+
+        for (left, queued) in [(38, 40), (6, 38)] {
+            let before = backend.repair_stats();
+            let result = backend.search(&tenant, &query).await;
+            assert!(is_too_many(&result, 41, 40), "{left} left: {result:?}");
+            let ran = backend.repair_stats().since(&before);
+            assert_eq!(
+                (ran.queued, ran.repaired, ran.failed, ran.skipped_budget),
+                (queued, 32, 0, queued - 32),
+                "{ran:?}"
+            );
+            assert_eq!(stale_type_rows(&backend, &tenant).await, left);
+        }
+        let before = backend.repair_stats();
+        let page = backend
+            .search(&tenant, &query)
+            .await
+            .expect("the last retry");
+        assert_eq!(ids_of(&page), order[..3]);
+        let ran = backend.repair_stats().since(&before);
+        assert_eq!((ran.queued, ran.repaired), (6, 6), "{ran:?}");
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 0);
     }
 
     /// The planner compiles each parameter through its own module. Date

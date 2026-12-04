@@ -60,9 +60,22 @@ def main():
                     return  # the first failure ends this writer, so its acknowledged writes are a sequence
             i += 1
 
+    # FT_FLUSH_BEFORE_KILL: `nodetool flush` arguments (e.g. "helios resources", or "helios" for every table)
+    # run FT_FLUSH_LEAD seconds (default 2) before the kill, to make one table durable past the commit-log
+    # sync on purpose; unset, only Cassandra's own flushes happen. The node log's flushes in the last
+    # commitlog_sync_period before the kill are recorded either way.
+    flush_args = os.environ.get("FT_FLUSH_BEFORE_KILL", "").split()
+    flush_lead = float(os.environ.get("FT_FLUSH_LEAD", "2"))
     t_start = clock()
+    wall_start = time.time()
     threads = ftlib.run_writers(writers, writer, stop)
-    time.sleep(kill_after)
+    if flush_args:
+        time.sleep(max(0.0, kill_after - flush_lead))
+        ftlib.nodetool(cfg, "flush", *flush_args)
+        res.measure("flushed_before_kill", " ".join(flush_args))
+        time.sleep(max(0.0, kill_after - (clock() - t_start)))
+    else:
+        time.sleep(kill_after)
     wall_kill = time.time()
     ftlib.docker("kill", "-s", "KILL", cfg.container)
     t_kill = clock()
@@ -73,6 +86,14 @@ def main():
     res.measure("cql_back_seconds", ftlib.wait_cql(cfg))
     replayed = ftlib.replayed_mutations(ftlib.node_logs(cfg, wall_kill))
     res.measure("commitlog_replayed_mutations", replayed)
+    # Memtable flushes in the sync period before the kill: a table flushed there keeps writes the commit
+    # log's cut loses for every other table.
+    flushes = [l.split("Enqueuing flush of ")[1].split(",")[0]
+               for l in ftlib.node_logs(cfg, wall_start).splitlines()
+               if "Enqueuing flush of " in l and l.split("] ")[1][:19] >= time.strftime(
+                   "%Y-%m-%dT%H:%M:%S", time.gmtime(wall_kill - ftlib.COMMITLOG_SYNC_PERIOD_S))
+               and l.split("] ")[1][:19] <= time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(wall_kill))]
+    res.measure("flushes_in_last_sync_period_before_kill", flushes)
 
     deadline, back = time.time() + 180, False
     while time.time() < deadline:

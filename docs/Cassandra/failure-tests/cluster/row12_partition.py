@@ -26,7 +26,7 @@ sub-quorum write". No fault outside the process can land between hfs's
 compare-and-swap and its index batch (that needs a seam in the backend,
 frozen), so the sub-quorum write is made in raw CQL, in the shape a create's
 index batch leaves when it reaches only its coordinator: a resource created
-through hfs has its resources_by_type row removed at QUORUM (a tombstone on
+through hfs has its resources_by_type row removed at ALL (a tombstone on
 every replica), then written again with nodes 2 and 3 paused, so it applies
 on node 1 only (WriteTimeout SIMPLE, pause scenario s2), with hinted handoff
 off on node 1, its coordinator, so no hint for nodes 2 and 3 is kept
@@ -190,8 +190,13 @@ def main():
             raise RuntimeError(f"resources_by_type holds {len(rows)} rows for {x}")
         row = rows[0]
         key = f"tenant_id = '{tc}' AND resource_type = 'Patient' AND last_updated = {row['lu']} AND id = '{x}'"
-        rc, out = c.cql(1, f"CONSISTENCY QUORUM;\nDELETE FROM resources_by_type USING TIMESTAMP {row['w'] + 1} WHERE {key};\n")
-        r.log(f"[{label}] tombstone at QUORUM: exit {rc} {out.strip()[-120:]}")
+        # At ALL, not QUORUM: a QUORUM delete answers after two replicas, and the
+        # third may still be applying it when it is paused; with handoff off no
+        # hint would bring it, so that replica keeps the row.
+        rc, out = c.cql(1, f"CONSISTENCY ALL;\nDELETE FROM resources_by_type USING TIMESTAMP {row['w'] + 1} WHERE {key};\n")
+        r.log(f"[{label}] tombstone at ALL: exit {rc} {out.strip()[-120:]}")
+        if rc != 0 or "Error" in out:
+            raise RuntimeError(f"[{label}] the tombstone at ALL failed: {out.strip()[-300:]}")
         mark = c.log_mark(1)
         h0 = c.total_hints(1)
         t_off = int(time.time() * 1000)

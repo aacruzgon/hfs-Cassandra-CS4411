@@ -63,8 +63,8 @@ The step comes from `hfs`'s log because REST never sends a 504's message. An int
 ## Rows that are not here
 
 - **Rows 1, 2, 5, 6, 7, 8 and 10** kill or pause Helios, not Cassandra. They are the in-process `crash_tests` (ADR-sam-michaels-0006, RV17). On three nodes, they run with a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests`.
-- **Rows 13, 14 and 15** (restart, node kill at RF 1, tombstone pressure) are single-node rows: `docs/Cassandra/failure-tests/` (row 8.1).
-- **Row 4's single-node leg** is row 8.1's script.
+- **Rows 13, 14 and 15** (restart, node kill at RF 1, tombstone pressure) are single-node rows: `docs/Cassandra/failure-tests/single/` (row 8.1).
+- **Row 4's single-node leg** is row 8.1's script, `docs/Cassandra/failure-tests/single/row04_concurrent_updates.py`.
 
 ## Run
 

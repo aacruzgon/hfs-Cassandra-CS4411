@@ -3,7 +3,7 @@
 The failure tests of `docs/Cassandra/development-roadmap.md`, "## 6. Failure tests", as scripts with expected outputs (section 11, "Automated tests"). Roadmap row 8.1 runs them on the single node and row 8.3 on the three-node cluster. Step 8's exit criterion asks for a committed failure-test log, and [`single/run.py`](single/run.py) writes the single node's.
 
 - **`single/`**: the single-node scripts (row 8.1), with their runner and `expected/` files.
-- **`cluster/`**: the three-node scripts (row 8.3), with their own README (`cluster/README.md`), runner and `expected/` files. PR #192 adds them.
+- **`cluster/`**: the three-node scripts (row 8.3), with their own README (`cluster/README.md`), runner and `expected/` files, and section 7's sub-quorum `count` trigger (`row12_partition.py`).
 - **`crates/persistence/src/backends/cassandra/crash_tests.rs`**: the in-process crash tests. They kill or pause Helios at a precise point of its write path with a checkpoint compiled into the test build (ADR-sam-michaels-0006, RV15, RV17). The required job `Cassandra schema (single node)` runs them in its `cargo test --lib backends::cassandra` step (`.github/workflows/fmt-clippy-cassandra.yml`), and `single/run.py --crash-tests` runs them again and writes them into the log.
 
 ## The 15 rows
@@ -12,18 +12,18 @@ Each section 6 row maps to the test or script that checks it.
 
 | # | Section 6 row | Single node (8.1) | Three nodes (8.3) |
 | --- | --- | --- | --- |
-| 1 | Intent then crash | `crash_tests::intent_then_crash_is_swept_and_changes_nothing` (precise point); `single/kill9_hfs.py` (random point) | `cluster/` (PR #192) |
-| 2 | CAS then crash | `crash_tests::cas_then_crash_on_create_is_readable_at_once_and_indexed_after_the_sweep` and `cas_then_crash_on_update_is_hidden_from_search_until_the_sweep` (precise point; search and `count` before and after the sweep); `a_writer_killed_between_its_version_row_and_its_index_rows_heals_after_the_sweep` (killed after step 4, before step 5); `an_applied_write_answered_504_is_finished_by_the_sweeper` (a CAS that applied but answered 504, issue #77); `sweeper.rs` `a_crash_after_the_cas_heals_within_poll_plus_grace` (the running sweeper's bound); `single/kill9_hfs.py` (random point) | `cluster/` (PR #192) |
-| 3 | Batch partially applied | n/a: a cluster row | `cluster/` (PR #192) |
-| 4 | Concurrent updates | `single/row04_concurrent_updates.py` (32 clients through `hfs`, with and without `If-Match`); `crash_tests::concurrent_updates_end_with_the_index_equal_to_a_fresh_extraction` (32 unconditional writers in process) | `cluster/` (PR #192) (accepts 504) |
-| 5 | CAS then crash, then superseded | `crash_tests::cas_then_crash_then_superseded_loses_no_version_and_leaves_no_old_row`, `two_crashes_in_a_row_lose_nothing`; `single/kill9_hfs.py` | `cluster/` (PR #192) |
-| 6 | Sweeper outage | `crash_tests::sweeper_outage_processes_two_hour_old_intents_on_startup` | `cluster/` (PR #192) |
-| 7 | Stale batch ordering | `crash_tests::stale_batch_ordering_ignores_the_late_writer` | `cluster/` (PR #192) |
-| 8 | Paused writer, then a crashed successor (G40) | `crash_tests::a_paused_writer_after_a_crashed_successor_leaves_no_row_of_its_version` | `cluster/` (PR #192) |
-| 9 | Revive missed by one replica (G39) | n/a: a cluster row | `cluster/` (PR #192) |
-| 10 | Stale batch ordering after a registry change | `crash_tests::stale_batch_ordering_after_a_registry_change_leaves_no_row_of_the_late_version` | `cluster/` (PR #192) |
-| 11 | Node down, RF 3 | n/a: a cluster row | `cluster/` (PR #192) |
-| 12 | Partition, RF 3 | n/a: a cluster row | `cluster/` (PR #192) |
+| 1 | Intent then crash | `crash_tests::intent_then_crash_is_swept_and_changes_nothing` (precise point); `single/kill9_hfs.py` (random point) | the same `crash_tests`, on three nodes by a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests` (`cluster/README.md`) |
+| 2 | CAS then crash | `crash_tests::cas_then_crash_on_create_is_readable_at_once_and_indexed_after_the_sweep` and `cas_then_crash_on_update_is_hidden_from_search_until_the_sweep` (precise point; search and `count` before and after the sweep); `a_writer_killed_between_its_version_row_and_its_index_rows_heals_after_the_sweep` (killed after step 4, before step 5); `an_applied_write_answered_504_is_finished_by_the_sweeper` (a CAS that applied but answered 504, issue #77); `sweeper.rs` `a_crash_after_the_cas_heals_within_poll_plus_grace` (the running sweeper's bound); `single/kill9_hfs.py` (random point) | the same `crash_tests`, on three nodes by a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests` (`cluster/README.md`) |
+| 3 | Batch partially applied | n/a: a cluster row | `cluster/row03_batch_coordinator_kill.py` |
+| 4 | Concurrent updates | `single/row04_concurrent_updates.py` (32 clients through `hfs`, with and without `If-Match`); `crash_tests::concurrent_updates_end_with_the_index_equal_to_a_fresh_extraction` (32 unconditional writers in process) | `cluster/row04_concurrent_updates.py` (accepts 504) |
+| 5 | CAS then crash, then superseded | `crash_tests::cas_then_crash_then_superseded_loses_no_version_and_leaves_no_old_row`, `two_crashes_in_a_row_lose_nothing`; `single/kill9_hfs.py` | the same `crash_tests`, on three nodes by a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests` (`cluster/README.md`) |
+| 6 | Sweeper outage | `crash_tests::sweeper_outage_processes_two_hour_old_intents_on_startup` | the same `crash_tests`, on three nodes by a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests` (`cluster/README.md`) |
+| 7 | Stale batch ordering | `crash_tests::stale_batch_ordering_ignores_the_late_writer` | the same `crash_tests`, on three nodes by a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests` (`cluster/README.md`) |
+| 8 | Paused writer, then a crashed successor (G40) | `crash_tests::a_paused_writer_after_a_crashed_successor_leaves_no_row_of_its_version` | the same `crash_tests`, on three nodes by a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests` (`cluster/README.md`) |
+| 9 | Revive missed by one replica (G39) | n/a: a cluster row | `cluster/row09_revive_missed.py` |
+| 10 | Stale batch ordering after a registry change | `crash_tests::stale_batch_ordering_after_a_registry_change_leaves_no_row_of_the_late_version` | the same `crash_tests`, on three nodes by a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests` (`cluster/README.md`) |
+| 11 | Node down, RF 3 | n/a: a cluster row | `cluster/row11_node_down.py` (`stop`, `kill`, and `none`, the control) |
+| 12 | Partition, RF 3 | n/a: a cluster row | `cluster/row12_partition.py` |
 | 13 | Restart | `single/row13_restart.py` | (single node only in section 6's table) |
 | 14 | Node kill, RF 1 | `single/row14_node_kill.py`: `row14` checks it under `commitlog_sync: batch`; `row14periodic` records it under `periodic` (see "Rows 14 and 15") | n/a: RF 1 |
 | 15 | Tombstone pressure | `single/row15_tombstone_pressure.py`: `row15` at 100 updates/s; `row15limit` past the limit, a clean 503 (see "Rows 14 and 15") | n/a |

@@ -90,8 +90,12 @@ def main():
         cql_ok(1, f"CONSISTENCY QUORUM;\nINSERT INTO resources (tenant_id, resource_type, id, version_id, deleted_at, "
                   f"last_updated) VALUES ('{ctl}', 'Patient', '{probe_id}', 1, '1970-01-01 00:00:00+0000', "
                   f"'2026-01-01 00:00:00+0000');\n", "hint probe, handoff on")
-        time.sleep(2)
+        # A hint waits in the write buffer until the next flush (hints_flush_period,
+        # 10 s), and its file is named for when the flush opened it: wait past one
+        # flush, so the probe's file is older than the moment handoff goes off.
+        time.sleep(12)
         h1 = {n: c.total_hints(n) for n in (1, 2)}
+        r.measure("hint_files_after_probe", {n: c.hint_files(n) for n in (1, 2)})
         r.check("control: a write with node 3 down and handoff on is hinted (TotalHints on node 1 goes up)",
                 None not in (h0[1], h1[1]) and h1[1] > h0[1], f"TotalHints before {h0}, after {h1}")
 
@@ -136,15 +140,19 @@ def main():
             r.log(f"compact on node {n}: exit {rc}")
         r.event("purged on nodes 1 and 2", gc_grace_was=state["gc_grace"])
 
+        # gc_grace_seconds back before node 3 starts: a hint is dropped as expired
+        # while its table's gc_grace_seconds is 0 (Hint.isLive), and the probe's
+        # must be delivered.
+        applied, rc = c.alter_table("resources", "gc_grace_seconds", state["gc_grace"])
+        if not applied:
+            raise RuntimeError(f"gc_grace_seconds not restored (cqlsh exit {rc})")
+        state["altered"] = False
+
         # Node 3 back, without repair; handoff on again, so a hint, had one been
         # kept, would now be delivered (the probe's is).
         r.event("start", node=3)
         if not c.start_and_wait(3):
             raise ftlib.NotReady("node 3 did not come back UN")
-        applied, rc = c.alter_table("resources", "gc_grace_seconds", state["gc_grace"])
-        if not applied:
-            raise RuntimeError(f"gc_grace_seconds not restored (cqlsh exit {rc})")
-        state["altered"] = False
         c.schema_agreement()
         for n in (1, 2):
             c.handoff(n, True)

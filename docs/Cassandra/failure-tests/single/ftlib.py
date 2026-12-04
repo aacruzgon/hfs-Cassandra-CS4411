@@ -169,7 +169,7 @@ def request(base, method, path, tenant, body=None, headers=None, timeout=30.0):
             return Response(resp.status, dict(resp.headers), resp.read().decode())
     except urllib.error.HTTPError as e:
         return Response(e.code, dict(e.headers or {}), e.read().decode(errors="replace"))
-    except Exception as e:  # noqa: BLE001: a dropped connection is a result here
+    except Exception as e:  # noqa: BLE001 (a dropped connection is a result here)
         return Response(0, {}, f"{type(e).__name__}: {e}")
 
 

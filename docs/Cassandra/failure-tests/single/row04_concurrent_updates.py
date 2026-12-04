@@ -16,7 +16,6 @@ sweep and consistency check (RV22).
 import os
 import sys
 import threading
-import time
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

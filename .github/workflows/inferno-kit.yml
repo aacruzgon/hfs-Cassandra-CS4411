@@ -44,7 +44,8 @@ env:
   CARGO_INCREMENTAL: 0
   # The number of tests in the suite (14 + 10 + 7 + 12). Change it with the kit.
   EXPECTED_TESTS: 43
-  HFS_URL: http://127.0.0.1:58080
+  # Not HFS_*: hfs warns about any HFS_ variable it does not read (crates/hfs/src/env_names.rs).
+  KIT_HFS_URL: http://127.0.0.1:58080
 
 jobs:
   inferno-kit:
@@ -97,11 +98,11 @@ jobs:
           mkdir -p inferno-results
           HFS_STORAGE_BACKEND=cassandra \
           HFS_CASSANDRA_CONTACT_POINTS=127.0.0.1:59042 \
-          HFS_SERVER_PORT=58080 HFS_BASE_URL="$HFS_URL" \
+          HFS_SERVER_PORT=58080 HFS_BASE_URL="$KIT_HFS_URL" \
           ./target/release/hfs > inferno-results/hfs.log 2>&1 &
           echo "HFS_PID=$!" >> "$GITHUB_ENV"
           for _ in $(seq 1 60); do
-            if curl -sf -m 2 -o /dev/null "$HFS_URL/metadata"; then exit 0; fi
+            if curl -sf -m 2 -o /dev/null "$KIT_HFS_URL/metadata"; then exit 0; fi
             sleep 2
           done
           echo "hfs did not answer /metadata in 120 s" >&2
@@ -110,7 +111,7 @@ jobs:
 
       - name: Run the kit headless
         working-directory: utils/inferno-test-kit
-        run: ./run.sh execute "$HFS_URL" ../../inferno-results/cassandra.json
+        run: ./run.sh execute "$KIT_HFS_URL" ../../inferno-results/cassandra.json
 
       - name: Check every test passed, and the count
         if: always()

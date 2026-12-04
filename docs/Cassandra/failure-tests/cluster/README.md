@@ -63,7 +63,7 @@ cargo build -p helios-hfs --bin hfs --features cassandra     # on Linux for cont
 ft=docs/Cassandra/failure-tests/cluster
 $ft/cluster.sh up                                            # project hfs-ft-cluster, 10.59.143.0/24
 $ft/start-hfs.sh start                                       # hfs on 127.0.0.1:29645
-$ft/run-all.sh "$PWD/ft-out"                                 # every row, about 35 minutes
+$ft/run-all.sh "$PWD/ft-out"                                 # every row, about 27 minutes
 $ft/start-hfs.sh stop
 $ft/cluster.sh down                                          # down -v of hfs-ft-cluster only
 ```

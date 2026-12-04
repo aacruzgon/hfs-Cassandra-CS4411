@@ -520,10 +520,10 @@ jobs:
       # puts the failure-test log in the summary and the artifact. Each row
       # ends with every node up, connected and repaired; heal brings back any
       # node a stopped row left down. Report only. Times: every row took
-      # 21 min on acruzdebian (2026-12-04, PR #192's audit, row 9 aborted
-      # early; about 25 min in full); the rows get 45 min, the heal 15 min (its
-      # worst case is about 23 min, every node at its healthcheck limit), and
-      # the step 65 min for both, the hfs start and a margin.
+      # 26 min 40 s on acruzdebian (2026-12-04, PR #192's audit fixes); the
+      # rows get 45 min, the heal 15 min (its worst case is about 23 min,
+      # every node at its healthcheck limit), and the step 65 min for both,
+      # the hfs start and a margin.
       - name: Failure tests through hfs (roadmap row 8.3)
         id: failure-tests
         if: ${{ !cancelled() && steps.schema.outcome == 'success' && env.FAILURE_TESTS != 'off' }}

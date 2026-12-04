@@ -15,9 +15,9 @@ Alan's decision on #193:
   was aborted for tombstones.
 - `row15limit` (FT_ROW15_LIMIT=1) updates as fast as the clients go (FT_RATE default 0, no limit; about
   775 per second on an Apple-silicon Mac) and runs `count` every FT_PROBE seconds (default 10) until it
-  fails, for at most FT_DURATION seconds. It checks that the failure is clean: HTTP 503 with an
-  OperationOutcome and `Retry-After`, within FT_COUNT_BOUND seconds (default 30), never a 500 or no
-  answer; that hfs and the node log tie it to the tombstone threshold; and that hfs keeps answering
+  fails, for at most FT_DURATION seconds. It checks that the failure is clean: every 503 an
+  OperationOutcome with issue code `transient` and `Retry-After: 5` (clean_503, today's answer), within
+  FT_COUNT_BOUND seconds (default 30), never a 500 or no answer; that hfs and the node log tie it to the tombstone threshold; and that hfs keeps answering
   other requests. It measures the update count and tombstones at which it happened (section 7's first
   trigger, ADR-aacruzgon-0027 G8). Whether the OperationOutcome names the tombstone limit is a record
   line: today it does not ("Cassandra cannot serve the request right now", errors.rs `unavailable()`).
@@ -51,6 +51,20 @@ HFS_LOG_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z")
 # "Maximum tombstones per slice" is a histogram bucket (88,148, then 105,778).
 NODE_WARN = re.compile(r"Read (\d+) live rows and (\d+) tombstone cells for query SELECT .* FROM "
                        r"helios\.resources_by_type WHERE tenant_id = '([^']+)'")
+
+
+def clean_503(r):
+    """A clean answer past the limit: 503, an OperationOutcome with issue code `transient`, and
+    `Retry-After: 5`. Pins today's answer (crates/rest/src/error.rs). Both mislead for this condition,
+    which lasts until the tombstones pass gc_grace_seconds (3 h) and compact, so a retry in 5 s meets the
+    same tombstones. Alan decided (2026-12-04) to report the gap in Step 8 and fix it after Step 8 with a
+    distinct issue code and retry time carried through the shared error types (own PR and ADR); this and
+    expected/row15limit.txt change with that fix."""
+    body = r.json() or {}
+    issue = (body.get("issue") or [{}])[0] if isinstance(body, dict) else {}
+    retry_after = r.headers.get("Retry-After") or r.headers.get("retry-after")
+    return (r.status == 503 and body.get("resourceType") == "OperationOutcome" and issue.get("code") == "transient"
+            and retry_after == "5")
 
 
 def main():
@@ -162,7 +176,8 @@ def main():
             res.measure("count_seconds", secs)
             res.check(f"count answers 200 with {n}", r.status == 200 and total == n, f"{total} ({r.status})")
         t1 = time.monotonic()
-        found, pages, err = ftlib.search_ids(base, tenant, "birthdate=ge1900-01-01", page=100)
+        scan = []
+        found, pages, err = ftlib.search_ids(base, tenant, "birthdate=ge1900-01-01", page=100, responses=scan)
         res.measure("date_scan_seconds", round(time.monotonic() - t1, 1))
         res.measure("date_scan_pages", dict(Counter(pages)))
         whole = err is None and len(found) == expected and len(set(found)) == expected
@@ -171,7 +186,7 @@ def main():
             # either way the answer must be clean.
             res.measure("date_scan_ended_in", "200s to its end" if whole else f"{pages[-1:]}")
             res.check("date scan pages to its end, or ends in a clean 503",
-                      whole or (pages and pages[-1] == 503 and set(pages[:-1]) <= {200}),
+                      whole or (pages and set(pages[:-1]) <= {200} and clean_503(scan[-1])),
                       f"{len(found)} ids, pages {Counter(pages)}, error {err}")
         else:
             res.check(f"date scan pages to its end and returns the {n} Patients once each", whole,
@@ -232,9 +247,11 @@ def after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound):
               "no failure within FT_DURATION" if failed is None else f"{failed.status} {failed.body[:200]}")
     counts = [dict(p) for p in probes]
     # Two more counts: the failure stays, and stays clean.
+    later = []
     for _ in range(2):
         r, secs, wall = timed_count()
         counts.append({"status": r.status, "seconds": secs, "wall": wall})
+        later.append(r)
     res.measure("limit_counts", [{"status": c["status"], "seconds": c["seconds"]} for c in counts])
     ok_before = [p for p in probes if p["status"] == 200]
     if failed is not None:
@@ -255,14 +272,11 @@ def after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound):
     res.measure("limit_503_issue", {"code": issue.get("code"), "diagnostics": issue.get("diagnostics"),
                                     "details": issue.get("details"), "retry_after": retry_after})
     res.measure("limit_503_body", failed.body[:400] if failed is not None else None)
-    # Pins today's answer: issue code `transient` and Retry-After: 5 (crates/rest/src/error.rs). Both mislead
-    # for this condition, which lasts until the tombstones pass gc_grace_seconds (3 h) and compact, so a
-    # retry in 5 s meets the same tombstones. Alan decided (2026-12-04) to report the gap in Step 8 and fix
-    # it after Step 8 with a distinct issue code and retry time carried through the shared error types (own
-    # PR and ADR); this check and expected/row15limit.txt change with that fix.
-    res.check("the 503 is an OperationOutcome (issue code transient) with Retry-After",
-              body.get("resourceType") == "OperationOutcome" and issue.get("code") == "transient" and retry_after,
-              f"{(failed.body[:300] if failed is not None else '')} Retry-After {retry_after}")
+    # Every 503, the first and the two after it (clean_503 pins today's answer).
+    fives = [r for r in ([failed] if failed is not None else []) + later if r.status == 503]
+    res.check("every 503 is an OperationOutcome (issue code transient) with Retry-After: 5",
+              fives and all(clean_503(r) for r in fives),
+              f"{[(r.body[:150], r.headers.get('Retry-After') or r.headers.get('retry-after')) for r in fives]}")
     res.record("the 503's OperationOutcome names the tombstone limit",
                "tombstone" in (failed.body.lower() if failed is not None else ""),
                f"{(failed.body[:300] if failed is not None else '')!r}")

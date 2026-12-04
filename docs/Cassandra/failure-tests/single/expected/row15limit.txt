@@ -16,7 +16,7 @@ check: count reached the tombstone limit under the load and answered 503 ... PAS
 check: every count answered 200 or 503, never a 500 or no answer ... PASS
 check: every count answered within 30 s ... PASS
 check: after the limit, count keeps answering 503 ... PASS
-check: the 503 is an OperationOutcome (issue code transient) with Retry-After ... PASS
+check: every 503 is an OperationOutcome (issue code transient) with Retry-After: 5 ... PASS
 check: hfs keeps answering other requests: metadata, a read, a create, a search, another tenant's count ... PASS
 check: load: every update answered 200, or 409 after the retry budget ... PASS
 check: date scan pages to its end, or ends in a clean 503 ... PASS

@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Runs the single-node failure tests and writes the failure-test log (roadmap Step 8's exit
+criterion, "failure-test log committed"; section 11, "the failure tests in section 6 as scripts with
+expected outputs").
+
+    python3 docs/Cassandra/failure-tests/single/run.py --log failure-test-log.md [--crash-tests]
+        [--rows row04,row13,kill9,row14,row15] [--fresh-node --compose-project P --cql-port N]
+
+Reads the FT_* settings of ftlib.py from the environment. Each row's script runs as its own process;
+its `check:` and `verdict:` lines must equal expected/<row>.txt (lines starting with # are comments).
+`--crash-tests` also runs the in-process crash tests (crash_tests.rs) against FT_CQL first.
+`--fresh-node` recreates the Compose project's node with `down -v` and applies the schema first.
+Exits 1 if any row fails.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
+sys.path.insert(0, HERE)
+import ftlib  # noqa: E402
+
+ROWS = {
+    # Ordered: row 15 leaves hundreds of thousands of tombstones in its tenant, which every later
+    # post-suite check would scan, so it runs last.
+    "row04": ("row04_concurrent_updates.py", "4", "Concurrent updates"),
+    "row13": ("row13_restart.py", "13", "Restart"),
+    "kill9": ("kill9_hfs.py", "1, 2, 5, 6", "Helios killed (random-point kill -9 of hfs)"),
+    "row14": ("row14_node_kill.py", "14", "Node kill, RF 1"),
+    "row15": ("row15_tombstone_pressure.py", "15", "Tombstone pressure"),
+}
+CRASH_CMD = (
+    "cargo test -p helios-persistence --features cassandra --lib -- backends::cassandra::crash_tests "
+    "--nocapture --test-threads 4"
+)
+
+
+def expected_lines(row):
+    with open(os.path.join(HERE, "expected", f"{row}.txt")) as f:
+        return [l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")]
+
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True, **kw)
+
+
+def fresh_node(args, cfg):
+    compose = f"docker compose -p {args.compose_project} -f {os.path.join(REPO, 'docker/cassandra/docker-compose.yml')}"
+    env = dict(os.environ, CASSANDRA_HOST_PORT=str(args.cql_port))
+    for step in (f"{compose} down -v --remove-orphans", f"{compose} up -d --wait --wait-timeout 300"):
+        p = subprocess.run(step, shell=True, env=env, capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.exit(f"{step} failed: {p.stderr}")
+    schema = os.path.join(REPO, "docs/Cassandra/schema")
+    for cql, ks in (("keyspace-single-node.cql", []), ("schema.cql", ["-k", "helios"])):
+        with open(os.path.join(schema, cql)) as f:
+            p = subprocess.run(["docker", "exec", "-i", cfg.container, "cqlsh", *ks], stdin=f,
+                               capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.exit(f"applying {cql} failed: {p.stderr}")
+
+
+def context(cfg):
+    ctx = {"date_utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())}
+    ctx["commit"] = sh("git rev-parse HEAD", cwd=REPO).stdout.strip()
+    ctx["dirty"] = bool(sh("git status --porcelain -- crates docs/Cassandra/failure-tests", cwd=REPO).stdout.strip())
+    ctx["hfs_bin"] = cfg.hfs_bin
+    ctx["cassandra"] = sh(f"docker exec {cfg.container} cqlsh -e 'SELECT release_version FROM system.local'").stdout.split()[2:3]
+    ctx["image"] = sh(f"docker inspect -f '{{{{.Config.Image}}}}' {cfg.container}").stdout.strip()
+    ctx["host"] = sh("uname -sm").stdout.strip()
+    return ctx
+
+
+def run_crash_tests(cfg, out):
+    log = os.path.join(out, f"crash-tests-{cfg.run_id}.log")
+    env = dict(os.environ, HFS_TEST_CASSANDRA_URL=cfg.cql)
+    started = time.time()
+    with open(log, "w") as f:
+        p = subprocess.run(os.environ.get("FT_CRASH_CMD", CRASH_CMD), shell=True, env=env, cwd=REPO, stdout=f,
+                           stderr=subprocess.STDOUT)
+    text = re.sub(r"\x1b\[[0-9;]*m", "", open(log).read())
+    tests = re.findall(r"^test (backends::cassandra::crash_tests::\S+) \.\.\. (\w+)", text, re.M)
+    summary = re.findall(r"^test result: .*$", text, re.M)
+    ok = p.returncode == 0 and tests and all(r == "ok" for _, r in tests)
+    return {"pass": bool(ok), "seconds": round(time.time() - started, 1), "tests": tests,
+            "summary": summary[-1] if summary else "no test result line", "log": log}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rows", default=",".join(ROWS))
+    ap.add_argument("--log", required=True, help="the failure-test log to write (Markdown); JSON beside it")
+    ap.add_argument("--crash-tests", action="store_true")
+    ap.add_argument("--fresh-node", action="store_true")
+    ap.add_argument("--compose-project")
+    ap.add_argument("--cql-port", type=int)
+    args = ap.parse_args()
+    cfg = ftlib.Config()
+    if args.fresh_node:
+        if not (args.compose_project and args.cql_port):
+            sys.exit("--fresh-node needs --compose-project and --cql-port")
+        fresh_node(args, cfg)
+    ctx = context(cfg)
+    results, crash = [], None
+    if args.crash_tests:
+        print("== crash tests (crash_tests.rs)", flush=True)
+        crash = run_crash_tests(cfg, cfg.out)
+        print(f"{crash['summary']}", flush=True)
+    for row in [r.strip() for r in args.rows.split(",") if r.strip()]:
+        script, section_row, title = ROWS[row]
+        log_path = os.path.join(cfg.out, f"{row}-{cfg.run_id}.log")
+        started = time.time()
+        with open(log_path, "w") as log:
+            proc = subprocess.Popen([sys.executable, os.path.join(HERE, script)], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, cwd=REPO)
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                log.write(line)
+            proc.wait()
+        lines = open(log_path).read().splitlines()
+        got = [l for l in lines if l.startswith("check: ") or l.startswith("verdict: ")]
+        want = expected_lines(row)
+        match = got == want
+        rec_path = os.path.join(cfg.out, f"{row}-{cfg.run_id}.json")
+        rec = json.load(open(rec_path)) if os.path.exists(rec_path) else {}
+        results.append({
+            "row": row, "section6_row": section_row, "title": title, "script": f"single/{script}",
+            "exit": proc.returncode, "matches_expected": match, "pass": proc.returncode == 0 and match,
+            "seconds": round(time.time() - started, 1), "measures": rec.get("measures", {}),
+            "failed_checks": [c for c in rec.get("checks", []) if not c["pass"]],
+            "unexpected": [l for l in got if l not in want], "missing": [l for l in want if l not in got],
+            "log": log_path,
+        })
+    write_log(args.log, ctx, cfg, crash, results)
+    ok = all(r["pass"] for r in results) and (crash is None or crash["pass"])
+    print(f"failure tests: {'PASS' if ok else 'FAIL'}; log {args.log}", flush=True)
+    return 0 if ok else 1
+
+
+def write_log(path, ctx, cfg, crash, results):
+    with open(os.path.splitext(path)[0] + ".json", "w") as f:
+        json.dump({"context": ctx, "run_id": cfg.run_id, "crash_tests": crash, "rows": results}, f, indent=1)
+    L = [f"# Failure-test log, single node ({ctx['date_utc']} UTC)", ""]
+    L += [f"- Commit: `{ctx['commit']}`{' (with local changes)' if ctx['dirty'] else ''}",
+          f"- Cassandra: {' '.join(ctx['cassandra'])}, image `{ctx['image']}`",
+          f"- hfs: `{ctx['hfs_bin']}`", f"- Host: {ctx['host']}", f"- Run id: `{cfg.run_id}`", ""]
+    L += ["| Section 6 row | Test | Result | Seconds |", "| --- | --- | --- | ---: |"]
+    if crash:
+        L.append(f"| 1, 2, 4, 5, 6, 7, 8, 10 (in process) | `crash_tests.rs` ({len(crash['tests'])} tests) | "
+                 f"{'pass' if crash['pass'] else 'FAIL'} | {crash['seconds']} |")
+    for r in results:
+        L.append(f"| {r['section6_row']} {r['title']} | `{r['script']}` | {'pass' if r['pass'] else 'FAIL'} | {r['seconds']} |")
+    L.append("")
+    if crash:
+        L += ["## In-process crash tests", "", f"`{crash['summary']}`", ""]
+        L += [f"- `{name}`: {result}" for name, result in crash["tests"]]
+        L.append("")
+    for r in results:
+        L += [f"## {r['row']}: {r['title']} (section 6 row {r['section6_row']})", ""]
+        L.append(f"Exit {r['exit']}; output {'matches' if r['matches_expected'] else 'DIFFERS FROM'} `expected/{r['row']}.txt`.")
+        for c in r["failed_checks"]:
+            L.append(f"- Failed: {c['name']}: {c['detail']}")
+        for l in r["unexpected"]:
+            L.append(f"- Not expected: `{l}`")
+        for l in r["missing"]:
+            L.append(f"- Expected but missing: `{l}`")
+        L += ["", "| Measure | Value |", "| --- | --- |"]
+        for k, v in r["measures"].items():
+            L.append(f"| {k} | `{json.dumps(v)[:600]}` |")
+        L.append("")
+    with open(path, "w") as f:
+        f.write("\n".join(L))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

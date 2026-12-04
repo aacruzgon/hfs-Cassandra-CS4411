@@ -1,0 +1,11 @@
+# Section 6, row "Tombstone pressure": "10 minutes of update load on one resource type, then `count` and a
+# date scan" -> "Tombstones scanned per read recorded; no `TombstoneOverwhelmingException`; numbers feed
+# section 7". The tombstone figures are measures (the log), not checks.
+# Defaults: FT_RESOURCES=1000, FT_CLIENTS=8, FT_DURATION=600, FT_RATE=0 (no limit).
+check: setup: every create answered 2xx ... PASS
+check: load: every update answered 200, or 409 after the retry budget ... PASS
+check: count answers 200 with 1000 ... PASS
+check: date scan pages to its end and returns the 1000 Patients once each ... PASS
+check: no TombstoneOverwhelmingException in the node log ... PASS
+check: after: grace-0 sweep and consistency check pass ... PASS
+verdict: PASS

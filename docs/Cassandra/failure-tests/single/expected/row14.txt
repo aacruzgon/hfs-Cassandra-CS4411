@@ -1,0 +1,18 @@
+# Section 6, row "Node kill, RF 1": "Cassandra killed with `kill -9` under write load on the single node,
+# then restarted" -> "Up to one `commitlog_sync_period` (10 s) of acknowledged writes lost, LWTs included,
+# as a clean prefix (`spike-findings.md`, B4 and C); no half-applied batch; no index row for a resource
+# whose CAS was lost, since the intent row is written before the CAS (inferred from the shared commit log,
+# to be measured here)".
+# Survivors are the prefix; the lost writes are a suffix of each client's acknowledged writes.
+check: hfs serves requests again without a restart ... PASS
+check: load: writes were acknowledged before the kill ... PASS
+check: lost acknowledged writes were all acknowledged in the last 10 s ... PASS
+check: per client, the surviving writes are a prefix of its acknowledged writes ... PASS
+check: across clients, no write sent after a lost write's acknowledgement survived (clean cut) ... PASS
+check: every read body is its own version's ... PASS
+check: every surviving version reads with vread, with no gap ... PASS
+check: before the sweep: a lost write's identifier finds nothing ... PASS
+check: after-sweep: grace-0 sweep and consistency check pass ... PASS
+check: after the sweep: each surviving resource is found by its current identifier ... PASS
+check: after the sweep: count is the surviving resources ... PASS
+verdict: PASS

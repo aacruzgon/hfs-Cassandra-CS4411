@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Row 14, "Node kill, RF 1", on the single node (roadmap section 6).
+
+Section 6: "Cassandra killed with `kill -9` under write load on the single node, then restarted" ->
+"Up to one `commitlog_sync_period` (10 s) of acknowledged writes lost, LWTs included, as a clean
+prefix (`spike-findings.md`, B4 and C); no half-applied batch; no index row for a resource whose CAS
+was lost, since the intent row is written before the CAS (inferred from the shared commit log, to be
+measured here)".
+
+FT_WRITERS clients (default 8) each create a Patient and update it twice, then the next one, through
+one hfs with its sweeper off, logging when each write was sent and acknowledged. A random
+FT_KILL_MIN..FT_KILL_MAX seconds in (default 12..25), `docker kill -s KILL` the node, then `docker
+start` it. The same hfs must reconnect. Then it compares what survived with what was acknowledged,
+before and after the grace-0 sweep and consistency check.
+"""
+
+import os
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ftlib  # noqa: E402
+
+SLACK_S = 1.0  # clock and scheduling slack on the 10 s bound
+SAMPLE = 400  # searches per check at most
+
+
+def main():
+    cfg = ftlib.Config()
+    res = ftlib.Result(cfg, "row14", "Node kill, RF 1 (kill -9 under write load)")
+    tenant = cfg.tenant("row14")
+    writers = int(os.environ.get("FT_WRITERS", "8"))
+    rand, seed = ftlib.rng(cfg, "row14")
+    res.measure("seed", seed)
+    kill_after = rand.uniform(float(os.environ.get("FT_KILL_MIN", "12")), float(os.environ.get("FT_KILL_MAX", "25")))
+    res.measure("kill_after_seconds", round(kill_after, 2))
+    hfs = ftlib.Hfs(cfg, "row14", sweeper=False)
+    hfs.start()
+    base = hfs.base
+    ops_by_writer = [[] for _ in range(writers)]
+    stop = threading.Event()
+    clock = time.monotonic
+
+    def writer(k, stop):
+        i = 0
+        while not stop.is_set():
+            pid = f"w{k}-{i:05d}"
+            for v in (1, 2, 3):
+                op = ftlib.Op(k, len(ops_by_writer[k]), "create" if v == 1 else "update", pid, v)
+                body = ftlib.patient(pid, f"v{v}", birth=f"19{50 + v}-01-01", gender=["male", "female", "other"][v - 1])
+                op.sent = clock()
+                r = ftlib.request(base, "PUT", f"/Patient/{pid}", tenant, body, timeout=30)
+                op.status = r.status
+                ok = r.status in (200, 201) and r.etag_version() == v
+                if ok:
+                    op.acked = clock()
+                ops_by_writer[k].append(op)
+                if not ok:
+                    return  # the first failure ends this writer, so its acknowledged writes are a sequence
+            i += 1
+
+    t_start = clock()
+    threads = ftlib.run_writers(writers, writer, stop)
+    time.sleep(kill_after)
+    wall_kill = time.time()
+    ftlib.docker("kill", "-s", "KILL", cfg.container)
+    t_kill = clock()
+    stop.set()
+    for t in threads:
+        t.join(60)
+    ftlib.docker("start", cfg.container)
+    res.measure("cql_back_seconds", ftlib.wait_cql(cfg))
+    replayed = ftlib.replayed_mutations(ftlib.node_logs(cfg, wall_kill))
+    res.measure("commitlog_replayed_mutations", replayed)
+
+    deadline, back = time.time() + 180, False
+    while time.time() < deadline:
+        if ftlib.request(base, "GET", "/metadata", tenant).status == 200 and \
+                ftlib.request(base, "GET", "/Patient/none", tenant).status == 404:
+            back = True
+            break
+        time.sleep(1)
+    res.check("hfs serves requests again without a restart", back)
+
+    ops = [op for w in ops_by_writer for op in w]
+    acked = [op for op in ops if op.acked is not None]
+    res.measure("acknowledged_writes", len(acked))
+    res.measure("write_rate_per_s", round(len(acked) / max(t_kill - t_start, 0.001), 1))
+    res.measure("failed_answers", sorted({op.status for op in ops if op.acked is None}))
+    res.check("load: writes were acknowledged before the kill", len(acked) > 0)
+
+    # Current version of every id the load touched: the read after the restart.
+    current = {}
+    for pid in sorted({op.id for op in ops}):
+        r = ftlib.request(base, "GET", f"/Patient/{pid}", tenant)
+        current[pid] = (r.status, r.etag_version() if r.status == 200 else 0, r.json() if r.status == 200 else None)
+    survived = lambda op: current[op.id][1] >= op.version  # noqa: E731
+    lost = [op for op in acked if not survived(op)]
+    res.measure("lost_acknowledged_writes", len(lost))
+    unacked_applied = [op for op in ops if op.acked is None and survived(op)]
+    res.measure("unacknowledged_writes_applied", len(unacked_applied))
+    if lost:
+        window = t_kill - min(op.acked for op in lost)
+        res.measure("lost_window_seconds", round(window, 2))
+    else:
+        window = 0.0
+        res.note("no acknowledged write was lost (the kill came right after a commit-log sync)")
+    res.check(f"lost acknowledged writes were all acknowledged in the last {ftlib.COMMITLOG_SYNC_PERIOD_S:.0f} s",
+              window <= ftlib.COMMITLOG_SYNC_PERIOD_S + SLACK_S, f"{window:.2f} s")
+
+    prefix_ok = True
+    for w in ops_by_writer:
+        seen_lost = False
+        for op in w:
+            if op.acked is None:
+                break
+            if not survived(op):
+                seen_lost = True
+            elif seen_lost:
+                prefix_ok = False
+    res.check("per client, the surviving writes are a prefix of its acknowledged writes", prefix_ok)
+    if lost:
+        cut = min(op.acked for op in lost)
+        late = [op for op in ops if survived(op) and op.sent > cut]
+        res.check("across clients, no write sent after a lost write's acknowledgement survived (clean cut)",
+                  not late, f"{len(late)} e.g. {late[0].as_dict() if late else ''}")
+    else:
+        res.check("across clients, no write sent after a lost write's acknowledgement survived (clean cut)", True)
+
+    # No half-applied write: the current row's body is its own version's, and every version up to it reads.
+    body_ok, gaps = True, []
+    for pid, (status, cur, body) in current.items():
+        if status == 200 and body["identifier"][0]["value"] != f"{pid}-v{cur}":
+            body_ok = False
+        if status == 200:
+            for v in range(1, cur + 1):
+                if ftlib.request(base, "GET", f"/Patient/{pid}/_history/{v}", tenant).status != 200:
+                    gaps.append(f"{pid}/{v}")
+            if ftlib.request(base, "GET", f"/Patient/{pid}/_history/{cur + 1}", tenant).status != 404:
+                gaps.append(f"{pid}/{cur + 1} not 404")
+    res.check("every read body is its own version's", body_ok)
+    res.check("every surviving version reads with vread, with no gap", not gaps, f"{gaps[:5]}")
+
+    # No index row for a lost write, before any sweep.
+    lost_values = [f"{op.id}-v{op.version}" for op in lost][:SAMPLE]
+    found = []
+    for value in lost_values:
+        ids, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{value}")
+        if ids or err:
+            found.append((value, ids, err))
+    res.check("before the sweep: a lost write's identifier finds nothing", not found, f"{found[:3]}")
+    res.measure("lost_writes_searched", len(lost_values))
+    hfs.stop()
+
+    ftlib.consistency_check(cfg, res, "after-sweep")
+
+    hfs.start()
+    live = [pid for pid, (status, cur, _) in current.items() if status == 200]
+    missing = []
+    for pid in live[:SAMPLE]:
+        ids, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{pid}-v{current[pid][1]}")
+        if ids != [pid]:
+            missing.append((pid, ids, err))
+    res.check("after the sweep: each surviving resource is found by its current identifier", not missing,
+              f"{missing[:3]}")
+    total, status = ftlib.count(base, tenant)
+    res.check("after the sweep: count is the surviving resources", total == len(live), f"{total} vs {len(live)}")
+    hfs.stop()
+    with open(os.path.join(cfg.out, f"row14-ops-{cfg.run_id}.jsonl"), "w") as f:
+        for op in ops:
+            d = op.as_dict()
+            d["survived"] = survived(op)
+            d["sent"] = round(d["sent"] - t_kill, 4)
+            d["acked"] = None if d["acked"] is None else round(d["acked"] - t_kill, 4)
+            f.write(__import__("json").dumps(d) + "\n")
+    return res.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

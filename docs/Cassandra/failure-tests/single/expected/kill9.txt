@@ -1,0 +1,28 @@
+# Section 6, rows "Intent then crash", "CAS then crash", "CAS then crash, then superseded" and "Sweeper
+# outage" kill Helios. ADR-sam-michaels-0006 RV17: "Row 8.1 keeps the `kill -9` scripts". A real hfs is
+# killed at a random point FT_KILLS=3 times; each kill is followed by RV19's end state: "after one scoped
+# sweep, every test expects the full history, the right `count`, no intent left and a consistent index".
+# Section 6 row 2: "`read` returns N+1 immediately"; "search hides the resource until the sweeper runs ...
+# then returns it; `count` is correct after the sweep".
+check: kill1: grace-0 sweep and consistency check pass ... PASS
+check: kill1: every acknowledged write is there ... PASS
+check: kill1: every read body is its own version's ... PASS
+check: kill1: every version up to the current one reads with vread ... PASS
+check: kill1: search finds each live resource by its current version only ... PASS
+check: kill1: search finds no deleted resource ... PASS
+check: kill1: count is the live resources ... PASS
+check: kill2: grace-0 sweep and consistency check pass ... PASS
+check: kill2: every acknowledged write is there ... PASS
+check: kill2: every read body is its own version's ... PASS
+check: kill2: every version up to the current one reads with vread ... PASS
+check: kill2: search finds each live resource by its current version only ... PASS
+check: kill2: search finds no deleted resource ... PASS
+check: kill2: count is the live resources ... PASS
+check: kill3: grace-0 sweep and consistency check pass ... PASS
+check: kill3: every acknowledged write is there ... PASS
+check: kill3: every read body is its own version's ... PASS
+check: kill3: every version up to the current one reads with vread ... PASS
+check: kill3: search finds each live resource by its current version only ... PASS
+check: kill3: search finds no deleted resource ... PASS
+check: kill3: count is the live resources ... PASS
+verdict: PASS

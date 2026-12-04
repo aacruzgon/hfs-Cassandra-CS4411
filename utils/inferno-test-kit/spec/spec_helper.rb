@@ -1,7 +1,9 @@
 # Hide deprecation warnings
 $VERBOSE = nil
 
-ENV['APP_ENV'] ||= 'test'
+# Always the test database: the suite truncates the database it opens, and
+# the image and `run.sh` set APP_ENV=production, whose database is the UI's.
+ENV['APP_ENV'] = 'test'
 
 require 'database_cleaner/sequel'
 require 'pry'

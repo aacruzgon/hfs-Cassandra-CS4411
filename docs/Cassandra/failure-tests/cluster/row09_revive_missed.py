@@ -166,9 +166,15 @@ def main():
         if not applied:
             raise RuntimeError(f"gc_grace_seconds 0 not applied (cqlsh exit {rc})")
         for n in (1, 2):
-            c.nodetool(n, "flush", "helios", "resources")
+            # Both must complete on both nodes: the control below reads at
+            # QUORUM with node 2 stopped later, and node 3 missed the revive.
+            rc, out = c.nodetool(n, "flush", "helios", "resources")
+            if rc != 0:
+                raise RuntimeError(f"flush on node {n} exited {rc}: {out.strip()[-200:]}")
             rc, out = c.nodetool(n, "compact", "helios", "resources", timeout=600)
             r.log(f"compact on node {n}: exit {rc}")
+            if rc != 0:
+                raise RuntimeError(f"major compaction on node {n} exited {rc}: {out.strip()[-200:]}")
         r.event("purged on nodes 1 and 2", gc_grace_was=state["gc_grace"])
 
         # gc_grace_seconds back before node 3 starts: a hint is dropped as expired

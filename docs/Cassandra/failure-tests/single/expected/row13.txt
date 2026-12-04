@@ -8,7 +8,7 @@ check: before: count is the live resources ... PASS
 check: before: every search answered ... PASS
 check: hfs serves reads again without a restart ... PASS
 check: after: every read is unchanged (body, version, 410s) ... PASS
-check: after: every vread is unchanged (versions 1-3, 404 for 4) ... PASS
+check: after: every vread is unchanged (versions 1-4: 404 for a live id's 4, the delete for a deleted id's) ... PASS
 check: after: count is unchanged ... PASS
 check: after: search token is unchanged ... PASS
 check: after: search date is unchanged ... PASS

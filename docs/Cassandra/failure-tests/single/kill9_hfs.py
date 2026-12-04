@@ -97,13 +97,15 @@ def one_kill(cfg, res, rand, n):
     for pid in ids:
         r = ftlib.request(base, "GET", f"/Patient/{pid}", tenant)
         state[pid] = (r.status, r.etag_version() if r.status == 200 else None, r.json() if r.status == 200 else None)
+    # Each writer sends one id's steps in order, so a delete sent for an id came after its updates.
+    delete_sent = {op.id for op in ops if op.kind == "delete" and op.sent is not None}
     missing = []
     for op in acked:
         status, cur, _ = state[op.id]
         if op.kind == "delete":
             ok = status == 410
         else:
-            ok = (status == 200 and cur >= op.version) or status == 410
+            ok = (status == 200 and cur >= op.version) or (status == 410 and op.id in delete_sent)
         if not ok:
             missing.append(op.as_dict())
     res.check(f"kill{n}: every acknowledged write is there", not missing, f"{len(missing)} e.g. {missing[:2]}")

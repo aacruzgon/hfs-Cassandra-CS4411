@@ -97,7 +97,7 @@ def main():
         diff_read = [p for p in ids if before["read"][p] != after["read"][p]]
         diff_vread = [k for k in before["vread"] if before["vread"][k] != after["vread"][k]]
         res.check("after: every read is unchanged (body, version, 410s)", not diff_read, f"{diff_read[:5]}")
-        res.check("after: every vread is unchanged (versions 1-3, 404 for 4)", not diff_vread,
+        res.check("after: every vread is unchanged (versions 1-4: 404 for a live id's 4, the delete for a deleted id's)", not diff_vread,
                   f"{diff_vread[:5]}")
         res.check("after: count is unchanged", after["count"] == before["count"],
                   f"{before['count']} -> {after['count']}")

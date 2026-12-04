@@ -195,13 +195,15 @@ jobs:
       # Stopped before Cassandra starts, so one 3 GiB database runs at a time.
       # down -v is safe because -p names this job's own project.
       - name: Stop PostgreSQL and remove the job's volume
+        id: stop-postgres
         if: always()
         run: docker compose -p "${PG_COMPOSE_PROJECT:?}" -f docker/postgres/docker-compose.yml down -v --remove-orphans
 
-      # Runs whether or not PostgreSQL's run passed, once hfs is built.
+      # Runs whether or not PostgreSQL's run passed, once hfs is built and
+      # PostgreSQL is stopped: never two databases at once.
       - name: Run the demonstration on Cassandra
         id: cassandra
-        if: (success() || failure()) && steps.build.outcome == 'success'
+        if: (success() || failure()) && steps.build.outcome == 'success' && steps.stop-postgres.outcome == 'success'
         timeout-minutes: 15
         run: |
           DB_HOST_PORT="${CASSANDRA_HOST_PORT:?}" RUN_DIR="${DEMO_DIR:?}/cassandra" \

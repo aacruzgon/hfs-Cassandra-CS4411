@@ -634,18 +634,20 @@ class Hfs:
     def vread(self, tenant, rid, v, **rec):
         return self.request("GET", f"/Patient/{rid}/_history/{v}", tenant, op="vread", id=rid, **rec)
 
-    def vread_settled(self, tenant, rid, v, bound_s=None, **rec):
-        """vread of a version known to exist, retried while it answers 404 for
-        up to the sweeper's wait. A write whose outcome was unknown (504) may
-        have applied without its version row, which the sweeper writes: section
-        6's "CAS then crash" row, "vread of N+1 is 404 if the kill came before
-        step 4, and correct after the sweep". (resp, seconds it took to settle,
-        0 when the first answer was not 404.)"""
-        bound = SWEEPER_WAIT_S if bound_s is None else bound_s
+    def vread_settled(self, tenant, rid, v, deadline, **rec):
+        """vread of a version known to exist, retried while it answers 404
+        until a shared deadline (a SettleDeadline). A write whose outcome was
+        unknown (504) may have applied without its version row, which the
+        sweeper writes: section 6's "CAS then crash" row, "vread of N+1 is 404
+        if the kill came before step 4, and correct after the sweep". The
+        deadline is shared by every vread of a round or of a final check, and
+        starts at its first 404, so a vread that never settles (a regression)
+        costs one sweeper wait per round or check, not one per version.
+        (resp, seconds this call waited.)"""
         t0 = now()
         resp = self.vread(tenant, rid, v, **rec)
-        while resp.status == 404 and now() - t0 < bound:
-            time.sleep(2)
+        while resp.status == 404 and deadline.left() > 0:
+            time.sleep(min(2, max(deadline.left(), 0.1)))
             resp = self.vread(tenant, rid, v, retry=True, **rec)
         return resp, (round(now() - t0, 1) if now() - t0 > 0.5 else 0)
 
@@ -673,6 +675,20 @@ class Hfs:
 
 # --------------------------------------------------------------------------
 # Small helpers
+
+
+class SettleDeadline:
+    """One wait budget for a group of vreads (Hfs.vread_settled): it starts at
+    the group's first 404 and lasts bound_s (default the sweeper's wait)."""
+
+    def __init__(self, bound_s=None):
+        self.bound = SWEEPER_WAIT_S if bound_s is None else bound_s
+        self.until = None
+
+    def left(self):
+        if self.until is None:
+            self.until = now() + self.bound
+        return self.until - now()
 
 
 def tenant(name):

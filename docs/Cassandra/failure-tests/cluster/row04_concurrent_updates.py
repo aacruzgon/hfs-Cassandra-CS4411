@@ -27,8 +27,14 @@
 A version that a 504'd write applied has no version row until the sweeper
 writes it, so its vread may answer 404 until the sweep (section 6, "CAS then
 crash": "vread of N+1 is 404 if the kill came before step 4, and correct
-after the sweep"). The round's vreads retry a 404 for up to the sweeper's
-wait (FT_SWEEPER_WAIT_S, poll plus grace plus a margin) before counting it.
+after the sweep"). The round's vreads retry a 404 until one deadline shared
+by the whole round, the sweeper's wait (FT_SWEEPER_WAIT_S, poll plus grace
+plus a margin) from the round's first 404, before counting it; the final
+no-gap check has one such deadline for all its vreads. So a vread that never
+settles costs one wait per round, not one per version, and a regression
+fails the row in minutes instead of stopping the whole run at its timeout;
+once a round has waited it out with a version still missing (the row has
+failed), later rounds and the final check do not wait again.
 
 Then, after the sweeper's wait, the final index state: search by the current
 identifier finds the resource, every older value finds nothing, count is 1,
@@ -96,6 +102,7 @@ def main():
         version_of = {1: "row4-r0"}
         statuses_all = []
         problems, progress, false_412, no_winner, settled = [], [], [], [], []
+        gave_up = False  # a round's vread still 404 after the sweeper's wait
         answered = {}  # every value sent so far -> its status, for a 504 that applies late
         n = 0
         for if_match, rounds in ((True, a.if_match_rounds), (False, a.unconditional_rounds)):
@@ -115,8 +122,13 @@ def main():
                 answered.update({value: s for (_, value, s, _) in res})
                 # Read every version the round added.
                 added = {}
+                # One sweeper wait for the whole round; none once a round has
+                # already waited it out with a version still missing.
+                deadline = ftlib.SettleDeadline(0 if gave_up else None)
                 for v in range(v0 + 1, (v1 or v0) + 1):
-                    vr, waited = h.vread_settled(ten, rid, v, round=n)
+                    vr, waited = h.vread_settled(ten, rid, v, deadline, round=n)
+                    if vr.status == 404:
+                        gave_up = True
                     if waited:
                         settled.append((n, v, vr.status, waited))
                     added[v] = ftlib.Hfs.ident(vr.json) if vr.status == 200 else f"vread {vr.status}"
@@ -174,9 +186,10 @@ def main():
         r.check("every round had a 200 (a round without one is allowed on RF 3 when a 504 answered)", not no_winner,
                 f"rounds with no 200: {len(no_winner)} of {n} {no_winner}", level="info")
         final = h.get(ten, rid, phase="final")
+        final_deadline = ftlib.SettleDeadline(0 if gave_up else None)  # one wait for the whole check
         gaps = []
         for v in range(1, final.version + 1):
-            vr, _ = h.vread_settled(ten, rid, v, phase="final")
+            vr, _ = h.vread_settled(ten, rid, v, final_deadline, phase="final")
             if vr.status != 200:
                 gaps.append((v, vr.status))
         r.check("no history gap: vread of every version 1..current answers 200", not gaps,

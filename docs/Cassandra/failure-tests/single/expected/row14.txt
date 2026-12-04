@@ -16,6 +16,7 @@ check: the node runs the commit-log mode this variant asks for ... PASS
 check: every writer stopped before the node restarted ... PASS
 check: hfs serves requests again without a restart ... PASS
 check: load: writes were acknowledged before the kill ... PASS
+check: load: every writer was still writing when the kill came ... PASS
 check: before the sweep: every id the load touched reads 200 or 404 (no failed read) ... PASS
 check: no acknowledged write was lost ... PASS
 check: lost acknowledged writes were all acknowledged in the last 10 s ... PASS

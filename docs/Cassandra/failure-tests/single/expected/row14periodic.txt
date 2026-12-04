@@ -10,4 +10,5 @@ check: the node runs the commit-log mode this variant asks for ... PASS
 check: every writer stopped before the node restarted ... PASS
 check: hfs serves requests again without a restart ... PASS
 check: load: writes were acknowledged before the kill ... PASS
+check: load: every writer was still writing when the kill came ... PASS
 verdict: PASS

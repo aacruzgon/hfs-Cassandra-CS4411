@@ -6,6 +6,7 @@
 # then returns it; `count` is correct after the sweep".
 check: kill1: every writer stopped before hfs restarted ... PASS
 check: kill1: writes were acknowledged before the kill ... PASS
+check: kill1: every writer was still writing when the kill came ... PASS
 check: kill1: grace-0 sweep and consistency check pass ... PASS
 check: kill1: every acknowledged write is there ... PASS
 check: kill1: every read body is its own version's ... PASS
@@ -15,6 +16,7 @@ check: kill1: search finds no deleted resource ... PASS
 check: kill1: count is the live resources ... PASS
 check: kill2: every writer stopped before hfs restarted ... PASS
 check: kill2: writes were acknowledged before the kill ... PASS
+check: kill2: every writer was still writing when the kill came ... PASS
 check: kill2: grace-0 sweep and consistency check pass ... PASS
 check: kill2: every acknowledged write is there ... PASS
 check: kill2: every read body is its own version's ... PASS
@@ -24,6 +26,7 @@ check: kill2: search finds no deleted resource ... PASS
 check: kill2: count is the live resources ... PASS
 check: kill3: every writer stopped before hfs restarted ... PASS
 check: kill3: writes were acknowledged before the kill ... PASS
+check: kill3: every writer was still writing when the kill came ... PASS
 check: kill3: grace-0 sweep and consistency check pass ... PASS
 check: kill3: every acknowledged write is there ... PASS
 check: kill3: every read body is its own version's ... PASS

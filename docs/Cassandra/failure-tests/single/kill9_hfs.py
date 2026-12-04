@@ -60,8 +60,19 @@ def one_kill(cfg, res, rand, n):
                     return
             i += 1
 
-    threads = ftlib.run_writers(writers, writer, stop)
+    # When each writer stopped: one that stopped before the kill (its write failed) left hfs idle, and a
+    # kill of an idle hfs is not a kill under write load.
+    ended = {}
+
+    def tracked(k, stop):
+        try:
+            writer(k, stop)
+        finally:
+            ended[k] = time.monotonic()
+
+    threads = ftlib.run_writers(writers, tracked, stop)
     time.sleep(after)
+    t_kill = time.monotonic()
     hfs.kill9()
     stop.set()
     for t in threads:
@@ -79,6 +90,10 @@ def one_kill(cfg, res, rand, n):
     res.measure(f"kill{n}_in_flight_statuses", sorted({op.status for op in inflight}))
     # With no write acknowledged (every first PUT failed), the checks below would hold for an empty tenant.
     res.check(f"kill{n}: writes were acknowledged before the kill", acked, f"{len(acked)} acknowledged")
+    early = sorted(k for k, t in ended.items() if t < t_kill)
+    res.check(f"kill{n}: every writer was still writing when the kill came", not early,
+              f"{len(early)} of {writers} stopped before it, last answers "
+              f"{sorted({ops_by_writer[k][-1].status for k in early if ops_by_writer[k]}, key=str)}")
     ids = sorted({op.id for op in ops})
 
     # Before any sweep: what the in-flight writes left. An applied CAS is readable at once; its version

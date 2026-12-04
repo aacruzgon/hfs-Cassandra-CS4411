@@ -105,7 +105,17 @@ def main():
     flush_lead = float(os.environ.get("FT_FLUSH_LEAD", "2"))
     t_start = clock()
     wall_start = time.time()
-    threads = ftlib.run_writers(writers, writer, stop)
+    # When each writer stopped: one that stopped before the kill (its write failed) left the node idle, and
+    # a kill of an idle node is not a kill under write load.
+    ended = {}
+
+    def tracked(k, stop):
+        try:
+            writer(k, stop)
+        finally:
+            ended[k] = clock()
+
+    threads = ftlib.run_writers(writers, tracked, stop)
     if flush_args:
         time.sleep(max(0.0, kill_after - flush_lead))
         ftlib.nodetool(cfg, "flush", *flush_args)
@@ -114,6 +124,7 @@ def main():
     else:
         time.sleep(kill_after)
     wall_kill = time.time()
+    t_kill_sent = clock()
     ftlib.docker("kill", "-s", "KILL", cfg.container)
     t_kill = clock()
     stop.set()
@@ -162,6 +173,10 @@ def main():
     res.measure("write_rate_per_s", round(len(acked) / max(t_kill - t_start, 0.001), 1))
     res.measure("failed_answers", sorted({op.status for op in ops if op.acked is None}))
     res.check("load: writes were acknowledged before the kill", len(acked) > 0)
+    early = sorted(k for k, t in ended.items() if t < t_kill_sent)
+    res.check("load: every writer was still writing when the kill came", not early,
+              f"{len(early)} of {writers} stopped before it, last answers "
+              f"{sorted({ops_by_writer[k][-1].status for k in early if ops_by_writer[k]}, key=str)}")
 
     # Current version of every id the load touched: the read after the restart. Version 0 stands for a 404,
     # a confirmed absence; any other failed read (a 503) establishes nothing, so it fails the claim below

@@ -165,10 +165,13 @@ def main():
         ids_p, _, err_p = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{p_last}")
         ids_q, _, err_q = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{q_last}")
         res.check("search: the current version's identifier finds each resource",
-                  ids_p == ["p"] and ids_q == ["q"], f"{ids_p} {ids_q} {err_p} {err_q}")
+                  ids_p == ["p"] and ids_q == ["q"] and err_p is None and err_q is None,
+                  f"{ids_p} {ids_q} {err_p} {err_q}")
         old = winners.get(last - 1, "p-v1")
         ids_old, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{old}")
-        res.check("search: an earlier version's identifier finds nothing", ids_old == [], f"{ids_old} {err}")
+        # A failed search (a 503) is not an empty result.
+        res.check("search: an earlier version's identifier finds nothing", ids_old == [] and err is None,
+                  f"{ids_old} {err}")
         total, status = ftlib.count(base, tenant)
         res.check("count: 2 Patients", total == 2, f"{total} ({status})")
     finally:

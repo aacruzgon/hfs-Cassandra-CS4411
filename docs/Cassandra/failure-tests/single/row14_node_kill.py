@@ -270,7 +270,7 @@ def main():
     missing = []
     for pid in live[:SAMPLE]:
         ids, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{pid}-v{current[pid][1]}")
-        if ids != [pid]:
+        if ids != [pid] or err:
             missing.append((pid, ids, err))
     claim("after the sweep: each surviving resource is found by its current identifier", not missing,
           f"{missing[:3]}")

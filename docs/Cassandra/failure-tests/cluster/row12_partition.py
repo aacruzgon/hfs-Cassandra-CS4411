@@ -338,15 +338,18 @@ def main():
         r.log(f"prepared statements on resources_by_type invalidated: gc_grace_seconds {gc} -> {gc + 1}")
 
     def restore_tables():
+        """read_repair first, then gc_grace_seconds: the gc_grace_seconds
+        ALTER is what drops the prepared statements, so it comes last, and
+        hfs re-prepares with read_repair already restored."""
+        applied, rc = c.alter_table("resources_by_type", "read_repair", restore["read_repair"])
+        if not applied:
+            raise RuntimeError(f"read_repair not restored (cqlsh exit {rc})")
+        restore["altered"] = False
         if "gc_grace" in restore:
             applied, rc = c.alter_table("resources_by_type", "gc_grace_seconds", restore["gc_grace"])
             if not applied:
                 raise RuntimeError(f"gc_grace_seconds not restored (cqlsh exit {rc})")
             restore.pop("gc_grace")
-        applied, rc = c.alter_table("resources_by_type", "read_repair", restore["read_repair"])
-        if not applied:
-            raise RuntimeError(f"read_repair not restored (cqlsh exit {rc})")
-        restore["altered"] = False
 
     def part_b():
         restore["read_repair"] = c.table_option("resources_by_type", "read_repair") or "BLOCKING"
@@ -381,10 +384,11 @@ def main():
                 c.heal_all()
                 if restore.get("handoff_off"):
                     c.handoff(1, True)
-                if "gc_grace" in restore:
-                    c.alter_table("resources_by_type", "gc_grace_seconds", restore["gc_grace"])
+                # read_repair first, then gc_grace_seconds (restore_tables).
                 if restore.get("altered"):
                     c.alter_table("resources_by_type", "read_repair", restore["read_repair"])
+                if "gc_grace" in restore:
+                    c.alter_table("resources_by_type", "gc_grace_seconds", restore["gc_grace"])
 
     return ftlib.main_guard(r, body)
 

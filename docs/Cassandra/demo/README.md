@@ -57,7 +57,7 @@ kill "$HFS_PID" || status=1
 exit "$status"
 ```
 
-Search and paging are later roadmap steps (6 and 6a to 6d), so until they land the search steps fail on Cassandra. Row 8.6 is the first point at which the whole script has to pass there.
+The whole script passes there since Steps 6a to 6d landed: on `main` at `3681a42c8` (2026-12-04), 74 of 74 with `--server-log` and `backend_confirmed` true, on a fresh Cassandra 5.0.9 node from `docker/cassandra/`.
 
 ## Options
 
@@ -124,7 +124,27 @@ fi
 
 A run leaves 16 rows on PostgreSQL: 15 in tenant `demo-<run id>-a` and 1 in `demo-<run id>-b`, deleted resources included, because HFS keeps their rows. If a section changes what it creates, change the 16 here.
 
-On Cassandra the count applies once Step 8 runs it, which is when the script first has to pass there. The job counts the same two tenants, with `SELECT count(*) FROM helios.resources WHERE tenant_id = 'demo-<run id>-a' ALLOW FILTERING;` and the same for `-b`. A run on 2026-11-09 left 15 there, 14 and 1: PostgreSQL's 16 less the transaction's entry, which Cassandra refuses. Step 8 sets the number it requires.
+A run leaves 15 rows on Cassandra: 14 in tenant `demo-<run id>-a` and 1 in `demo-<run id>-b`, deleted resources included, because the backend never deletes a `resources` row (a delete writes a marker). That is PostgreSQL's 16 less the transaction bundle's entry, which Cassandra refuses with 501 before applying any entry. Row 8.6 set the 15 on 2026-12-04 from seven passing runs on fresh Cassandra 5.0.9 nodes, every one 14 and 1: one through the commands above and six through the CI job's script. A run on 2026-11-09 had left the same 15. The job counts each tenant with `SELECT count(*) FROM helios.resources WHERE tenant_id = 'demo-<run id>-a' ALLOW FILTERING;` and the same for `-b`; `ALLOW FILTERING` scans the table, which is cheap only because the job's node is fresh.
+
+## In CI
+
+Row 8.6's job is `Demonstration script on PostgreSQL and Cassandra (report only)`, in `.github/workflows/demo.yml`. It runs on every pull request to `main`, on every push to `main` and by hand, on `[self-hosted, hfs-cassandra-light]`. It is report only: not a required check, so a failure shows on the pull request but blocks nothing.
+
+It builds one `hfs` with `--no-default-features --features R4,postgres,cassandra`, then runs `.github/scripts/demo-ci/run-demo.sh` once per backend, PostgreSQL first. Each run starts a fresh database (`down -v`, then `up --wait`; on Cassandra the keyspace and schema are applied as `docs/Cassandra/schema/README.md` says) and a fresh `hfs`, and makes the five checks above. It checks the row count per tenant: 15 and 1 on PostgreSQL, 14 and 1 on Cassandra. Its ports are its own and below Linux's ephemeral range, not 58080: 29942 for the Cassandra node, 29943 for PostgreSQL and 29944 for `hfs`, plus 10 for each runner slot (`docker/cassandra/README.md`, "CI host ports").
+
+The run's page shows both runs: the five checks, the row counts, the steps passed, the timings, any failed step and the slowest requests. The artifact `ci-report-demo` holds each run's files under `inputs/demo/<backend>/`: `demo.out` (the script's output), `report.jsonl`, `hfs.log`, `rows.txt` and `result.json`.
+
+The script runs on a laptop too, with your own Compose project and ports:
+
+```bash
+cargo build -p helios-hfs --bin hfs --no-default-features --features R4,postgres,cassandra
+DEMO_HFS_BIN=target/debug/hfs DEMO_HFS_PORT=58080 \
+COMPOSE_PROJECT=demo-pg DB_HOST_PORT=55432 RUN_DIR=target/demo/postgres-1 \
+  bash .github/scripts/demo-ci/run-demo.sh postgres
+docker compose -p demo-pg -f docker/postgres/docker-compose.yml down -v
+```
+
+Use `cassandra` and the Cassandra node's port for the other backend. `RUN_DIR` must be new for each run, and the script removes the named Compose project's volume before it starts, so name a project of your own.
 
 ## Output
 

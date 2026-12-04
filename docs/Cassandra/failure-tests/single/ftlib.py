@@ -30,6 +30,9 @@ import time
 import urllib.error
 import urllib.request
 
+# The repository root, which hfs and the consistency check run from.
+REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".."))
+
 DEFAULT_CHECK_CMD = (
     "cargo test -p helios-persistence --features cassandra --lib -- "
     "--ignored --exact backends::cassandra::sweeper::post_suite::post_suite_sweep_and_check "
@@ -182,8 +185,9 @@ def patient(pid, version_tag, birth="1980-01-01", gender="unknown"):
 
 
 def search_ids(base, tenant, query, page=100, limit=100000):
-    """Every id a search returns, following `next` links; (ids, statuses, error)."""
-    ids, statuses = [], []
+    """Every id a search returns, following `next` links; (ids, statuses, error). A non-200 page, or an
+    OperationOutcome entry in any page, is the error."""
+    ids, statuses, outcomes = [], [], []
     path = f"/Patient?{query}&_count={page}" if query else f"/Patient?_count={page}"
     while path and len(ids) <= limit:
         r = request(base, "GET", path, tenant, timeout=120.0)
@@ -191,7 +195,15 @@ def search_ids(base, tenant, query, page=100, limit=100000):
         if r.status != 200:
             return ids, statuses, r.body[:500]
         bundle = r.json() or {}
-        ids += [e["resource"]["id"] for e in bundle.get("entry", []) if "resource" in e]
+        for e in bundle.get("entry", []):
+            # An OperationOutcome entry (search.mode "outcome") carries the server's warnings, such as
+            # "search parameter(s) not supported by this server and ignored": not a match, but the
+            # search did not run as asked, so it is returned as the error.
+            if (e.get("search") or {}).get("mode") == "outcome":
+                outcomes += [i.get("diagnostics") or (i.get("details") or {}).get("text") or i.get("code")
+                             for i in (e.get("resource") or {}).get("issue", [])] or ["(no issue)"]
+            elif "resource" in e:
+                ids.append(e["resource"]["id"])
         path = None
         for link in bundle.get("link", []):
             if link.get("relation") == "next":
@@ -199,7 +211,7 @@ def search_ids(base, tenant, query, page=100, limit=100000):
                 path = url[len(base):] if url.startswith(base) else None
                 if path is None:
                     return ids, statuses, f"next link outside {base}: {url}"
-    return ids, statuses, None
+    return ids, statuses, (f"OperationOutcome in the Bundle: {sorted(set(map(str, outcomes)))}" if outcomes else None)
 
 
 def count(base, tenant, query=""):
@@ -250,8 +262,10 @@ class Hfs:
         log = open(self.log_path, "a")
         log.write(f"\n===== start {self.starts} at {time.strftime('%H:%M:%S')}\n")
         log.flush()
+        # From the repository root, wherever the script was started: hfs reads its SearchParameter
+        # registry from ./data, and elsewhere falls back to a minimal one that ignores most parameters.
         self.proc = subprocess.Popen(
-            [self.cfg.hfs_bin], env=child_env, stdout=log, stderr=subprocess.STDOUT
+            [self.cfg.hfs_bin], env=child_env, stdout=log, stderr=subprocess.STDOUT, cwd=REPO
         )
         self.starts += 1
         deadline = time.time() + wait
@@ -409,7 +423,8 @@ def consistency_check(cfg, res, label, as_check=True):
     child_env["HFS_TEST_POST_SUITE_STRICT"] = "1"
     started = time.time()
     with open(log_path, "w") as log:
-        p = subprocess.run(cfg.check_cmd, shell=True, env=child_env, stdout=log, stderr=subprocess.STDOUT)
+        p = subprocess.run(cfg.check_cmd, shell=True, env=child_env, stdout=log, stderr=subprocess.STDOUT,
+                           cwd=REPO)
     text = open(log_path).read()
     import re
 

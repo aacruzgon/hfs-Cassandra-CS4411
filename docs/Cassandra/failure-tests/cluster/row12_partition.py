@@ -247,7 +247,8 @@ def main():
         h1 = c.total_hints(1)
         held, how = {}, {}
         for n in ftlib.NODES:
-            held[n], how[n] = c.own_live(n, held_q, save_to=f"{a.out}/{label}-node{n}-own-copy-before.txt")
+            held[n], how[n] = c.own_live(n, held_q,
+                                         save_to=f"{a.out}/{label}-attempt{k + 1}-node{n}-own-copy-before.txt")
         hints_unchanged = None not in (h0, h1) and h0 == h1
         return {"attempt": k + 1, "write_answer": answer, "seconds_to_down": down, "node_holds_row": held,
                 "how": how, "total_hints_node1": [h0, h1], "hints_unchanged": hints_unchanged,
@@ -278,12 +279,20 @@ def main():
         try:
             attempts = []
             for k in range(SETUP_ATTEMPTS):
-                att = setup_once(label, k, tc, x, row, key, held_q)
-                attempts.append(att)
+                # Each attempt goes into the result as it ends, a raise
+                # included, so a later attempt's crash keeps the earlier ones.
+                try:
+                    att = setup_once(label, k, tc, x, row, key, held_q)
+                except BaseException as e:
+                    attempts.append({"attempt": k + 1, "raised": f"{type(e).__name__}: {e}"[:300]})
+                    raise
+                else:
+                    attempts.append(att)
+                finally:
+                    r.measure(f"subquorum_{label}", {"attempts": attempts})
                 if att["valid"]:
                     break
             att = attempts[-1]
-            r.measure(f"subquorum_{label}", {"attempts": attempts})
             r.check(f"[{label}] setup: no hint written for the sub-quorum write (handoff off on node 1; "
                     f"TotalHints unchanged)", att["hints_unchanged"],
                     f"TotalHints {att['total_hints_node1']}; attempt {len(attempts)} of {SETUP_ATTEMPTS}")

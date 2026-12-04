@@ -4359,7 +4359,7 @@ mod node_tests {
     /// write timestamp is `written_before`'s, taken before the Patients were
     /// written, as a version-1 row's is below version 2's: repair deletes at
     /// version 2's `write_ts` (RW10), which would not shadow a row written now.
-    async fn plant_stale_type_rows(
+    pub(super) async fn plant_stale_type_rows(
         backend: &CassandraBackend,
         tenant: &TenantContext,
         ids: &[String],
@@ -4394,7 +4394,10 @@ mod node_tests {
 
     /// The tenant's `resources_by_type` rows tagged version 1: the planted
     /// ones, since every live Patient is at version 2.
-    async fn stale_type_rows(backend: &CassandraBackend, tenant: &TenantContext) -> usize {
+    pub(super) async fn stale_type_rows(
+        backend: &CassandraBackend,
+        tenant: &TenantContext,
+    ) -> usize {
         backend
             .session
             .rows(

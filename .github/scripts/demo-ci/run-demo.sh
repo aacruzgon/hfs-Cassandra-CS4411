@@ -157,7 +157,13 @@ trap finish EXIT
 
 # The database, fresh for every run.
 t0=$(now)
-compose down -v --remove-orphans >/dev/null 2>&1
+# A failed reset stops the run: up would reuse the old volume, and the
+# per-tenant counts would still pass on a database that is not fresh.
+if ! down_out=$(compose down -v --remove-orphans 2>&1); then
+	echo "removing the $backend project's earlier containers and volume failed" >&2
+	printf '%s\n' "$down_out" >&2
+	exit 2
+fi
 if ! compose up -d --wait --wait-timeout 240; then
 	echo "the $backend container did not become healthy" >&2
 	compose logs --tail 100 >&2

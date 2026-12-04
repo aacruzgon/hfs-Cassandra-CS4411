@@ -1,0 +1,2592 @@
+[
+  {
+    "id": "01577ec5-1184-416a-b534-ef876aff8331",
+    "created_at": "2026-12-04T03:48:29.761+00:00",
+    "inputs": [],
+    "optional": false,
+    "outputs": [],
+    "requests": [],
+    "result": "pass",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "test_suite_id": "hfs_cassandra",
+    "updated_at": "2026-12-04T03:48:29.761+00:00"
+  },
+  {
+    "id": "04448c2a-7638-4b97-be45-7a2beff892f7",
+    "created_at": "2026-12-04T03:48:29.763+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "label": "FHIR server base URL",
+        "description": "The HFS base URL, for example http://127.0.0.1:58080",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [],
+    "result": "pass",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "test_suite_id": "hfs_cassandra",
+    "updated_at": "2026-12-04T03:48:29.763+00:00"
+  },
+  {
+    "id": "f3f9b3ad-10eb-4751-9f11-fb09521e9b76",
+    "created_at": "2026-12-04T03:48:27.834+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "label": "FHIR server base URL",
+        "description": "The HFS base URL, for example http://127.0.0.1:58080",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [],
+    "result": "pass",
+    "test_group_id": "hfs_cassandra-capability_truth",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.834+00:00"
+  },
+  {
+    "id": "e39ecfb6-942a-4ad4-b82c-9561324c9796",
+    "created_at": "2026-12-04T03:48:27.598+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: all rows: the statement is read to check each of them (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" (https://hl7.org/fhir/R4/http.html#capabilities).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "92b5a51c-e4a8-4e22-ab98-1203b28d4948",
+        "direction": "outgoing",
+        "index": 1,
+        "result_id": "e39ecfb6-942a-4ad4-b82c-9561324c9796",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.598+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_01_metadata",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.598+00:00"
+  },
+  {
+    "id": "33a44d2b-4ebc-407f-8bdb-c9e31a7329a0",
+    "created_at": "2026-12-04T03:48:27.609+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Token search ○, Date search ○, URI search ○ (in scope) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Identifies a restful operation supported by the solution.\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.interaction).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "a529f78a-ed72-4b60-80e7-76adc4b205d8",
+        "direction": "outgoing",
+        "index": 2,
+        "result_id": "33a44d2b-4ebc-407f-8bdb-c9e31a7329a0",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.610+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_02_search_type_everywhere",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.609+00:00"
+  },
+  {
+    "id": "c40adc62-0897-4fa2-b1a4-4dad4620441f",
+    "created_at": "2026-12-04T03:48:27.621+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: String, reference, number, quantity, composite search ✗ (rejected with 400) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Search parameters for implementations to support and/or make use of\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.searchParam).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "1bca4951-d42a-4e54-b8db-b8e79303b90c",
+        "direction": "outgoing",
+        "index": 3,
+        "result_id": "c40adc62-0897-4fa2-b1a4-4dad4620441f",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.622+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_03_only_token_date_uri",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.621+00:00"
+  },
+  {
+    "id": "defa011a-aceb-4d95-8bc1-862c75e420d4",
+    "created_at": "2026-12-04T03:48:27.633+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: _text, _content, _filter, chaining, _has, _include, _revinclude ✗ (_text and _content 501 by name) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Search parameters for implementations to support and/or make use of\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.searchParam).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "0231d139-019d-4226-bbf0-ea89999c1aea",
+        "direction": "outgoing",
+        "index": 4,
+        "result_id": "defa011a-aceb-4d95-8bc1-862c75e420d4",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.634+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_04_no_text_or_content",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.633+00:00"
+  },
+  {
+    "id": "c38dfbcd-8dcb-4a1f-8742-d2d9ffa38e5a",
+    "created_at": "2026-12-04T03:48:27.644+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: note under the table: chain, _list and include resolution are rewritten into _id filters (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Search parameters for implementations to support and/or make use of\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.searchParam).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "26974b38-c711-4f97-96b8-5855600101a7",
+        "direction": "outgoing",
+        "index": 5,
+        "result_id": "c38dfbcd-8dcb-4a1f-8742-d2d9ffa38e5a",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.645+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_05_list_everywhere",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.644+00:00"
+  },
+  {
+    "id": "9c6c9031-afb4-4c2c-8bbb-7e5e8f2a53a9",
+    "created_at": "2026-12-04T03:48:27.666+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: note under the table: _list and, from R5, _in are rewritten into an _id filter (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"The _in parameter is defined in R5 (search.html#_in); R4 and R4B have no such parameter\" (https://hl7.org/fhir/R5/search.html#_in).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "f3634005-e2b7-4b2e-909b-9cc682b1f476",
+        "direction": "outgoing",
+        "index": 6,
+        "result_id": "9c6c9031-afb4-4c2c-8bbb-7e5e8f2a53a9",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.666+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_06_in_from_r5",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.666+00:00"
+  },
+  {
+    "id": "e618b5d9-849f-4cdf-9814-a53ea90de176",
+    "created_at": "2026-12-04T03:48:27.679+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: _text, _content, _filter, chaining, _has, _include, _revinclude ✗ (_include and _revinclude 501) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"A list of _include values supported by the server.\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.searchInclude).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "da948af1-df35-47d6-bbb9-cf31ab7886a4",
+        "direction": "outgoing",
+        "index": 7,
+        "result_id": "e618b5d9-849f-4cdf-9814-a53ea90de176",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.679+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_07_no_includes",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.679+00:00"
+  },
+  {
+    "id": "f9665299-f2ad-49e5-bf98-8d7bdab0cf98",
+    "created_at": "2026-12-04T03:48:27.701+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: :contains, :text, :not, :missing, :of-type, :text-advanced, :above/:below on a URI ✗; :exact ✗ (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Server SHALL reject any search request that contains is suffixed by a modifier that the server does not support for that parameter.\" (https://hl7.org/fhir/R4/search.html#modifiers).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "0f215341-a80d-43e9-8b85-da521cc5e041",
+        "direction": "outgoing",
+        "index": 8,
+        "result_id": "f9665299-f2ad-49e5-bf98-8d7bdab0cf98",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.702+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_08_no_modifier_extension",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.701+00:00"
+  },
+  {
+    "id": "6a6434b0-246b-43cd-8038-8d929c92734a",
+    "created_at": "2026-12-04T03:48:27.716+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Batch bundles ○ (in scope); Transaction bundles, conditional operations, conditional patch ✗ (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"A coded identifier of the operation, supported by the system.\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.interaction).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "64a21396-3cbb-4196-8ce6-e9f57e348050",
+        "direction": "outgoing",
+        "index": 9,
+        "result_id": "6a6434b0-246b-43cd-8038-8d929c92734a",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.717+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_09_batch_not_transaction",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.716+00:00"
+  },
+  {
+    "id": "e904c459-2e27-452d-b8b0-eb121fa9e2f9",
+    "created_at": "2026-12-04T03:48:27.727+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Instance, type and system history; delete history ✗ (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Identifies a restful operation supported by the solution.\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.interaction).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "c2ecdb8a-ec57-4b85-a68c-97b2620ae0ad",
+        "direction": "outgoing",
+        "index": 10,
+        "result_id": "e904c459-2e27-452d-b8b0-eb121fa9e2f9",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.729+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_10_no_history",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.727+00:00"
+  },
+  {
+    "id": "0c4b7d23-b181-478a-bdb9-cd36a7c7d880",
+    "created_at": "2026-12-04T03:48:27.755+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Versioning (vread) ○ (in scope); readHistory stays true (ADR-aacruzgon-0025) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"A flag for whether the server is able to return past versions as part of the vRead operation.\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.readHistory).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "6a7123e6-3af8-4d99-9187-cbc08281494a",
+        "direction": "outgoing",
+        "index": 11,
+        "result_id": "0c4b7d23-b181-478a-bdb9-cd36a7c7d880",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.759+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_11_vread_versioned",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.755+00:00"
+  },
+  {
+    "id": "366c7de6-30c3-4ee4-a5b9-94971db39e1f",
+    "created_at": "2026-12-04T03:48:27.788+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: CRUD ○ (in scope); Versioning (vread) ○; Optimistic locking ○ (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Identifies a restful operation supported by the solution.\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.interaction).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "0e917f50-75ee-467e-940f-32b168345dc3",
+        "direction": "outgoing",
+        "index": 12,
+        "result_id": "366c7de6-30c3-4ee4-a5b9-94971db39e1f",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.790+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_12_patient_crud",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.788+00:00"
+  },
+  {
+    "id": "188ae125-2764-47f8-999f-190cfd628207",
+    "created_at": "2026-12-04T03:48:27.809+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Transaction bundles, conditional operations, conditional patch ✗ (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"A flag that indicates that the server supports conditional create.\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.conditionalCreate).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "077a478a-8f50-49c1-93ab-6f07f0cb16ce",
+        "direction": "outgoing",
+        "index": 13,
+        "result_id": "188ae125-2764-47f8-999f-190cfd628207",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.809+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_13_no_conditional",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.809+00:00"
+  },
+  {
+    "id": "a30aee62-2089-402f-a008-a83816589867",
+    "created_at": "2026-12-04T03:48:27.820+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Token search ○ including _id; Date search ○ including _lastUpdated; URI search ○ (_profile) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"It SHALL be the same as the type in the search parameter definition.\" (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.searchParam.type).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "1d2c3cb2-4899-46e1-9019-daaef05469ac",
+        "direction": "outgoing",
+        "index": 14,
+        "result_id": "a30aee62-2089-402f-a008-a83816589867",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.821+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-capability_truth-ct_14_patient_control",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.820+00:00"
+  },
+  {
+    "id": "d963b826-949d-4863-98d1-7729e4509621",
+    "created_at": "2026-12-04T03:48:28.328+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "label": "FHIR server base URL",
+        "description": "The HFS base URL, for example http://127.0.0.1:58080",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [],
+    "result": "pass",
+    "test_group_id": "hfs_cassandra-crud_versioning",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.328+00:00"
+  },
+  {
+    "id": "0d5cadc8-8632-4c19-b392-3459ab4c6e58",
+    "created_at": "2026-12-04T03:48:27.862+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: CRUD ○ (in scope) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"The server returns a 201 Created HTTP status code, and SHALL also return a Location header which contains the new Logical Id and Version Id of the created resource version\" (https://hl7.org/fhir/R4/http.html#create).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "bf00ec2d-3608-4c45-b601-f160257dbe04",
+        "direction": "outgoing",
+        "index": 15,
+        "result_id": "0d5cadc8-8632-4c19-b392-3459ab4c6e58",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:27.863+00:00",
+        "url": "http://127.0.0.1:58080/Patient",
+        "verb": "post"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_01_create",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.862+00:00"
+  },
+  {
+    "id": "166fb156-d66d-45ba-835e-67d764a76bfc",
+    "created_at": "2026-12-04T03:48:27.892+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: CRUD ○ (in scope) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"The returned resource SHALL have an id element with a value that is the [id].\" (https://hl7.org/fhir/R4/http.html#read).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "5bba8b6a-cdb3-4564-beed-08ed94103597",
+        "direction": "outgoing",
+        "index": 16,
+        "result_id": "166fb156-d66d-45ba-835e-67d764a76bfc",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:27.892+00:00",
+        "url": "http://127.0.0.1:58080/Patient",
+        "verb": "post"
+      },
+      {
+        "id": "914b640a-c23e-4c6d-9e16-31ec1769200c",
+        "direction": "outgoing",
+        "index": 17,
+        "result_id": "166fb156-d66d-45ba-835e-67d764a76bfc",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.894+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-ee59-746e-a752-20569afc8d59",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_02_read",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.892+00:00"
+  },
+  {
+    "id": "0761f324-a0f1-427d-b334-c61a6e2a1be2",
+    "created_at": "2026-12-04T03:48:27.961+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: CRUD ○; Optimistic locking ○ (in scope) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"If the interaction is successful, the server SHALL return either a 200 OK HTTP status code if the resource was updated, or a 201 Created status code if the resource was created\" (https://hl7.org/fhir/R4/http.html#update).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "22e9d814-8f1f-470c-bc52-ca540944413e",
+        "direction": "outgoing",
+        "index": 18,
+        "result_id": "0761f324-a0f1-427d-b334-c61a6e2a1be2",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:27.961+00:00",
+        "url": "http://127.0.0.1:58080/Patient",
+        "verb": "post"
+      },
+      {
+        "id": "7db89390-44e4-4d51-9c23-4ecc7a0c91c6",
+        "direction": "outgoing",
+        "index": 19,
+        "result_id": "0761f324-a0f1-427d-b334-c61a6e2a1be2",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.963+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-ee78-70b8-b270-53b07609b093",
+        "verb": "put"
+      },
+      {
+        "id": "c7191ba9-a5d3-4d17-8ee4-51a049799942",
+        "direction": "outgoing",
+        "index": 20,
+        "result_id": "0761f324-a0f1-427d-b334-c61a6e2a1be2",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:27.964+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-ee78-70b8-b270-53b07609b093",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_03_update",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:27.961+00:00"
+  },
+  {
+    "id": "9e26d74c-2601-4b71-bb83-e2e3478de5b3",
+    "created_at": "2026-12-04T03:48:28.023+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Versioning (vread) ○ (in scope) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"The returned resource SHALL have an id element with a value that is the [id], and a meta.versionId element with a value of [vid].\" (https://hl7.org/fhir/R4/http.html#vread).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "0008cba1-c064-48b6-b256-9d0384cb725d",
+        "direction": "outgoing",
+        "index": 21,
+        "result_id": "9e26d74c-2601-4b71-bb83-e2e3478de5b3",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.024+00:00",
+        "url": "http://127.0.0.1:58080/Patient",
+        "verb": "post"
+      },
+      {
+        "id": "06016850-77d1-4984-a721-8bdf0d58a02b",
+        "direction": "outgoing",
+        "index": 22,
+        "result_id": "9e26d74c-2601-4b71-bb83-e2e3478de5b3",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.025+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-eebe-7326-a14a-b12c0427b354",
+        "verb": "put"
+      },
+      {
+        "id": "dbb6e65f-8db0-4f99-89f7-f77705b125eb",
+        "direction": "outgoing",
+        "index": 23,
+        "result_id": "9e26d74c-2601-4b71-bb83-e2e3478de5b3",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.026+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-eebe-7326-a14a-b12c0427b354/_history/1",
+        "verb": "get"
+      },
+      {
+        "id": "e037319d-2613-44fb-b485-1fa497b734c2",
+        "direction": "outgoing",
+        "index": 24,
+        "result_id": "9e26d74c-2601-4b71-bb83-e2e3478de5b3",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.027+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-eebe-7326-a14a-b12c0427b354/_history/2",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_04_vread",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.023+00:00"
+  },
+  {
+    "id": "12d6825c-e4f4-4812-b06a-654c38442006",
+    "created_at": "2026-12-04T03:48:28.082+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Optimistic locking ○: If-Match mismatch is 412 at the REST layer (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"If the version id given in the If-Match header does not match, the server returns a 412 Precondition Failed status code instead of updating the resource.\" (https://hl7.org/fhir/R4/http.html#concurrency).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "67ce0368-0ed3-4f71-b2c1-83a7ae151f79",
+        "direction": "outgoing",
+        "index": 25,
+        "result_id": "12d6825c-e4f4-4812-b06a-654c38442006",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.082+00:00",
+        "url": "http://127.0.0.1:58080/Patient",
+        "verb": "post"
+      },
+      {
+        "id": "93cc63fc-25e4-475c-af62-ca5b019a7248",
+        "direction": "outgoing",
+        "index": 26,
+        "result_id": "12d6825c-e4f4-4812-b06a-654c38442006",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.083+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-eefd-7767-a602-3f231f97f61a",
+        "verb": "put"
+      },
+      {
+        "id": "a2006fbf-03cf-4d9f-be15-a932fcd5d29d",
+        "direction": "outgoing",
+        "index": 27,
+        "result_id": "12d6825c-e4f4-4812-b06a-654c38442006",
+        "status": 412,
+        "timestamp": "2026-12-04T03:48:28.084+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-eefd-7767-a602-3f231f97f61a",
+        "verb": "put"
+      },
+      {
+        "id": "53cd700d-fa02-4b2f-97c4-31f30d8a5e46",
+        "direction": "outgoing",
+        "index": 28,
+        "result_id": "12d6825c-e4f4-4812-b06a-654c38442006",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.085+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-eefd-7767-a602-3f231f97f61a",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_05_if_match_412",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.082+00:00"
+  },
+  {
+    "id": "9500d8ee-e788-43b2-bf57-a1aefcaf62c2",
+    "created_at": "2026-12-04T03:48:28.140+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: CRUD ○ (in scope); a read after delete returns 410 Gone (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"a GET for a deleted resource returns a 410 status code, whereas a GET for an unknown resource returns 404\" (https://hl7.org/fhir/R4/http.html#read).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "7119d649-82b7-4aee-9d42-f5c77d57c4c5",
+        "direction": "outgoing",
+        "index": 29,
+        "result_id": "9500d8ee-e788-43b2-bf57-a1aefcaf62c2",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.141+00:00",
+        "url": "http://127.0.0.1:58080/Patient",
+        "verb": "post"
+      },
+      {
+        "id": "ca175140-8319-43a9-b9a9-649ca42852a2",
+        "direction": "outgoing",
+        "index": 30,
+        "result_id": "9500d8ee-e788-43b2-bf57-a1aefcaf62c2",
+        "status": 204,
+        "timestamp": "2026-12-04T03:48:28.142+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-ef37-71a8-9d95-63be2503a347",
+        "verb": "delete"
+      },
+      {
+        "id": "f9d5049c-2312-4983-ab4a-6ef6c9f409bf",
+        "direction": "outgoing",
+        "index": 31,
+        "result_id": "9500d8ee-e788-43b2-bf57-a1aefcaf62c2",
+        "status": 410,
+        "timestamp": "2026-12-04T03:48:28.142+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-ef37-71a8-9d95-63be2503a347",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_06_delete_then_410",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.140+00:00"
+  },
+  {
+    "id": "afddf29d-8f51-4149-9ce0-09dc3410b3fe",
+    "created_at": "2026-12-04T03:48:28.146+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: CRUD ○ (in scope); an unknown id returns 404 (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"a GET for a deleted resource returns a 410 status code, whereas a GET for an unknown resource returns 404\" (https://hl7.org/fhir/R4/http.html#read).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "f1f6d40a-9067-4575-b938-3ac50565d6c4",
+        "direction": "outgoing",
+        "index": 32,
+        "result_id": "afddf29d-8f51-4149-9ce0-09dc3410b3fe",
+        "status": 404,
+        "timestamp": "2026-12-04T03:48:28.147+00:00",
+        "url": "http://127.0.0.1:58080/Patient/never-created-d744ab4e86",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_07_unknown_404",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.146+00:00"
+  },
+  {
+    "id": "bb0b07f1-e4f4-4c32-9154-69c150481d59",
+    "created_at": "2026-12-04T03:48:28.204+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Versioning (vread) ○; vread: \"A deleted version should return a 410\" (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"If the version referred to is actually one where the resource was deleted, the server should return a 410 status code.\" (https://hl7.org/fhir/R4/http.html#vread).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "6e9164d2-60e0-45df-975e-bbc1b3616cf6",
+        "direction": "outgoing",
+        "index": 33,
+        "result_id": "bb0b07f1-e4f4-4c32-9154-69c150481d59",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.205+00:00",
+        "url": "http://127.0.0.1:58080/Patient",
+        "verb": "post"
+      },
+      {
+        "id": "c7a18cc7-e1d8-45e8-9f5b-5321903de7e9",
+        "direction": "outgoing",
+        "index": 34,
+        "result_id": "bb0b07f1-e4f4-4c32-9154-69c150481d59",
+        "status": 204,
+        "timestamp": "2026-12-04T03:48:28.206+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-ef75-7450-9bc5-e1894080d8fe",
+        "verb": "delete"
+      },
+      {
+        "id": "25e63685-bc85-4c12-9a4b-87606a557bd6",
+        "direction": "outgoing",
+        "index": 35,
+        "result_id": "bb0b07f1-e4f4-4c32-9154-69c150481d59",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.206+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-ef75-7450-9bc5-e1894080d8fe/_history/1",
+        "verb": "get"
+      },
+      {
+        "id": "957497e4-6bbf-48be-9a5b-dd127ccda284",
+        "direction": "outgoing",
+        "index": 36,
+        "result_id": "bb0b07f1-e4f4-4c32-9154-69c150481d59",
+        "status": 410,
+        "timestamp": "2026-12-04T03:48:28.207+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-ef75-7450-9bc5-e1894080d8fe/_history/2",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_08_vread_deleted_410",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.204+00:00"
+  },
+  {
+    "id": "3a59cb8c-822d-413c-a144-5a83853315b5",
+    "created_at": "2026-12-04T03:48:28.291+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: CRUD ○ (in scope); \"A later PUT may bring a deleted resource back\" (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"or a 201 Created status code if the resource was created (or brought back to life/re-created)\" (https://hl7.org/fhir/R4/http.html#update).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "a086e2e1-0cde-4a42-8415-4c93e9115a7b",
+        "direction": "outgoing",
+        "index": 37,
+        "result_id": "3a59cb8c-822d-413c-a144-5a83853315b5",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.291+00:00",
+        "url": "http://127.0.0.1:58080/Patient",
+        "verb": "post"
+      },
+      {
+        "id": "f98689fb-05c8-4f1e-8349-be9a299ae3bd",
+        "direction": "outgoing",
+        "index": 38,
+        "result_id": "3a59cb8c-822d-413c-a144-5a83853315b5",
+        "status": 204,
+        "timestamp": "2026-12-04T03:48:28.292+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-efb1-7173-907f-e5b47723a187",
+        "verb": "delete"
+      },
+      {
+        "id": "4a792720-9ad4-4efc-a36f-4b93ace4d9cc",
+        "direction": "outgoing",
+        "index": 39,
+        "result_id": "3a59cb8c-822d-413c-a144-5a83853315b5",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.293+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-efb1-7173-907f-e5b47723a187",
+        "verb": "put"
+      },
+      {
+        "id": "6f0a02d2-cb27-4fc2-be3b-300868c10cfa",
+        "direction": "outgoing",
+        "index": 40,
+        "result_id": "3a59cb8c-822d-413c-a144-5a83853315b5",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.294+00:00",
+        "url": "http://127.0.0.1:58080/Patient/01a23f2a-efb1-7173-907f-e5b47723a187",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_09_revive",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.291+00:00"
+  },
+  {
+    "id": "c095d98a-9cda-42e9-b31a-7b51cc16d9ea",
+    "created_at": "2026-12-04T03:48:28.326+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Batch bundles ○ (in scope, REST layer) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"When processing the batch, the HTTP response code is 200 Ok if the batch was processed correctly, regardless of the success of the operations within the Batch.\" (https://hl7.org/fhir/R4/http.html#transaction).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "75eb0c5b-7a67-451f-8a3c-6f51c89446dd",
+        "direction": "outgoing",
+        "index": 41,
+        "result_id": "c095d98a-9cda-42e9-b31a-7b51cc16d9ea",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.326+00:00",
+        "url": "http://127.0.0.1:58080/",
+        "verb": "post"
+      },
+      {
+        "id": "983bdfd4-62e5-4d89-8b40-4cb915c90876",
+        "direction": "outgoing",
+        "index": 42,
+        "result_id": "c095d98a-9cda-42e9-b31a-7b51cc16d9ea",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.327+00:00",
+        "url": "http://127.0.0.1:58080/Patient/batch-18dade447d",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-crud_versioning-cv_10_batch",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.326+00:00"
+  },
+  {
+    "id": "180b171b-3e4f-431b-bd39-648988927f6c",
+    "created_at": "2026-12-04T03:48:29.517+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "label": "FHIR server base URL",
+        "description": "The HFS base URL, for example http://127.0.0.1:58080",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [],
+    "result": "pass",
+    "test_group_id": "hfs_cassandra-supported_search",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.517+00:00"
+  },
+  {
+    "id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+    "created_at": "2026-12-04T03:48:28.480+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Token search ○, including _id (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"because servers SHALL use exact match with it, there is no system for the _id parameter. Note that matches on _id are always case sensitive.\" (https://hl7.org/fhir/R4/search.html#id).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "5feef1e0-d0e2-4c95-89be-c4a0b421ed2c",
+        "direction": "outgoing",
+        "index": 43,
+        "result_id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.480+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-a-a3c70621c1",
+        "verb": "put"
+      },
+      {
+        "id": "b03b44e7-7460-4fcb-b99a-9723291cc8fe",
+        "direction": "outgoing",
+        "index": 44,
+        "result_id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.482+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-b-a3c70621c1",
+        "verb": "put"
+      },
+      {
+        "id": "54d058b5-5523-4d8b-8d76-516095c955f0",
+        "direction": "outgoing",
+        "index": 45,
+        "result_id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.482+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-c-a3c70621c1",
+        "verb": "put"
+      },
+      {
+        "id": "77a23121-08a1-447a-b3fd-1d7ba0869223",
+        "direction": "outgoing",
+        "index": 46,
+        "result_id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.483+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-d-a3c70621c1",
+        "verb": "put"
+      },
+      {
+        "id": "1ae09dc8-f5cf-40a8-957d-ce558a93ef96",
+        "direction": "outgoing",
+        "index": 47,
+        "result_id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.484+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-e-a3c70621c1",
+        "verb": "put"
+      },
+      {
+        "id": "2043b9aa-812f-4d5c-a594-3d9b8fcf68b9",
+        "direction": "outgoing",
+        "index": 48,
+        "result_id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.485+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_id=ss-a-a3c70621c1",
+        "verb": "get"
+      },
+      {
+        "id": "668fe03f-8ccf-4076-b5e0-e9e2d6871ce3",
+        "direction": "outgoing",
+        "index": 49,
+        "result_id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.486+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_id=ss-a-a3c70621c1%2Css-b-a3c70621c1",
+        "verb": "get"
+      },
+      {
+        "id": "abab41d5-b77a-4310-9dff-53e9a5d6ab03",
+        "direction": "outgoing",
+        "index": 50,
+        "result_id": "06fe327a-525f-4fd3-90b7-57e7c84285f7",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.487+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_id=SS-A-A3C70621C1",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-supported_search-ss_01_id",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.480+00:00"
+  },
+  {
+    "id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+    "created_at": "2026-12-04T03:48:28.658+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Token search ○ (in scope) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"[parameter]=[system]|[code]: the value of [code] matches a Coding.code or Identifier.value, and the value of [system] matches the system property of the Identifier or Coding\" (https://hl7.org/fhir/R4/search.html#token).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "9a274589-042b-4093-a1fe-6d025fc40c35",
+        "direction": "outgoing",
+        "index": 51,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.659+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-a-054f673c10",
+        "verb": "put"
+      },
+      {
+        "id": "ac5d4bcf-cb5e-4e8d-a4ef-2a0b5326dbd0",
+        "direction": "outgoing",
+        "index": 52,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.660+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-b-054f673c10",
+        "verb": "put"
+      },
+      {
+        "id": "e7ba72ee-202b-4d43-8483-7363730b7b2b",
+        "direction": "outgoing",
+        "index": 53,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.661+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-c-054f673c10",
+        "verb": "put"
+      },
+      {
+        "id": "d33db23c-61cf-4617-a051-868afb65f8c6",
+        "direction": "outgoing",
+        "index": 54,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.662+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-d-054f673c10",
+        "verb": "put"
+      },
+      {
+        "id": "c27ce1f2-b7f5-46fb-81f6-995df0be388f",
+        "direction": "outgoing",
+        "index": 55,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.663+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-e-054f673c10",
+        "verb": "put"
+      },
+      {
+        "id": "3311078d-3cb7-4832-a218-f57420e61125",
+        "direction": "outgoing",
+        "index": 56,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.664+00:00",
+        "url": "http://127.0.0.1:58080/Patient?identifier=urn%3Ahfs-inferno-kit%3Amrn%7Ca-054f673c10",
+        "verb": "get"
+      },
+      {
+        "id": "e6190722-2e58-4af7-a7c6-5a8a79dc4190",
+        "direction": "outgoing",
+        "index": 57,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.665+00:00",
+        "url": "http://127.0.0.1:58080/Patient?identifier=a-054f673c10",
+        "verb": "get"
+      },
+      {
+        "id": "be1aabea-06f1-4175-aaf7-7c8597ef0c9c",
+        "direction": "outgoing",
+        "index": 58,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.665+00:00",
+        "url": "http://127.0.0.1:58080/Patient?identifier=%7Ce-054f673c10",
+        "verb": "get"
+      },
+      {
+        "id": "9dc8a268-a1da-4eb4-8df1-ebdaab80b5bd",
+        "direction": "outgoing",
+        "index": 59,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.666+00:00",
+        "url": "http://127.0.0.1:58080/Patient?identifier=%7Ca-054f673c10",
+        "verb": "get"
+      },
+      {
+        "id": "bac1064c-09ed-490c-b6e9-dec9e9fb9366",
+        "direction": "outgoing",
+        "index": 60,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.667+00:00",
+        "url": "http://127.0.0.1:58080/Patient?identifier=urn%3Ahfs-inferno-kit%3Amrn%7Ce-054f673c10",
+        "verb": "get"
+      },
+      {
+        "id": "97299ee0-dd1d-4d04-8b3a-d3b760e199ea",
+        "direction": "outgoing",
+        "index": 61,
+        "result_id": "f48c6651-9a6f-40fc-93a1-bd720a14fba5",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.667+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C054f673c10&identifier=urn%3Ahfs-inferno-kit%3Amrn%7C",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-supported_search-ss_02_identifier",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.658+00:00"
+  },
+  {
+    "id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+    "created_at": "2026-12-04T03:48:28.892+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Date search ○ (in scope) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"eq: the range of the search value fully contains the range of the target value\" (https://hl7.org/fhir/R4/search.html#prefix).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "4df732d1-3467-4eb4-9fbd-6fde5f13e5f1",
+        "direction": "outgoing",
+        "index": 62,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.893+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-a-abadc4fe40",
+        "verb": "put"
+      },
+      {
+        "id": "b3a13e96-8130-40b1-91f0-773591a767d6",
+        "direction": "outgoing",
+        "index": 63,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.894+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-b-abadc4fe40",
+        "verb": "put"
+      },
+      {
+        "id": "459692b3-e527-49ac-866d-19e3cd9daeb6",
+        "direction": "outgoing",
+        "index": 64,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.895+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-c-abadc4fe40",
+        "verb": "put"
+      },
+      {
+        "id": "d4dae04b-e39b-4fee-ad83-0b8926ec2b6c",
+        "direction": "outgoing",
+        "index": 65,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.898+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-d-abadc4fe40",
+        "verb": "put"
+      },
+      {
+        "id": "e4b9fe66-f1fd-4fe5-b9f4-a5f052b2f2c9",
+        "direction": "outgoing",
+        "index": 66,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:28.900+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-e-abadc4fe40",
+        "verb": "put"
+      },
+      {
+        "id": "5821c5a7-0bbe-4d63-ad06-b9a7fa78d911",
+        "direction": "outgoing",
+        "index": 67,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.901+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=1985",
+        "verb": "get"
+      },
+      {
+        "id": "9025fb56-0687-45be-8e8a-c5abf61dc4d8",
+        "direction": "outgoing",
+        "index": 68,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.902+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=eq2000",
+        "verb": "get"
+      },
+      {
+        "id": "969768db-e35e-46b5-b7f0-735b0c96c4ae",
+        "direction": "outgoing",
+        "index": 69,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.902+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=2000-02",
+        "verb": "get"
+      },
+      {
+        "id": "e89b6245-4ba9-4c2a-93b1-acec0266a645",
+        "direction": "outgoing",
+        "index": 70,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.903+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=ne1985-06-20",
+        "verb": "get"
+      },
+      {
+        "id": "bba5f65d-896a-494c-81ef-1d99cd3cd35f",
+        "direction": "outgoing",
+        "index": 71,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.904+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=gt2000-02-29",
+        "verb": "get"
+      },
+      {
+        "id": "11e0d697-9bf8-40cc-b0c2-1bc606bd44d8",
+        "direction": "outgoing",
+        "index": 72,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.905+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=lt1985-06-20",
+        "verb": "get"
+      },
+      {
+        "id": "930f8fba-6737-4bc2-8fb1-361a7b161c27",
+        "direction": "outgoing",
+        "index": 73,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.905+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=ge2000-02-29",
+        "verb": "get"
+      },
+      {
+        "id": "fad87f9f-911a-4788-8518-75714e2f7ecf",
+        "direction": "outgoing",
+        "index": 74,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.906+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=le1985-06-20",
+        "verb": "get"
+      },
+      {
+        "id": "9256e133-f3ae-4145-8947-1adb8908687e",
+        "direction": "outgoing",
+        "index": 75,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.907+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=sa2000-01-01",
+        "verb": "get"
+      },
+      {
+        "id": "5087ce39-491c-42ab-b1e4-0e87f30dfe55",
+        "direction": "outgoing",
+        "index": 76,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.908+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=eb1960-01-16",
+        "verb": "get"
+      },
+      {
+        "id": "ccd97bd9-f91d-42cc-ac19-43e6d452cdc0",
+        "direction": "outgoing",
+        "index": 77,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.908+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=ge1960&birthdate=lt2000",
+        "verb": "get"
+      },
+      {
+        "id": "be18aaea-b9fb-439a-8897-7bb3b07a5d30",
+        "direction": "outgoing",
+        "index": 78,
+        "result_id": "dfd4da18-d40f-405b-b135-35ce68e4cefa",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:28.909+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cabadc4fe40&birthdate=1985%2C1945",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-supported_search-ss_03_date_prefixes",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:28.892+00:00"
+  },
+  {
+    "id": "b5f77067-936d-4973-b073-5daad5e17791",
+    "created_at": "2026-12-04T03:48:29.081+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Date search ○, including _lastUpdated (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"The search parameter _lastUpdated can be used to select resources based on the last time they were changed\" (https://hl7.org/fhir/R4/search.html#lastUpdated).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "7a567e92-7398-4ab9-aaea-fd82dba9a880",
+        "direction": "outgoing",
+        "index": 79,
+        "result_id": "b5f77067-936d-4973-b073-5daad5e17791",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.082+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-a-c4dc282ddb",
+        "verb": "put"
+      },
+      {
+        "id": "e481c990-c3a8-4834-8095-d2dcbe191cb3",
+        "direction": "outgoing",
+        "index": 80,
+        "result_id": "b5f77067-936d-4973-b073-5daad5e17791",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.083+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-b-c4dc282ddb",
+        "verb": "put"
+      },
+      {
+        "id": "4ed96fa2-e176-44df-8e5a-c70fabe9d40b",
+        "direction": "outgoing",
+        "index": 81,
+        "result_id": "b5f77067-936d-4973-b073-5daad5e17791",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.085+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-c-c4dc282ddb",
+        "verb": "put"
+      },
+      {
+        "id": "135ccd15-2f7b-45a4-8c36-5a0d539711dd",
+        "direction": "outgoing",
+        "index": 82,
+        "result_id": "b5f77067-936d-4973-b073-5daad5e17791",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.086+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-d-c4dc282ddb",
+        "verb": "put"
+      },
+      {
+        "id": "6109ab44-1cb1-472a-a17a-9c57b9e46c30",
+        "direction": "outgoing",
+        "index": 83,
+        "result_id": "b5f77067-936d-4973-b073-5daad5e17791",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.087+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-e-c4dc282ddb",
+        "verb": "put"
+      },
+      {
+        "id": "3b59ca43-8b9d-4902-95fe-c14d211c917d",
+        "direction": "outgoing",
+        "index": 84,
+        "result_id": "b5f77067-936d-4973-b073-5daad5e17791",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.089+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_lastUpdated=ge2026-12-04T03%3A48%3A28.916Z&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cc4dc282ddb",
+        "verb": "get"
+      },
+      {
+        "id": "171976d8-86bf-4d3b-87f1-fff5a5886b78",
+        "direction": "outgoing",
+        "index": 85,
+        "result_id": "b5f77067-936d-4973-b073-5daad5e17791",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.090+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_lastUpdated=lt2026-12-04T03%3A48%3A28.916Z&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cc4dc282ddb",
+        "verb": "get"
+      },
+      {
+        "id": "6d4a2573-ab90-4b83-bb13-c95d16ece4ae",
+        "direction": "outgoing",
+        "index": 86,
+        "result_id": "b5f77067-936d-4973-b073-5daad5e17791",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.091+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_lastUpdated=gt2000-01-01&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cc4dc282ddb",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-supported_search-ss_04_last_updated",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.081+00:00"
+  },
+  {
+    "id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+    "created_at": "2026-12-04T03:48:29.244+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: URI search ○ (in scope: _profile and _source) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"By default, matches are precise (e.g. case, accent, and escape) sensitive, and the entire URI must match.\" (https://hl7.org/fhir/R4/search.html#uri).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "a7ecbac8-40db-4855-83df-f5ed97b3b174",
+        "direction": "outgoing",
+        "index": 87,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.244+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-a-fda4d18f53",
+        "verb": "put"
+      },
+      {
+        "id": "9064602b-45e1-43fe-a4bc-4557a99fbea0",
+        "direction": "outgoing",
+        "index": 88,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.246+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-b-fda4d18f53",
+        "verb": "put"
+      },
+      {
+        "id": "2f210363-02bc-45e5-a102-3d7b522b2cb9",
+        "direction": "outgoing",
+        "index": 89,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.247+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-c-fda4d18f53",
+        "verb": "put"
+      },
+      {
+        "id": "9dd64b68-a0b7-43cd-8003-c9b80e4ac855",
+        "direction": "outgoing",
+        "index": 90,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.248+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-d-fda4d18f53",
+        "verb": "put"
+      },
+      {
+        "id": "94348513-cae3-4e94-8016-41bba4386660",
+        "direction": "outgoing",
+        "index": 91,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.249+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-e-fda4d18f53",
+        "verb": "put"
+      },
+      {
+        "id": "16573ae7-8723-47b7-8a3a-f176f36060d1",
+        "direction": "outgoing",
+        "index": 92,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.250+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_profile=http%3A%2F%2Fexample.org%2Fhfs-inferno-kit%2Ffda4d18f53%2Fprofile",
+        "verb": "get"
+      },
+      {
+        "id": "1af64e75-5304-400a-a0b4-6b622d769bce",
+        "direction": "outgoing",
+        "index": 93,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.251+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_source=urn%3Ahfs-inferno-kit%3Afda4d18f53%3Asource",
+        "verb": "get"
+      },
+      {
+        "id": "1f256fc8-b5f3-4a2a-90c4-d8e1750f9a39",
+        "direction": "outgoing",
+        "index": 94,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.252+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_profile=http%3A%2F%2Fexample.org%2Fhfs-inferno-kit%2Ffda4d18f53%2F",
+        "verb": "get"
+      },
+      {
+        "id": "79f38fbf-d8fb-4e90-86c6-1cd0301527a8",
+        "direction": "outgoing",
+        "index": 95,
+        "result_id": "a59a1fcb-751a-4196-b53d-db028b2cf601",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.253+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_profile=HTTP%3A%2F%2FEXAMPLE.ORG%2FHFS-INFERNO-KIT%2FFDA4D18F53%2FPROFILE",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-supported_search-ss_05_uri",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.244+00:00"
+  },
+  {
+    "id": "1ac50d3d-a0f1-45d0-9421-d2219539443d",
+    "created_at": "2026-12-04T03:48:29.358+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Offset pagination; single- and multi-field sorting ✗: _sort is accepted only when it equals the native order (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers can choose how to sort the return results, though they SHOULD honor the _sort parameter.\" (https://hl7.org/fhir/R4/search.html#conformance).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "8d6f95d5-9746-4b2f-a337-b5e192549a40",
+        "direction": "outgoing",
+        "index": 96,
+        "result_id": "1ac50d3d-a0f1-45d0-9421-d2219539443d",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.359+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-a-c037c8a63f",
+        "verb": "put"
+      },
+      {
+        "id": "1a5a1dd0-e6c0-450d-b825-9a4f4c5450ef",
+        "direction": "outgoing",
+        "index": 97,
+        "result_id": "1ac50d3d-a0f1-45d0-9421-d2219539443d",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.360+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-b-c037c8a63f",
+        "verb": "put"
+      },
+      {
+        "id": "3bd49c67-e981-4e4e-bef0-7e7afe9f5fc1",
+        "direction": "outgoing",
+        "index": 98,
+        "result_id": "1ac50d3d-a0f1-45d0-9421-d2219539443d",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.361+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-c-c037c8a63f",
+        "verb": "put"
+      },
+      {
+        "id": "79fc3f44-8d7a-49e0-995a-ea5f46062883",
+        "direction": "outgoing",
+        "index": 99,
+        "result_id": "1ac50d3d-a0f1-45d0-9421-d2219539443d",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.362+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-d-c037c8a63f",
+        "verb": "put"
+      },
+      {
+        "id": "0071484f-fd19-4eab-bb33-43d89b36ca69",
+        "direction": "outgoing",
+        "index": 100,
+        "result_id": "1ac50d3d-a0f1-45d0-9421-d2219539443d",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.363+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-e-c037c8a63f",
+        "verb": "put"
+      },
+      {
+        "id": "63ce66a9-75c5-4b8f-a94f-c24469c2faf8",
+        "direction": "outgoing",
+        "index": 101,
+        "result_id": "1ac50d3d-a0f1-45d0-9421-d2219539443d",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.364+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_sort=-_lastUpdated&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cc037c8a63f",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-supported_search-ss_06_native_sort",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.358+00:00"
+  },
+  {
+    "id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+    "created_at": "2026-12-04T03:48:29.509+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Cursor (keyset) pagination ○ (in scope) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers SHOULD support paging for the results of a search or history interaction, and if they do, they SHALL conform to this method\" (https://hl7.org/fhir/R4/http.html#paging).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "5d878fcf-fcf0-490d-9382-b966e7d78b8f",
+        "direction": "outgoing",
+        "index": 102,
+        "result_id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.510+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-a-a7e947ce50",
+        "verb": "put"
+      },
+      {
+        "id": "78bc94b1-6966-4f0f-8d55-5847bcc309c8",
+        "direction": "outgoing",
+        "index": 103,
+        "result_id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.511+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-b-a7e947ce50",
+        "verb": "put"
+      },
+      {
+        "id": "db96f6ab-f69c-47fa-8e92-f703574fa2e3",
+        "direction": "outgoing",
+        "index": 104,
+        "result_id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.512+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-c-a7e947ce50",
+        "verb": "put"
+      },
+      {
+        "id": "95ab0f08-85fb-4e78-82f8-3128f9b6aed3",
+        "direction": "outgoing",
+        "index": 105,
+        "result_id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.513+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-d-a7e947ce50",
+        "verb": "put"
+      },
+      {
+        "id": "9fee9def-5af8-47ce-b6f0-4aede80acddb",
+        "direction": "outgoing",
+        "index": 106,
+        "result_id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.514+00:00",
+        "url": "http://127.0.0.1:58080/Patient/ss-e-a7e947ce50",
+        "verb": "put"
+      },
+      {
+        "id": "d71ccf9d-e904-43d1-8d90-34c0b119df43",
+        "direction": "outgoing",
+        "index": 107,
+        "result_id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.515+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_count=2&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Ca7e947ce50",
+        "verb": "get"
+      },
+      {
+        "id": "f0a64f18-aa97-4d4e-986a-8ca315ffdabb",
+        "direction": "outgoing",
+        "index": 108,
+        "result_id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.515+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_count=2&_cursor=eyJ2ZXJzaW9uIjoxLCJzb3J0X3ZhbHVlcyI6WyIyMDI2LTEyLTA0VDAzOjQ4OjI5LjQ0M1oiLG51bGxdLCJyZXNvdXJjZV9pZCI6InNzLWQtYTdlOTQ3Y2U1MCIsImRpcmVjdGlvbiI6Ik5leHQifQ&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Ca7e947ce50",
+        "verb": "get"
+      },
+      {
+        "id": "33181909-c333-4d54-a893-ca1885964e30",
+        "direction": "outgoing",
+        "index": 109,
+        "result_id": "e04032dd-bafd-4e38-992b-d96b0b752446",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.516+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_count=2&_cursor=eyJ2ZXJzaW9uIjoxLCJzb3J0X3ZhbHVlcyI6WyIyMDI2LTEyLTA0VDAzOjQ4OjI5LjM4M1oiLG51bGxdLCJyZXNvdXJjZV9pZCI6InNzLWItYTdlOTQ3Y2U1MCIsImRpcmVjdGlvbiI6Ik5leHQifQ&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Ca7e947ce50",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-supported_search-ss_07_paging",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.509+00:00"
+  },
+  {
+    "id": "393e8c87-bea4-4dbc-a37c-9eeef6ff07fd",
+    "created_at": "2026-12-04T03:48:29.758+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "label": "FHIR server base URL",
+        "description": "The HFS base URL, for example http://127.0.0.1:58080",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [],
+    "result": "pass",
+    "test_group_id": "hfs_cassandra-declared_rejections",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.758+00:00"
+  },
+  {
+    "id": "6a65e898-9bdf-4ac9-998d-aa8c49627550",
+    "created_at": "2026-12-04T03:48:29.527+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: String, reference, number, quantity, composite search ✗ (rejected with 400) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers are not required to implement any of the standard search parameters (except for the _id parameter described above).\" (https://hl7.org/fhir/R4/search.html#standard).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "5d5271de-ab5a-4328-87d7-9239e6399f5f",
+        "direction": "outgoing",
+        "index": 110,
+        "result_id": "6a65e898-9bdf-4ac9-998d-aa8c49627550",
+        "status": 400,
+        "timestamp": "2026-12-04T03:48:29.527+00:00",
+        "url": "http://127.0.0.1:58080/Patient?name=smith",
+        "verb": "get"
+      },
+      {
+        "id": "98341859-57ef-4ddd-8c7d-4ebf2ef70495",
+        "direction": "outgoing",
+        "index": 111,
+        "result_id": "6a65e898-9bdf-4ac9-998d-aa8c49627550",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.528+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_01_string",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.527+00:00"
+  },
+  {
+    "id": "8533ef0a-6f82-4ec1-9514-da25bd06776a",
+    "created_at": "2026-12-04T03:48:29.539+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: String, reference, number, quantity, composite search ✗ (rejected with 400) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers are not required to implement any of the standard search parameters (except for the _id parameter described above).\" (https://hl7.org/fhir/R4/search.html#standard).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "d1dfd05c-518c-4774-a8e8-1fab44545c20",
+        "direction": "outgoing",
+        "index": 112,
+        "result_id": "8533ef0a-6f82-4ec1-9514-da25bd06776a",
+        "status": 400,
+        "timestamp": "2026-12-04T03:48:29.540+00:00",
+        "url": "http://127.0.0.1:58080/Observation?subject=Patient%2F1",
+        "verb": "get"
+      },
+      {
+        "id": "85e2d450-4bd2-4dcf-9a97-2ef2a99c8e52",
+        "direction": "outgoing",
+        "index": 113,
+        "result_id": "8533ef0a-6f82-4ec1-9514-da25bd06776a",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.543+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_02_reference",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.539+00:00"
+  },
+  {
+    "id": "cb7bd9e7-e822-4424-9c13-f7363d12f183",
+    "created_at": "2026-12-04T03:48:29.554+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: :exact modifier: not implementable, 400 on any type (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Server SHALL reject any search request that contains is suffixed by a modifier that the server does not support for that parameter.\" (https://hl7.org/fhir/R4/search.html#modifiers).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "05c9a499-9d00-4058-b9c9-1742079b3700",
+        "direction": "outgoing",
+        "index": 114,
+        "result_id": "cb7bd9e7-e822-4424-9c13-f7363d12f183",
+        "status": 400,
+        "timestamp": "2026-12-04T03:48:29.555+00:00",
+        "url": "http://127.0.0.1:58080/Patient?gender%3Aexact=female",
+        "verb": "get"
+      },
+      {
+        "id": "031c3bee-2c14-4d3a-b982-6f0270631ea4",
+        "direction": "outgoing",
+        "index": 115,
+        "result_id": "cb7bd9e7-e822-4424-9c13-f7363d12f183",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.556+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_03_exact",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.554+00:00"
+  },
+  {
+    "id": "96680a09-c75a-41d7-9e8e-1354899313bd",
+    "created_at": "2026-12-04T03:48:29.575+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Offset pagination; single- and multi-field sorting ✗ (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers can choose how to sort the return results, though they SHOULD honor the _sort parameter.\" (https://hl7.org/fhir/R4/search.html#conformance).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "e568137f-47b8-4940-a670-2e0ce8cfd005",
+        "direction": "outgoing",
+        "index": 116,
+        "result_id": "96680a09-c75a-41d7-9e8e-1354899313bd",
+        "status": 400,
+        "timestamp": "2026-12-04T03:48:29.576+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_sort=birthdate",
+        "verb": "get"
+      },
+      {
+        "id": "e5a2a276-0982-420f-931d-e47a6684eab8",
+        "direction": "outgoing",
+        "index": 117,
+        "result_id": "96680a09-c75a-41d7-9e8e-1354899313bd",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.576+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_04_sort",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.575+00:00"
+  },
+  {
+    "id": "4756cba0-29c5-436f-84c8-73bd0711f476",
+    "created_at": "2026-12-04T03:48:29.591+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Offset pagination; single- and multi-field sorting ✗ (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers SHOULD support paging for the results of a search or history interaction, and if they do, they SHALL conform to this method\" (https://hl7.org/fhir/R4/http.html#paging).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "8de71653-608c-47c0-b711-6eaa1666b10c",
+        "direction": "outgoing",
+        "index": 118,
+        "result_id": "4756cba0-29c5-436f-84c8-73bd0711f476",
+        "status": 400,
+        "timestamp": "2026-12-04T03:48:29.592+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_offset=20",
+        "verb": "get"
+      },
+      {
+        "id": "aeb9dc3b-eed6-4f8a-9135-a9d33ff90834",
+        "direction": "outgoing",
+        "index": 119,
+        "result_id": "4756cba0-29c5-436f-84c8-73bd0711f476",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.593+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_05_offset",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.591+00:00"
+  },
+  {
+    "id": "5cd53c08-63af-4e2d-8680-76d199e7bba7",
+    "created_at": "2026-12-04T03:48:29.641+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: _text, _content, _filter, chaining, _has, _include, _revinclude ✗ (a chain fails at the hop that needs a reference parameter, 400) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers can choose when and where to implement parameter chaining\" (https://hl7.org/fhir/R4/search.html#conformance).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "dfbbadbe-c8f0-4f10-9f6d-221aa9afe1e5",
+        "direction": "outgoing",
+        "index": 120,
+        "result_id": "5cd53c08-63af-4e2d-8680-76d199e7bba7",
+        "status": 201,
+        "timestamp": "2026-12-04T03:48:29.642+00:00",
+        "url": "http://127.0.0.1:58080/Patient/chain-35ad1167d1",
+        "verb": "put"
+      },
+      {
+        "id": "7eea4e09-9f30-400e-9734-76c5e2032150",
+        "direction": "outgoing",
+        "index": 121,
+        "result_id": "5cd53c08-63af-4e2d-8680-76d199e7bba7",
+        "status": 400,
+        "timestamp": "2026-12-04T03:48:29.643+00:00",
+        "url": "http://127.0.0.1:58080/Observation?subject%3APatient.identifier=urn%3Ahfs-inferno-kit%3Achain%7Cchain-35ad1167d1",
+        "verb": "get"
+      },
+      {
+        "id": "ff2d44e0-285a-4b17-bb1d-03162818d8e1",
+        "direction": "outgoing",
+        "index": 122,
+        "result_id": "5cd53c08-63af-4e2d-8680-76d199e7bba7",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.645+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_06_chain",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.641+00:00"
+  },
+  {
+    "id": "7052e88b-5bc5-41d8-ab19-f640be384279",
+    "created_at": "2026-12-04T03:48:29.657+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: _has ◐: through the shared resolver, when its terminal parameter is token, date or URI; one whose terminal we do not serve is 400 (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers are not required to implement any of the standard search parameters (except for the _id parameter described above).\" (https://hl7.org/fhir/R4/search.html#standard).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "6a4ac56b-a738-4eba-aecd-781f3e18339e",
+        "direction": "outgoing",
+        "index": 123,
+        "result_id": "7052e88b-5bc5-41d8-ab19-f640be384279",
+        "status": 400,
+        "timestamp": "2026-12-04T03:48:29.658+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_has%3AObservation%3Apatient%3Avalue-quantity=gt5",
+        "verb": "get"
+      },
+      {
+        "id": "582907bc-3d9c-4530-a39c-99305668cdb5",
+        "direction": "outgoing",
+        "index": 124,
+        "result_id": "7052e88b-5bc5-41d8-ab19-f640be384279",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.659+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_07_has_unserved",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.657+00:00"
+  },
+  {
+    "id": "38583d1a-5b12-4bc1-9952-121b59e272dd",
+    "created_at": "2026-12-04T03:48:29.671+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: _text, _content, _filter, chaining, _has, _include, _revinclude ✗ (_include 501) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers can choose when and where to implement parameter chaining, and when and where they support the _include parameter.\" (https://hl7.org/fhir/R4/search.html#conformance).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "761e8b5d-9bb2-46a9-a150-578b3b5c50d7",
+        "direction": "outgoing",
+        "index": 125,
+        "result_id": "38583d1a-5b12-4bc1-9952-121b59e272dd",
+        "status": 501,
+        "timestamp": "2026-12-04T03:48:29.672+00:00",
+        "url": "http://127.0.0.1:58080/Observation?_include=Observation%3Apatient",
+        "verb": "get"
+      },
+      {
+        "id": "35574a65-eba4-40cc-ba14-796efca4a58c",
+        "direction": "outgoing",
+        "index": 126,
+        "result_id": "38583d1a-5b12-4bc1-9952-121b59e272dd",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.673+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_08_include",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.671+00:00"
+  },
+  {
+    "id": "6da8e229-52b2-49d9-9923-a4c49cc9a770",
+    "created_at": "2026-12-04T03:48:29.687+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: _text, _content, _filter, chaining, _has, _include, _revinclude ✗ (_revinclude 501) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers can choose when and where to implement parameter chaining, and when and where they support the _include parameter.\" (https://hl7.org/fhir/R4/search.html#conformance).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "e00953be-abb6-48e9-895b-ca9822eab9c0",
+        "direction": "outgoing",
+        "index": 127,
+        "result_id": "6da8e229-52b2-49d9-9923-a4c49cc9a770",
+        "status": 501,
+        "timestamp": "2026-12-04T03:48:29.687+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_revinclude=Provenance%3Atarget",
+        "verb": "get"
+      },
+      {
+        "id": "be9ebb7a-da33-4349-a702-659a3fd35151",
+        "direction": "outgoing",
+        "index": 128,
+        "result_id": "6da8e229-52b2-49d9-9923-a4c49cc9a770",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.688+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_09_revinclude",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.687+00:00"
+  },
+  {
+    "id": "7cb3b7e7-9b73-4755-a81d-453a4d4e7d19",
+    "created_at": "2026-12-04T03:48:29.710+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: _text, _content, _filter, ... ✗ (_text and _content are 501 by name) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers are not required to implement any of the standard search parameters (except for the _id parameter described above).\" (https://hl7.org/fhir/R4/search.html#standard).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "06ad0e8d-2028-4ff2-afb0-7972a45b1a66",
+        "direction": "outgoing",
+        "index": 129,
+        "result_id": "7cb3b7e7-9b73-4755-a81d-453a4d4e7d19",
+        "status": 501,
+        "timestamp": "2026-12-04T03:48:29.711+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_text=fever",
+        "verb": "get"
+      },
+      {
+        "id": "cce226bd-7d72-45f4-b082-62e15b7d2e4c",
+        "direction": "outgoing",
+        "index": 130,
+        "result_id": "7cb3b7e7-9b73-4755-a81d-453a4d4e7d19",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.712+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_10_text",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.710+00:00"
+  },
+  {
+    "id": "9a8d83bf-022f-4492-96cd-0136b7491371",
+    "created_at": "2026-12-04T03:48:29.726+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: _text, _content, _filter, ... ✗ (_text and _content are 501 by name) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers are not required to implement any of the standard search parameters (except for the _id parameter described above).\" (https://hl7.org/fhir/R4/search.html#standard).",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "afbbd4e4-d986-4139-a84c-beb804859028",
+        "direction": "outgoing",
+        "index": 131,
+        "result_id": "9a8d83bf-022f-4492-96cd-0136b7491371",
+        "status": 501,
+        "timestamp": "2026-12-04T03:48:29.727+00:00",
+        "url": "http://127.0.0.1:58080/Patient?_content=fever",
+        "verb": "get"
+      },
+      {
+        "id": "cb2366bc-cd0a-48ae-b652-fdb47f8b46d8",
+        "direction": "outgoing",
+        "index": 132,
+        "result_id": "9a8d83bf-022f-4492-96cd-0136b7491371",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.728+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_11_content",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.726+00:00"
+  },
+  {
+    "id": "c6b6c524-50b2-4068-b06f-81dfe1eef03e",
+    "created_at": "2026-12-04T03:48:29.749+00:00",
+    "inputs": [
+      {
+        "name": "url",
+        "value": "http://127.0.0.1:58080",
+        "type": "text"
+      }
+    ],
+    "messages": [
+      {
+        "message": "Rejection-table row: Transaction bundles, conditional operations, conditional patch ✗ (coverage.md section 6: 501, AtomicityUnsupported, before any entry is applied) (docs/Cassandra/cassandra-discussion.md, \"Scope: the Cassandra column of the capability matrix\"). Spec: \"Servers that don't support the batches or transactions SHOULD return an HTTP 400 error and MAY include an OperationOutcome.\" (https://hl7.org/fhir/R4/http.html#transaction).",
+        "type": "info"
+      },
+      {
+        "message": "HFS answers 501, not the 400 this SHOULD names: a documented departure (coverage.md section 6; docs/Cassandra/demo/demo.py, \"transaction bundle\").",
+        "type": "info"
+      }
+    ],
+    "optional": false,
+    "outputs": [],
+    "requests": [
+      {
+        "id": "08f4466f-b432-437a-9e33-cae07ac97899",
+        "direction": "outgoing",
+        "index": 133,
+        "result_id": "c6b6c524-50b2-4068-b06f-81dfe1eef03e",
+        "status": 501,
+        "timestamp": "2026-12-04T03:48:29.750+00:00",
+        "url": "http://127.0.0.1:58080/",
+        "verb": "post"
+      },
+      {
+        "id": "b78a3112-4fdc-4efb-bbe7-10ec43409e7f",
+        "direction": "outgoing",
+        "index": 134,
+        "result_id": "c6b6c524-50b2-4068-b06f-81dfe1eef03e",
+        "status": 404,
+        "timestamp": "2026-12-04T03:48:29.752+00:00",
+        "url": "http://127.0.0.1:58080/Patient/in-transaction-a25a411266",
+        "verb": "get"
+      },
+      {
+        "id": "e7b61414-9429-4b72-8619-d4ea6e76e538",
+        "direction": "outgoing",
+        "index": 135,
+        "result_id": "c6b6c524-50b2-4068-b06f-81dfe1eef03e",
+        "status": 200,
+        "timestamp": "2026-12-04T03:48:29.754+00:00",
+        "url": "http://127.0.0.1:58080/metadata",
+        "verb": "get"
+      }
+    ],
+    "result": "pass",
+    "test_id": "hfs_cassandra-declared_rejections-dr_12_transaction",
+    "test_run_id": "3dcc9f45-b395-4b6e-becd-6b98c1897af8",
+    "test_session_id": "19fl38isF4X",
+    "updated_at": "2026-12-04T03:48:29.749+00:00"
+  }
+]

@@ -5,12 +5,13 @@ test, group and suite, with each test's citation (spec sentences, design row, an
 
 | File | Server | Tests passed | Run |
 | --- | --- | --- | --- |
-| `cassandra.json` | `hfs` on the Cassandra backend, one Cassandra 5.0.9 node (`docker/cassandra/docker-compose.yml`, schema from `docs/Cassandra/schema/`) | 43 of 43 | 2026-12-04 04:45 UTC |
-| `postgres.json` | `hfs` on the PostgreSQL backend (`docker/postgres/docker-compose.yml`, memory limit lowered to 1 GiB for the Mac's Docker budget) | 25 of 43 | 2026-12-04 04:45 UTC |
+| `cassandra.json` | `hfs` on the Cassandra backend, one Cassandra 5.0.9 node (`docker/cassandra/docker-compose.yml`, schema from `docs/Cassandra/schema/`) | 43 of 43 | 2026-12-04 15:53 UTC |
+| `postgres.json` | `hfs` on the PostgreSQL backend (`docker/postgres/docker-compose.yml`, memory limit lowered to 1 GiB for the Mac's Docker budget) | 25 of 43 | 2026-12-04 15:53 UTC |
 
 Both ran against the same `hfs` binary, `cargo build --release -p helios-hfs --features cassandra,postgres` at
 `3681a42c8`, whose `crates/persistence/src/backends/cassandra`, `crates/rest` and `crates/hfs/src` are those of
-`69cb6b312`, with FHIR R4, on an Apple-silicon Mac under OrbStack, with Inferno Core 1.4.4.
+`69cb6b312`, with FHIR R4, on an Apple-silicon Mac under OrbStack, with Inferno Core 1.4.4. The kit is the one at
+`c8d5ca462`; re-record both files whenever a test or its citation changes.
 
 On PostgreSQL, groups 2 and 3 pass (17 of 17), which checks the kit. Groups 1 and 4 fail where PostgreSQL's
 capability set differs from Cassandra's, by design (roadmap Step 8, "Inferno test kit"): 7 of 14 and 11 of 12.

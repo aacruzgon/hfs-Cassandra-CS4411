@@ -66,7 +66,8 @@ def main():
     ap.add_argument("--partition", type=float, default=45, help="seconds nodes 2 and 3 stay off the network")
     ap.add_argument("--after", type=float, default=15)
     ap.add_argument("--count-reads", type=int, default=40)
-    ap.add_argument("--skip-trigger", action="store_true")
+    ap.add_argument("--skip-trigger", action="store_true", help="part A only")
+    ap.add_argument("--skip-partition", action="store_true", help="part B (section 7's trigger) only")
     a = ap.parse_args()
 
     r = ftlib.Report("row 12", "Partition, RF 3, and the sub-quorum count trigger", a.out, EXPECTED)
@@ -275,10 +276,11 @@ def main():
 
     def body():
         ftlib.preflight(r, c, h)
-        try:
-            part_a()
-        finally:
-            c.heal_all()
+        if not a.skip_partition:
+            try:
+                part_a()
+            finally:
+                c.heal_all()
         if not a.skip_trigger:
             try:
                 part_b()

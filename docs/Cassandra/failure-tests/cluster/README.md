@@ -68,7 +68,7 @@ $ft/start-hfs.sh stop
 $ft/cluster.sh down                                          # down -v of hfs-ft-cluster only
 ```
 
-Pass row names to run some of them: `run-all.sh OUT 4 12`. Each row script also runs alone (`--help`). A row that stops in the middle can leave a node down, paused or off the network; `run-all.sh --heal` brings every node back.
+Pass row names to run some of them: `run-all.sh OUT 4 12`. Each row script also runs alone (`--help`); `row12_partition.py --skip-partition` runs only section 7's trigger. A row that stops in the middle can leave a node down, paused or off the network; `run-all.sh --heal` brings every node back.
 
 Two rows change a table option for a while and set it back: row 9 changes `gc_grace_seconds` on `resources`, and row 12 changes `read_repair` on `resources_by_type`. Run them only on a cluster made for tests.
 

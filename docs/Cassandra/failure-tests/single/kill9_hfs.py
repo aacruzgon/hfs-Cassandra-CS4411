@@ -70,6 +70,8 @@ def one_kill(cfg, res, rand, n):
     res.measure(f"kill{n}_acknowledged", len(acked))
     res.measure(f"kill{n}_in_flight", len(inflight))
     res.measure(f"kill{n}_in_flight_statuses", sorted({op.status for op in inflight}))
+    # With no write acknowledged (every first PUT failed), the checks below would hold for an empty tenant.
+    res.check(f"kill{n}: writes were acknowledged before the kill", acked, f"{len(acked)} acknowledged")
     ids = sorted({op.id for op in ops})
 
     # Before any sweep: what the in-flight writes left. An applied CAS is readable at once; its version

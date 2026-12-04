@@ -113,14 +113,18 @@ def main():
     restore = {}
 
     def part_a():
-        ids = []
+        ids, created = [], {}
         for k in range(a.resources):
             rid = f"ft12-{k}"
             resp = h.put(ten, rid, f"{rid}-g1", phase="setup")
-            if resp.status != 201:
-                raise ftlib.NotReady(f"create {rid} answered {resp.status}")
+            if resp.status != 201 or not resp.version:
+                raise ftlib.NotReady(f"create {rid} answered {resp.status}, version {resp.version}")
             ids.append(rid)
+            created[rid] = resp.version
         load = ftlib.UpdateLoad(r, h, ten, ids, writers=a.writers, searchers=1, pause_s=0.2)
+        # The setup create is an acknowledged write too: reconciliation checks it.
+        load.acked = {rid: [(1, v)] for rid, v in created.items()}
+        load.version = dict(created)
         stop_reads = threading.Event()
 
         def reader():
@@ -190,7 +194,7 @@ def main():
             acked = {f"{rid}-g{gn}": v for (gn, v) in load.acked[rid]}
             unknown = {f"{rid}-g{gn}" for gn in load.unknown[rid]}
             seen = {}
-            for v in range(2, (g.version or 0) + 1):  # v1 was the setup create
+            for v in range(1, (g.version or 0) + 1):  # v1 is the setup create, <id>-g1
                 vr, _ = h.vread_settled(ten, rid, v, deadline, phase="reconcile")
                 if vr.status != 200:
                     problems.append(f"{rid} v{v}: vread {vr.status}")
@@ -202,7 +206,7 @@ def main():
                 if val in unknown:
                     applied_unknown += 1
             for val, v in acked.items():
-                if v > 1 and seen.get(val) != v:
+                if seen.get(val) != v:
                     problems.append(f"{rid}: acknowledged {val!r} at v{v} is not there ({seen.get(val)})")
         r.measure("writes_with_unknown_outcome_that_applied", applied_unknown)
         r.check("reconciliation: no history gap, every version holds a sent value, no acknowledged write lost",

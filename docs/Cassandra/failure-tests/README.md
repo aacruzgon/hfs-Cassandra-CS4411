@@ -65,7 +65,7 @@ Both rows found that section 6's expected outcome does not hold as written, on #
 | `row15_tombstone_pressure.py`, as `row15` | 1,000 Patients, then 8 clients updating random ones at 100 updates/s in all for 10 minutes. Runs `count` every minute, then `count` and a `birthdate` scan paged to its end, then `tablestats` of `resources_by_type`, `date_index` and `date_index_by_end`, and the node log's tombstone warnings and aborts (a warning gives a read's exact tombstones, `tablestats` only a histogram bucket). | about 12 min |
 | `row15_tombstone_pressure.py`, as `row15limit` | 1,000 Patients, then 8 clients updating as fast as they go, with `count` every 10 s until it fails (at most 10 minutes). Checks that the failure is a clean 503 within 30 s and stays one; that each 503 `count` has its own `READ_TOO_MANY_TOMBSTONES` line in the `hfs` log, stamped within that request, and the node logged the abort for this tenant; and that `hfs` keeps answering other requests. Then the date scan, `tablestats` and the logs. Runs last: its tenant is past `tombstone_failure_threshold` on purpose. | about 3 min |
 
-`run.py` runs them in that order, after the crash tests if `--crash-tests` is given. Each of the variants is a row of its own in `--rows` and in the log, with its own `expected/` file. It writes the log as Markdown, `--log`, with the JSON beside it. Its exit status is 1 if any row fails.
+`run.py` runs them in that order, whatever order `--rows` names them in, after the crash tests if `--crash-tests` is given. Each of the variants is a row of its own in `--rows` and in the log, with its own `expected/` file. It writes the log as Markdown, `--log`, with the JSON beside it. Its exit status is 1 if any row fails.
 
 ### Setup
 

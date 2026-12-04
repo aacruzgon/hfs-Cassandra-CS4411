@@ -130,6 +130,8 @@ def main():
     unknown = [r for r in rows if r not in ROWS]
     if unknown:
         sys.exit(f"unknown rows {unknown}; the rows are {', '.join(ROWS)}")
+    # In ROWS' order, whatever the order given: the tombstone rows must run last (see ROWS).
+    rows = [r for r in ROWS if r in rows]
     for row in rows:
         for name, value in EXPECTED_SETTINGS.get(row, {}).items():
             if os.environ.get(name, "").strip() not in ("", value):

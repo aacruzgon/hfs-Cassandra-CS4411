@@ -15,8 +15,10 @@ detector convicts the peers (about 20 s for a plain write at 2 s each, about
 18 s for an LWT at 1 s each), and a write that timed out may have applied;
 then Unavailable (503); heal; reconciliation verified (ADR-aacruzgon-0072)."
 Through hfs, WriteTimeout is 504 and Unavailable 503 (errors.rs). Checked:
-no write sent during the partition answers 2xx; each answers 503 or 504; 504
-comes first and 503 by the end; after the heal (network connect --ip) and a
+no write sent once nodes 2 and 3 are isolated answers 2xx; each answers 503
+or 504; among the writes answered after isolation, whenever sent (those in
+flight when the partition began are the ones that time out), a 504 comes
+before the first 503; after the heal (network connect --ip) and a
 repair, every resource's history has no gap, its content is one its writers
 sent, no acknowledged write is lost, resources at ALL equal REST, and, after
 the sweeper's wait, search and count are right.
@@ -94,6 +96,48 @@ EXPECTED = ("Coordinator isolated from the other two: writes fail rather than si
             "live resource count after a sub-quorum write, confirmed by re-running with read_repair = 'NONE'")
 
 
+def partition_writes(recs, t_iso, t_heal):
+    """(sent, answered): the writes sent once nodes 2 and 3 were isolated and
+    before the heal, judged by their own answers whenever those came; and the
+    writes answered after isolation, whenever sent, before the heal. A write
+    in flight when the partition began is in the second only: it is the one
+    that shows section 6's WriteTimeout, but it may also answer 200, having
+    reached a quorum before the disconnects."""
+    writes = [x for x in recs if x.get("op") == "update"]
+    sent = [x for x in writes if t_iso <= x["t0"] < t_heal]
+    answered = [x for x in writes if x["t1"] >= t_iso and x["t0"] < t_heal]
+    return sent, answered
+
+
+def first_answers(answered, t_iso):
+    """Seconds from isolation to the first 504, the first 503 and the last 504."""
+    s504 = [x["t1"] - t_iso for x in answered if x["status"] == 504]
+    s503 = [x["t1"] - t_iso for x in answered if x["status"] == 503]
+    return {"first_504": min(s504, default=None), "first_503": min(s503, default=None),
+            "last_504": max(s504, default=None)}
+
+
+def judge_partition_writes(recs, t_iso, t_heal):
+    """Row 12's three checks on the partition's writes, as (name, ok, detail):
+    a module function so that a run's requests.jsonl can be judged again."""
+    sent, answered = partition_writes(recs, t_iso, t_heal)
+    silent = [x for x in sent if 200 <= x["status"] < 300]
+    other = [x for x in sent if x["status"] not in (503, 504)]
+    f = first_answers(answered, t_iso)
+    return [
+        ("no write sent during the partition answered success (writes fail rather than silently)",
+         bool(sent) and not silent, f"{len(sent)} writes; {len(silent)} answered 2xx: {silent[:3]}"),
+        ("every write during the partition answered 503 or 504", bool(sent) and not other,
+         f"others: {ftlib.histogram(x['status'] for x in other)}"),
+        # Over the writes answered after isolation, whenever sent: the writes
+        # in flight at the partition's start are the ones that time out.
+        ("504 (WriteTimeout) first, then 503 (Unavailable) once the peers are convicted",
+         f["first_504"] is not None and f["first_503"] is not None and f["first_504"] < f["first_503"],
+         (f"over {len(answered)} writes answered after isolation: first 504 at {f['first_504']} s, first 503 at "
+          f"{f['first_503']} s, last 504 at {f['last_504']} s (section 6: about 18 to 20 s)")),
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
@@ -162,23 +206,14 @@ def main():
 
         recs = r.requests_snapshot()
         during = [x for x in recs if t_iso <= x["t0"] < t_heal]
-        writes = [x for x in during if x.get("op") == "update"]
-        r.measure("writes_during_partition", ftlib.histogram(x["status"] for x in writes))
         r.measure("reads_and_searches_during_partition",
                   ftlib.histogram(x["status"] for x in during if x.get("op") in ("read", "search")))
-        silent = [x for x in writes if 200 <= x["status"] < 300]
-        r.check("no write sent during the partition answered success (writes fail rather than silently)",
-                bool(writes) and not silent, f"{len(writes)} writes; {len(silent)} answered 2xx: {silent[:3]}")
-        other = [x for x in writes if x["status"] not in (503, 504)]
-        r.check("every write during the partition answered 503 or 504", bool(writes) and not other,
-                f"others: {ftlib.histogram(x['status'] for x in other)}")
-        f504 = min((x["t1"] - t_iso for x in writes if x["status"] == 504), default=None)
-        f503 = min((x["t1"] - t_iso for x in writes if x["status"] == 503), default=None)
-        l504 = max((x["t1"] - t_iso for x in writes if x["status"] == 504), default=None)
-        r.measure("seconds_from_partition", {"first_504": f504, "first_503": f503, "last_504": l504})
-        r.check("504 (WriteTimeout) first, then 503 (Unavailable) once the peers are convicted",
-                f504 is not None and f503 is not None and f504 < f503,
-                f"first 504 at {f504} s, first 503 at {f503} s, last 504 at {l504} s (section 6: about 18 to 20 s)")
+        for name, ok, detail in judge_partition_writes(recs, t_iso, t_heal):
+            r.check(name, ok, detail)
+        sent, answered = partition_writes(recs, t_iso, t_heal)
+        r.measure("writes_during_partition", ftlib.histogram(x["status"] for x in sent))
+        r.measure("writes_answered_after_isolation", ftlib.histogram(x["status"] for x in answered))
+        r.measure("seconds_from_partition", first_answers(answered, t_iso))
         after = [x for x in recs if x.get("op") == "update" and x["t0"] >= t_un + 5 and x["t1"] <= t_stop]
         r.check("writes succeed again after the heal", bool(after) and all(x["status"] == 200 for x in after),
                 f"{ftlib.histogram(x['status'] for x in after)}")

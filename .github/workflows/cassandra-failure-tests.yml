@@ -157,14 +157,19 @@ jobs:
               --compose-project "${COMPOSE_PROJECT:?}" --cql-port "$CASSANDRA_HOST_PORT" \
               --crash-tests --log "$out/failure-test-log.md" 2>&1 | tee "$out/console.log"
 
+      # The report steps never fail the job (ADR-aacruzgon-0045): only the
+      # test step above decides it.
       - name: Write the failure-test log to the summary
         if: ${{ always() && steps.run.outcome != 'skipped' }}
+        continue-on-error: true
         run: |
           log="${FT_OUT_DIR:?}/failure-test-log.md"
           if [ -f "$log" ]; then cat "$log" >> "$GITHUB_STEP_SUMMARY"; else echo "No failure-test log was written." >> "$GITHUB_STEP_SUMMARY"; fi
+          exit 0
 
       - name: Upload the failure-test log and outputs
         if: ${{ always() && steps.run.outcome != 'skipped' }}
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: failure-tests-single-node
@@ -173,6 +178,7 @@ jobs:
 
       - name: Cassandra logs
         if: ${{ always() }}
+        continue-on-error: true
         run: docker compose -p "${COMPOSE_PROJECT:?}" -f docker/cassandra/docker-compose.yml logs --tail 200
 
       - name: Stop Cassandra and remove the job's volume

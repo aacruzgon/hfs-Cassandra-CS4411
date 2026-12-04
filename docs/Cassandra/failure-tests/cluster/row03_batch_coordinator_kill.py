@@ -69,13 +69,18 @@ def main():
             if resp.status != 201 or not rid:
                 raise ftlib.NotReady(f"create {k} answered {resp.status}")
             ids.append(rid)
-        # Make each resource's first value <id>-g1, the value UpdateLoad starts from.
+        # Make each resource's first value <id>-g1, the value UpdateLoad starts
+        # from, and seed its ledger with the version that PUT acknowledged: if
+        # no later update gets a 200, that version is the one that must stay.
+        setup_version = {}
         for rid in ids:
             resp = h.put(ten, rid, f"{rid}-g1", phase="setup")
-            if resp.status != 200:
-                raise ftlib.NotReady(f"setup update of {rid} answered {resp.status}")
+            if resp.status != 200 or not resp.version:
+                raise ftlib.NotReady(f"setup update of {rid} answered {resp.status}, version {resp.version}")
+            setup_version[rid] = resp.version
         load = ftlib.UpdateLoad(r, h, ten, ids, writers=a.writers, searchers=a.searchers)
-        load.version = {rid: 2 for rid in ids}
+        load.version = dict(setup_version)
+        load.acked = {rid: [(1, v)] for rid, v in setup_version.items()}
         replayed_before = {n: c.batches_replayed(n) for n in survivors}
 
         stream_s = a.kill_after + a.down_for + 15

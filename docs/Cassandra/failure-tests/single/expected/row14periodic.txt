@@ -1,0 +1,14 @@
+# Section 6, row "Node kill, RF 1", under `commitlog_sync: periodic`, the shipped default that the
+# benchmark keeps (ADR-aacruzgon-0001, 0005). Alan's decision on #193, option (b): a single node under
+# `periodic` is not durable across tables after a `kill -9`, and RF 3 is the production answer. So this
+# variant runs row14's scenario and properties, but records them as `record: ... held|BROKEN` lines,
+# which are not compared here and never fail the row. Measured on #193 with the forced flush: 3 of 3
+# runs lost 907 to 1,155 acknowledged writes, and the consistency check found 542 to 8,191 defects
+# that the sweep did not repair; batch and group lost none and found none in 7 of 7.
+# Only the harness lines below are checks.
+check: the node runs the commit-log mode this variant asks for ... PASS
+check: every writer stopped before the node restarted ... PASS
+check: hfs serves requests again without a restart ... PASS
+check: load: writes were acknowledged before the kill ... PASS
+check: load: every writer was still writing when the kill came ... PASS
+verdict: PASS

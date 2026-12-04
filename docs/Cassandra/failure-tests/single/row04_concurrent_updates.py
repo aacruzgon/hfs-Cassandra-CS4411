@@ -8,12 +8,14 @@ Without it: every PUT succeeds with a distinct version and the history has no ga
 
 If-Match: FT_ROUNDS rounds (default 10). In each, 32 clients send `PUT /Patient/p` with
 `If-Match: W/"<current>"`, each with its own body, released together. Unconditional: FT_UNCOND_ROUNDS
-rounds (default 3) of 32 PUTs of `/Patient/q` with no If-Match. History is read with vread
+rounds (default 3) of 32 PUTs of `/Patient/q` with no If-Match; each 409 must name, as the version it
+expected, one at least 3 past the round's start (CONFLICT, below). History is read with vread
 (Cassandra answers `_history` with 501; persistence README, Cassandra column). Then the grace-0
 sweep and consistency check (RV22).
 """
 
 import os
+import re
 import sys
 import threading
 from collections import Counter
@@ -23,6 +25,12 @@ import ftlib  # noqa: E402
 
 CLIENTS = 32
 GENDERS = ["male", "female", "other", "unknown"]
+# An unconditional PUT's 409 (crates/rest/src/error.rs, VersionConflict) says in its issue's details.text
+# "Expected version E, but found A", E the version its last turn read (upsert.rs, `budget_exhausted`). Each of its four turns reads the
+# row and conditions its CAS on that version, and a definite miss means a newer version was committed, so
+# each turn reads a newer version than the one before: after four misses E is at least the round's start
+# + 3, and A is past E. A 409 after fewer turns names an earlier version.
+CONFLICT = re.compile(r"Expected version (\d+), but found (\d+)")
 
 
 def race(base, tenant, pid, bodies, if_match):
@@ -112,6 +120,7 @@ def main():
         res.check("unconditional: Patient/q created at version 1", r.status in (200, 201), f"{r.status}")
         ustatuses, distinct, current = Counter(), True, 1
         accepted_only = True
+        early = []
         sent_values = {}
         for rnd in range(uncond_rounds):
             bodies = [ftlib.patient("q", f"u{rnd}-c{n}", gender=GENDERS[n % 4]) for n in range(CLIENTS)]
@@ -120,6 +129,14 @@ def main():
             oks = [(b, resp.etag_version()) for b, resp in out if resp.status == 200]
             if any(resp.status not in (200, 409) for _, resp in out):
                 accepted_only = False
+            for _, resp in out:
+                if resp.status != 409:
+                    continue
+                issue = ((resp.json() or {}).get("issue") or [{}])[0]
+                text = str(issue.get("diagnostics") or (issue.get("details") or {}).get("text") or "")
+                m = CONFLICT.search(text)
+                if not (m and current + 3 <= int(m.group(1)) < int(m.group(2)) <= current + len(oks)):
+                    early.append((rnd, current, text or resp.body[:200]))
             got = sorted(v for _, v in oks)
             if got != list(range(current + 1, current + 1 + len(oks))):
                 distinct = False
@@ -128,8 +145,10 @@ def main():
                 sent_values[v] = b["identifier"][0]["value"]
             current += len(oks)
         res.measure("unconditional_statuses", dict(sorted(ustatuses.items())))
-        res.check("unconditional: every answer is 200, or 409 after the retry budget (no 5xx)", accepted_only,
-                  f"{dict(ustatuses)}")
+        res.check("unconditional: every answer is 200 or 409 (no 5xx)", accepted_only, f"{dict(ustatuses)}")
+        res.measure("unconditional_409s_without_four_misses", len(early))
+        res.check("unconditional: each 409 expected a version at least 3 past its round's start (four definite "
+                  "misses, the retry budget)", not early, f"{len(early)} (round, start, diagnostics): {early[:3]}")
         res.check("unconditional: the 200s carry distinct versions with no gap", distinct)
         r = ftlib.request(base, "GET", "/Patient/q", tenant)
         res.check("unconditional: read answers the last version", r.etag_version() == current,

@@ -1,0 +1,267 @@
+name: Demonstration script (report only)
+
+# Roadmap row 8.6: "Demonstration script passes on Cassandra and on
+# PostgreSQL in CI" (development-roadmap.md, Step 8, "Demonstration script").
+# One job builds hfs with both backends, then runs docs/Cassandra/demo/demo.py
+# against PostgreSQL 18.6 from docker/postgres/ and against a single
+# Cassandra 5.0.9 node from docker/cassandra/, one after the other, each with
+# a fresh database and a fresh hfs. .github/scripts/demo-ci/run-demo.sh makes
+# the five checks the roadmap and docs/Cassandra/demo/README.md ("What row
+# 8.6's job must check") require, and a run passes only with all five: the
+# port is free before hfs starts (only curl's exit 7 counts), a new hfs log,
+# --server-log with "backend_confirmed": true, the hfs it started still
+# running at the end, and the run's rows in the database (PostgreSQL 15 in
+# tenant A and 1 in tenant B; Cassandra 14 and 1, the transaction's entry
+# being refused there). ADR-aacruzgon-0074 decided the script and the checks.
+#
+# Report only: not a required check, and its name is none of theirs. It goes
+# red when a run fails, so a regression shows, but nothing waits on it.
+# Runs on the team's self-hosted runners with the fork guard
+# (ADR-aacruzgon-0018), actions pinned by SHA (ADR-aacruzgon-0022). Light
+# (ADR-aacruzgon-0023, 0080, 0088): the build is the required Cassandra job's
+# Milestone A hfs build plus the postgres feature, and it runs before any
+# container starts, so its peak and the one 3 GiB database never overlap; the
+# build step reports its peak.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # The step-timings report reads this job's steps from the Actions API.
+  actions: read
+
+# One run per ref; a newer push supersedes the run in flight.
+concurrency:
+  group: demo-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # As in fmt-clippy-cassandra.yml: the toolchain pinned by environment, and
+  # the PC's CI budget of 4 rustc and linker processes and line-tables-only
+  # debug info (ADR-aacruzgon-0088).
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  demo:
+    name: Demonstration script on PostgreSQL and Cassandra (report only)
+    # Fork guard (ADR-aacruzgon-0018).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, hfs-cassandra-light]
+    # A cold debug build at 4 jobs is the long part; each run is about a
+    # minute on a laptop (PostgreSQL's hfs seeds 1,372 SearchParameters into
+    # the fresh database before it listens; Cassandra's node boots in about
+    # 60 s).
+    timeout-minutes: 60
+    env:
+      # Three ports per slot, all its own: the Cassandra node's host port,
+      # PostgreSQL's (+1) and hfs's (+2). 29942 to 29944 on slot 0, up to
+      # 30032 to 30034 on slot 9: clear of every other job's ports in every
+      # slot (docker/cassandra/README.md, "CI host ports") and below Linux's
+      # ephemeral range, so the demo's usual 58080 is not used here. Two
+      # Compose projects of its own, so down -v can only remove this job's
+      # containers and volumes.
+      DEMO_BASE_PORT: 29942
+      COMPOSE_PROJECT_BASE: hfs-demo-cassandra
+      PG_COMPOSE_PROJECT_BASE: hfs-demo-postgres
+      CARGO_INCREMENTAL: 0
+      CI_REPORT_PROFILE: dev (line-tables-only debug info, CARGO_INCREMENTAL=0)
+      CI_REPORT_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      # The slot step of fmt-clippy-cassandra.yml's single-node job
+      # (ADR-aacruzgon-0086), with PostgreSQL's project and port and hfs's
+      # port added. First, so the always() clean-up has the names however
+      # early the job fails.
+      - name: Pick this runner's Compose projects and host ports
+        run: |
+          slot=${HFS_CI_SLOT:-0}
+          if ! [[ $slot =~ ^[0-9]$ ]]; then
+            echo "::error title=HFS_CI_SLOT::must be one digit (0 to 9) or unset, got $(printf %q "$slot")"
+            exit 1
+          fi
+          project=$COMPOSE_PROJECT_BASE pg_project=$PG_COMPOSE_PROJECT_BASE port=$DEMO_BASE_PORT
+          if ! [[ $port =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error title=HFS_CI_SLOT::base port must be a positive whole number with no leading zero, got $(printf %q "$port")"
+            exit 1
+          fi
+          if [ "$slot" != 0 ]; then
+            project=$project-s$slot pg_project=$pg_project-s$slot port=$((port + 10 * slot))
+          fi
+          if [ "$((port + 2))" -ge 32768 ]; then
+            echo "::error title=HFS_CI_SLOT::host port $port, $((port + 1)) or $((port + 2)) is inside Linux's ephemeral range (32768-60999)"
+            exit 1
+          fi
+          {
+            echo "COMPOSE_PROJECT=$project"
+            echo "CASSANDRA_HOST_PORT=$port"
+            echo "CASSANDRA_CONTAINER=$project-cassandra-1"
+            echo "PG_COMPOSE_PROJECT=$pg_project"
+            echo "PG_HOST_PORT=$((port + 1))"
+            echo "DEMO_HFS_PORT=$((port + 2))"
+            echo "DEMO_DIR=$RUNNER_TEMP/ci-report/inputs/demo"
+          } >> "$GITHUB_ENV"
+          echo "Runner ${RUNNER_NAME:-?}, slot $slot: Cassandra $project on 127.0.0.1:$port, PostgreSQL $pg_project on 127.0.0.1:$((port + 1)), hfs on 127.0.0.1:$((port + 2))"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-09
+        with:
+          toolchain: stable
+
+      # The bounded, persistent target directory of fmt-clippy-cassandra.yml's
+      # Cassandra job (ADR-sam-michaels-0002, ADR-aacruzgon-0088), its own
+      # directory, one per runner instance.
+      - name: Reset the target dir if it is stale or over its cap
+        env:
+          TARGET_DIR: ${{ runner.workspace }}/target/demo
+          CAP_GB: 12
+        run: |
+          prune() { nice -n 19 ionice -t -c 3 rm -rf -- "$@" </dev/null >/dev/null 2>&1 & }
+          for left in "${TARGET_DIR%/*}"/*.pruning.*; do
+            if [ -e "$left" ]; then
+              echo "Deleting a leftover of an earlier reset, last changed $(stat -c %y -- "$left" 2>/dev/null || echo "at an unknown time"): $left"
+              prune "$left"
+            fi
+          done
+          stamp="$(rustc -V) $(sha256sum Cargo.lock | cut -c1-16) debug=${CARGO_PROFILE_DEV_DEBUG:-default}"
+          before_bytes=$(timeout 60 du -s --block-size=1 "$TARGET_DIR" 2>/dev/null | cut -f1)
+          [ -e "$TARGET_DIR" ] || before_bytes=0
+          size_gb=${before_bytes:+$(( (before_bytes + 1073741823) / 1073741824 ))}
+          old_stamp=$(cat "$TARGET_DIR/.stamp" 2>/dev/null || true)
+          reset=no reason=
+          if [ "$old_stamp" != "$stamp" ] || [ "${size_gb:-0}" -gt "$CAP_GB" ]; then
+            if [ -z "$old_stamp" ]; then reason="no stamp: a new or emptied directory"
+            elif [ "$old_stamp" != "$stamp" ]; then reason="stamp changed: the toolchain, Cargo.lock or the debug setting"
+            else reason="$size_gb GB, over the $CAP_GB GB cap"; fi
+            reset=yes
+            echo "Resetting $TARGET_DIR (size ${size_gb:-unknown}${size_gb:+ GB}, cap $CAP_GB GB, stamp: $stamp; $reason)"
+            doomed="$TARGET_DIR.pruning.$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+            if [ -d "$TARGET_DIR" ] && mv -T -- "$TARGET_DIR" "$doomed"; then prune "$doomed"; else rm -rf "$TARGET_DIR"; fi
+          fi
+          mkdir -p "$TARGET_DIR" && echo "$stamp" > "$TARGET_DIR/.stamp"
+          printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' \
+            '# This file is a cache directory tag created by cargo.' \
+            '# For information about cache directory tags see https://bford.info/cachedir/' \
+            > "$TARGET_DIR/CACHEDIR.TAG"
+          echo "CARGO_TARGET_DIR=$TARGET_DIR" >> "$GITHUB_ENV"
+          {
+            echo "TARGET_DIR_BEFORE_BYTES=$before_bytes"
+            echo "TARGET_DIR_RESET=$reset"
+            echo "TARGET_DIR_RESET_REASON=$reason"
+            echo "TARGET_DIR_CAP_GB=$CAP_GB"
+          } >> "$GITHUB_ENV"
+
+      # One hfs for both runs: R4 with the postgres and cassandra features,
+      # the backend chosen at start by HFS_STORAGE_BACKEND. Wrapped in
+      # ci-report.py build for the wall time and the memory peak that decides
+      # the tier; it exits with cargo's status. nice: sam-7900x is also Sam's
+      # desktop.
+      - name: Build hfs (R4, postgres, cassandra) and report the memory peak
+        id: build
+        timeout-minutes: 45
+        run: |
+          python3 .github/scripts/ci-report.py build build-hfs \
+            "Build: hfs (R4, postgres, cassandra)" -- \
+            nice -n 10 cargo build -p helios-hfs --bin hfs --no-default-features --features R4,postgres,cassandra --timings
+          test -x "$CARGO_TARGET_DIR/debug/hfs"
+          echo "DEMO_HFS_BIN=$CARGO_TARGET_DIR/debug/hfs" >> "$GITHUB_ENV"
+
+      - name: Remove leftovers of an earlier run
+        run: |
+          docker compose -p "${PG_COMPOSE_PROJECT:?}" -f docker/postgres/docker-compose.yml down -v --remove-orphans
+          docker compose -p "${COMPOSE_PROJECT:?}" -f docker/cassandra/docker-compose.yml down -v --remove-orphans
+
+      # Exit 0 when the run passes, 1 when demo.py or one of the five checks
+      # fails (result.json says which), 2 when it could not be done.
+      - name: Run the demonstration on PostgreSQL
+        id: postgres
+        timeout-minutes: 15
+        run: |
+          COMPOSE_PROJECT="${PG_COMPOSE_PROJECT:?}" DB_HOST_PORT="${PG_HOST_PORT:?}" \
+          RUN_DIR="${DEMO_DIR:?}/postgres" \
+            bash .github/scripts/demo-ci/run-demo.sh postgres
+
+      # Stopped before Cassandra starts, so one 3 GiB database runs at a time.
+      # down -v is safe because -p names this job's own project.
+      - name: Stop PostgreSQL and remove the job's volume
+        if: always()
+        run: docker compose -p "${PG_COMPOSE_PROJECT:?}" -f docker/postgres/docker-compose.yml down -v --remove-orphans
+
+      # Runs whether or not PostgreSQL's run passed, once hfs is built.
+      - name: Run the demonstration on Cassandra
+        id: cassandra
+        if: (success() || failure()) && steps.build.outcome == 'success'
+        timeout-minutes: 15
+        run: |
+          DB_HOST_PORT="${CASSANDRA_HOST_PORT:?}" RUN_DIR="${DEMO_DIR:?}/cassandra" \
+            bash .github/scripts/demo-ci/run-demo.sh cassandra
+
+      # The node's Cassandra version for every report section. Report only.
+      - name: Report the context
+        if: always()
+        continue-on-error: true
+        run: python3 .github/scripts/ci-report.py context --cassandra-container "${CASSANDRA_CONTAINER:?}"
+
+      - name: Cassandra logs
+        if: failure()
+        run: docker compose -p "${COMPOSE_PROJECT:?}" -f docker/cassandra/docker-compose.yml logs --tail 200
+
+      - name: Stop Cassandra and remove the job's volume
+        if: always()
+        run: docker compose -p "${COMPOSE_PROJECT:?}" -f docker/cassandra/docker-compose.yml down -v --remove-orphans
+
+      # Both runs in the summary page: the five checks, the row counts,
+      # steps passed, timings, failed steps and the slowest requests. Report
+      # only.
+      - name: Report the demonstration runs
+        if: always()
+        continue-on-error: true
+        run: |
+          out="$RUNNER_TEMP/ci-report/inputs/demo-summary"
+          python3 .github/scripts/demo-ci/summary.py "$out" "${DEMO_DIR:?}/postgres" "${DEMO_DIR:?}/cassandra"
+          python3 .github/scripts/ci-report.py add demo "Demonstration script (row 8.6)" \
+            --markdown "$out/demo.md" --json "$out/demo.json"
+
+      - name: Report the target directory's size
+        if: always()
+        continue-on-error: true
+        run: |
+          out="$RUNNER_TEMP/ci-report/inputs/build-size"
+          python3 .github/scripts/build-size-report.py "$out"
+          python3 .github/scripts/ci-report.py add build-size "Target directory size" \
+            --markdown "$out/build-size.md" --json "$out/build-size.json"
+
+      - name: Report where this job's time went
+        if: always()
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          out="$RUNNER_TEMP/ci-report/inputs/step-timings"
+          python3 .github/scripts/job-step-timings.py "Demonstration script on PostgreSQL and Cassandra (report only)" "$out"
+          python3 .github/scripts/ci-report.py add step-timings "Where this job's time went" \
+            --markdown "$out/step-timings.md" --json "$out/step-timings.json"
+
+      # Every report section, and each run's files under inputs/demo/<backend>:
+      # demo.out (demo.py's output), report.jsonl, hfs.log, rows.txt and
+      # result.json. Report only: an upload failure does not fail the job.
+      - name: Upload the CI report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-report-demo
+          path: ${{ runner.temp }}/ci-report
+          if-no-files-found: warn
+          overwrite: true

@@ -42,19 +42,34 @@ out=$(cd "$out" && pwd)
 : > "$out/statuses.tsv"
 : > "$out/selected.tsv"
 
-status=0
-healed=yes
-for row in "${rows[@]}"; do
-  case "$row" in
+# Sets script, dir and extra for a row name; fails for an unknown one.
+row_spec() {
+  case "$1" in
     3) script=row03_batch_coordinator_kill.py dir=row03 extra=() ;;
     4) script=row04_concurrent_updates.py dir=row04 extra=() ;;
     9) script=row09_revive_missed.py dir=row09 extra=() ;;
-    11-none | 11-stop | 11-kill) script=row11_node_down.py dir=row$row extra=(--how "${row#11-}") ;;
+    11-none | 11-stop | 11-kill) script=row11_node_down.py dir=row$1 extra=(--how "${1#11-}") ;;
     12) script=row12_partition.py dir=row12 extra=() ;;
-    *) echo "unknown row $row" >&2; status=1; continue ;;
+    *) return 1 ;;
   esac
-  # The invocation's manifest: make_log.py reports these rows and no other.
-  printf '%s\t%s\n' "$row" "$dir" >> "$out/selected.tsv"
+}
+
+status=0
+# The invocation's manifest, written before any row runs: make_log.py reports
+# these rows and no other, and one with no status yet, because a timeout cut
+# the run off before it finished or started, as not run.
+for row in "${rows[@]}"; do
+  if row_spec "$row"; then
+    printf '%s\t%s\n' "$row" "$dir" >> "$out/selected.tsv"
+  else
+    echo "unknown row $row" >&2
+    status=1
+  fi
+done
+
+healed=yes
+for row in "${rows[@]}"; do
+  row_spec "$row" || continue
   if [ "$healed" != yes ]; then
     printf '%s\tnot-run\t0\t%s\n' "$row" "$healed" >> "$out/statuses.tsv"
     continue

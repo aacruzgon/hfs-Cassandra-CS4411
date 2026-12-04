@@ -89,7 +89,7 @@ for row, row_dir in selected_rows():
     elif st:
         results.append(not_run(row, f"the row exited {st[0]} without writing its result", st[1]))
     else:
-        results.append(not_run(row, "the run stopped before this row finished (timeout or cancel)", 0))
+        results.append(not_run(row, "the run stopped before this row finished, or before it started (timeout or cancel)", 0))
 
 rc_i, image = ftlib.run(["docker", "inspect", "-f", "{{.Config.Image}}", ftlib.Cluster.node(1)], timeout=30)
 rc_v, version = ftlib.run(["docker", "exec", "-e", "MAX_HEAP_SIZE=128m", ftlib.Cluster.node(1), "nodetool", "version"],

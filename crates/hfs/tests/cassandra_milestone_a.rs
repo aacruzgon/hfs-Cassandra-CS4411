@@ -26,8 +26,11 @@
 //! id, and of an already-deleted one, answers 204 and writes no version
 //! (ADR-aacruzgon-0052). A batch `ifMatch` PUT goes through `update` and a
 //! batch `ifMatch` DELETE through `delete_versioned`, pinned to the version
-//! their gate checked (ADR-aacruzgon-0056). It needs every Step 3 method:
-//! roadmap Step 3's write path, `create_or_update` and the versioned reads.
+//! their gate checked (ADR-aacruzgon-0056). Every update path keeps the
+//! current version's tags and security labels, and `$meta-delete` removes
+//! them (`meta_through_rest`, HeliosSoftware/hfs#2562, ADR-aacruzgon-0115).
+//! It needs every Step 3 method: roadmap Step 3's write path,
+//! `create_or_update` and the versioned reads.
 //!
 //! # Step 6's rejections through REST
 //!
@@ -554,6 +557,7 @@ async fn step3_crud_through_rest() {
 
     update_through_rest(&rest, &suffix).await;
     patch_through_rest(&rest, &suffix).await;
+    meta_through_rest(&rest, &suffix).await;
     delete_and_revive_through_rest(&rest, &suffix).await;
     invalid_ids_through_rest(&rest).await;
     batch_through_rest(&rest, &suffix).await;
@@ -2166,6 +2170,584 @@ async fn patch_through_rest(rest: &Rest<'_>, suffix: &str) {
     spec("CC-11:patch-deleted", 410, on_deleted.code(), hfs);
     let after = rest.get(&path).await;
     spec("CC-11:patch-deleted-no-revive", 410, after.code(), hfs);
+}
+
+/// The tag and security-label system of [`meta_through_rest`]'s Tasks. Each
+/// case uses its own codes, so a search in it finds only its own Task.
+const MM_TAGS: &str = "http://example.org/cassandra-rest/tags";
+const MM_LABELS: &str = "http://example.org/cassandra-rest/labels";
+const MM_PROFILE_OLD: &str = "http://example.org/cassandra-rest/StructureDefinition/old";
+const MM_PROFILE_NEW: &str = "http://example.org/cassandra-rest/StructureDefinition/new";
+
+fn mm_tag(code: &str) -> Value {
+    json!({"system": MM_TAGS, "code": code})
+}
+
+fn mm_label(code: &str) -> Value {
+    json!({"system": MM_LABELS, "code": code})
+}
+
+/// A Task as upstream's `update_meta_merge.rs` writes one.
+fn mm_task(id: &str, meta: Option<Value>) -> Value {
+    let mut task =
+        json!({"resourceType": "Task", "id": id, "status": "requested", "intent": "order"});
+    if let Some(meta) = meta {
+        task["meta"] = meta;
+    }
+    task
+}
+
+/// The `code`s of a `meta` list, comma-separated, or `-` when absent.
+fn mm_codes(list: &Value) -> String {
+    let codes: Vec<&str> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|coding| coding["code"].as_str().unwrap_or("?"))
+        .collect();
+    if codes.is_empty() {
+        "-".to_owned()
+    } else {
+        codes.join(",")
+    }
+}
+
+/// `meta.profile`, comma-separated, or `-` when absent.
+fn mm_profiles(meta: &Value) -> String {
+    let profiles: Vec<&str> = meta["profile"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if profiles.is_empty() {
+        "-".to_owned()
+    } else {
+        profiles.join(",")
+    }
+}
+
+/// A `$meta-add` or `$meta-delete` body.
+fn mm_parameters(meta: Value) -> Value {
+    json!({"resourceType": "Parameters", "parameter": [{"name": "meta", "valueMeta": meta}]})
+}
+
+/// The `return` Meta of a `$meta-*` answer, or `null`.
+fn mm_returned(answer: &Answer) -> Value {
+    if answer.body["resourceType"] == "Parameters"
+        && answer.body["parameter"][0]["name"] == "return"
+    {
+        answer.body["parameter"][0]["valueMeta"].clone()
+    } else {
+        Value::Null
+    }
+}
+
+/// The Task ids `Task?<param>=<system>|<code>` finds, as [`entry_ids`] gives
+/// them, or the status when the search is not a 200.
+async fn mm_found(rest: &Rest<'_>, param: &str, system: &str, code: &str) -> String {
+    let answer = rest.get(&format!("Task?{param}={system}|{code}")).await;
+    if answer.code() == 200 {
+        entry_ids(&answer)
+    } else {
+        format!("status {}", answer.code())
+    }
+}
+
+/// Tags and security labels across an update, and `$meta-delete`
+/// (HeliosSoftware/hfs#2562, ADR-aacruzgon-0115). The `MM` rows are the
+/// cases of upstream's `crates/rest/tests/update_meta_merge.rs` that reach
+/// Cassandra (its conditional `PUT` and transaction cases answer 501 here),
+/// a JSON Patch that removes the labels, and a revive, which keeps none of
+/// the deleted version's labels (`MM-7`); the `MD` rows are
+/// `meta_operations.rs`'s `$meta-delete` cases, one per kind of entry, then
+/// upstream's own. After each, `_tag` and `_security` search answers from the
+/// stored labels.
+///
+/// The rule: on update, "servers generally follow this pattern: Merge
+/// existing and new tags / Replace existing profile tags with new profile
+/// tags / Merge existing and new security labels"
+/// (https://hl7.org/fhir/R4/resource.html#tag-updates; R4B and R5 the same),
+/// and for `tag` and `security` "the server SHOULD preserve the labels
+/// unless applicable business rules dictate otherwise"
+/// (https://hl7.org/fhir/R4/resource.html#Meta). `$meta-delete` "deletes
+/// the profiles, tags, and security labels found in it from the nominated
+/// resource", and "It is not an error if these tags, profiles, and labels do
+/// not exist" (https://hl7.org/fhir/R4/resource-operation-meta-delete.html;
+/// R4B and R5 the same).
+async fn meta_through_rest(rest: &Rest<'_>, suffix: &str) {
+    let hfs = rest.hfs;
+    let id = |case: &str| format!("mm{case}-{suffix}");
+    let read_meta = |answer: &Answer| answer.body["meta"].clone();
+
+    // update_meta_merge.rs `put_merges_tags_and_security_and_replaces_profiles`.
+    let task = id("1");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("1a")], "security": [mm_label("1R")], "profile": [MM_PROFILE_OLD]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-1:setup", 201, created.code(), hfs);
+    let updated = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("1b")], "profile": [MM_PROFILE_NEW]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-1:put", 200, updated.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-1:tags-merged", "1a,1b", mm_codes(&meta["tag"]), hfs);
+    spec("MM-1:security-kept", "1R", mm_codes(&meta["security"]), hfs);
+    spec(
+        "MM-1:profile-replaced",
+        MM_PROFILE_NEW,
+        mm_profiles(&meta),
+        hfs,
+    );
+    spec("MM-1:versionId", "2", text(&meta["versionId"]), hfs);
+    let v2 = read_meta(&rest.get(&format!("{path}/_history/2")).await);
+    spec("MM-1:vread-2", "1a,1b", mm_codes(&v2["tag"]), hfs);
+    let v1 = read_meta(&rest.get(&format!("{path}/_history/1")).await);
+    spec("MM-1:vread-1-unchanged", "1a", mm_codes(&v1["tag"]), hfs);
+    spec(
+        "MM-1:search-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "1a").await,
+        hfs,
+    );
+    spec(
+        "MM-1:search-new-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "1b").await,
+        hfs,
+    );
+    spec(
+        "MM-1:search-security",
+        &task,
+        mm_found(rest, "_security", MM_LABELS, "1R").await,
+        hfs,
+    );
+
+    // `put_without_meta_keeps_every_label`, as a plain PUT (create_or_update)
+    // and with `If-Match` (update).
+    let task = id("2");
+    let path = format!("Task/{task}");
+    let meta2 = json!({"tag": [mm_tag("2a")], "security": [mm_label("2R")]});
+    let created = rest.put(&path, &mm_task(&task, Some(meta2)), &[]).await;
+    spec("MM-2:setup", 201, created.code(), hfs);
+    let plain = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MM-2:put-no-meta", 200, plain.code(), hfs);
+    spec(
+        "MM-2:put-no-meta-tags",
+        "2a",
+        mm_codes(&read_meta(&plain)["tag"]),
+        hfs,
+    );
+    spec(
+        "MM-2:put-no-meta-security",
+        "2R",
+        mm_codes(&read_meta(&plain)["security"]),
+        hfs,
+    );
+    let matched = rest
+        .put(&path, &mm_task(&task, None), &[("If-Match", "W/\"2\"")])
+        .await;
+    spec("MM-2:if-match-no-meta", 200, matched.code(), hfs);
+    spec("MM-2:if-match-etag", "W/\"3\"", matched.header(ETAG), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-2:if-match-tags", "2a", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MM-2:if-match-security",
+        "2R",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MM-2:search-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "2a").await,
+        hfs,
+    );
+    spec(
+        "MM-2:search-security",
+        &task,
+        mm_found(rest, "_security", MM_LABELS, "2R").await,
+        hfs,
+    );
+
+    // `resending_a_tag_does_not_duplicate_it`.
+    let task = id("3");
+    let path = format!("Task/{task}");
+    let meta3 = json!({"tag": [mm_tag("3a")]});
+    let created = rest
+        .put(&path, &mm_task(&task, Some(meta3.clone())), &[])
+        .await;
+    spec("MM-3:setup", 201, created.code(), hfs);
+    let again = rest.put(&path, &mm_task(&task, Some(meta3)), &[]).await;
+    spec("MM-3:put-same", 200, again.code(), hfs);
+    spec(
+        "MM-3:no-duplicate",
+        "3a",
+        mm_codes(&read_meta(&rest.get(&path).await)["tag"]),
+        hfs,
+    );
+
+    // `merged_tags_are_searchable`, with a security label the update leaves out.
+    let task = id("4");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("4a")], "security": [mm_label("4R")]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-4:setup", 201, created.code(), hfs);
+    let updated = rest
+        .put(
+            &path,
+            &mm_task(&task, Some(json!({"tag": [mm_tag("4b")]}))),
+            &[],
+        )
+        .await;
+    spec("MM-4:put", 200, updated.code(), hfs);
+    for code in ["4a", "4b"] {
+        spec(
+            &format!("MM-4:search-tag-{code}"),
+            &task,
+            mm_found(rest, "_tag", MM_TAGS, code).await,
+            hfs,
+        );
+    }
+    spec(
+        "MM-4:search-security",
+        &task,
+        mm_found(rest, "_security", MM_LABELS, "4R").await,
+        hfs,
+    );
+
+    // `batch_put_merges_tags`, without `ifMatch` (create_or_update) and with
+    // it (update).
+    let task = id("5");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(&task, Some(json!({"tag": [mm_tag("5a")]}))),
+            &[],
+        )
+        .await;
+    spec("MM-5:setup", 201, created.code(), hfs);
+    for (row, code, if_match) in [("plain", "5b", None), ("if-match", "5c", Some("W/\"2\""))] {
+        let mut request = json!({"method": "PUT", "url": format!("Task/{task}")});
+        if let Some(etag) = if_match {
+            request["ifMatch"] = json!(etag);
+        }
+        let bundle = json!({
+            "resourceType": "Bundle",
+            "type": "batch",
+            "entry": [{
+                "resource": mm_task(&task, Some(json!({"tag": [mm_tag(code)]}))),
+                "request": request
+            }]
+        });
+        let answer = rest.post("", &bundle).await;
+        spec(&format!("MM-5:batch-{row}"), 200, answer.code(), hfs);
+        spec(
+            &format!("MM-5:batch-{row}-entry"),
+            "200",
+            answer.body["entry"][0]["response"]["status"]
+                .as_str()
+                .unwrap_or("-")
+                .split_whitespace()
+                .next()
+                .unwrap_or("-"),
+            hfs,
+        );
+    }
+    spec(
+        "MM-5:batch-tags",
+        "5a,5b,5c",
+        mm_codes(&read_meta(&rest.get(&path).await)["tag"]),
+        hfs,
+    );
+    spec(
+        "MM-5:search-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "5a").await,
+        hfs,
+    );
+
+    // A JSON Patch that removes both lists goes through `update`, so the
+    // labels are merged back, as on every other backend.
+    let task = id("6");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("6a")], "security": [mm_label("6R")]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-6:setup", 201, created.code(), hfs);
+    let remove = json!([
+        {"op": "remove", "path": "/meta/tag"},
+        {"op": "remove", "path": "/meta/security"}
+    ]);
+    let patched = rest
+        .patch(&path, "application/json-patch+json", &remove, &[])
+        .await;
+    spec("MM-6:patch-remove", 200, patched.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-6:patch-tags-kept", "6a", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MM-6:patch-security-kept",
+        "6R",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MM-6:search-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "6a").await,
+        hfs,
+    );
+    spec(
+        "MM-6:search-security",
+        &task,
+        mm_found(rest, "_security", MM_LABELS, "6R").await,
+        hfs,
+    );
+
+    // `$meta-delete`, one kind of entry at a time: a tag, a security label,
+    // a profile, then nothing to remove. Each removal is a new version, and
+    // the index forgets what it removed.
+    let task = id("d1");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({
+                    "tag": [mm_tag("d1a"), mm_tag("d1b")],
+                    "security": [mm_label("d1R")],
+                    "profile": [MM_PROFILE_OLD]
+                })),
+            ),
+            &[],
+        )
+        .await;
+    spec("MD-1:setup", 201, created.code(), hfs);
+    let delete = |meta: Value| {
+        let body = mm_parameters(meta);
+        let path = format!("{path}/$meta-delete");
+        async move { rest.post(&path, &body).await }
+    };
+    let answer = delete(json!({"tag": [mm_tag("d1a")]})).await;
+    spec("MD-1:tag", 200, answer.code(), hfs);
+    let meta = mm_returned(&answer);
+    spec("MD-1:tag-return", "d1b", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MD-1:tag-security-untouched",
+        "d1R",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec("MD-1:tag-versionId", "2", text(&meta["versionId"]), hfs);
+    spec(
+        "MD-1:tag-read",
+        "d1b",
+        mm_codes(&read_meta(&rest.get(&path).await)["tag"]),
+        hfs,
+    );
+    spec(
+        "MD-1:search-removed-tag",
+        "-",
+        mm_found(rest, "_tag", MM_TAGS, "d1a").await,
+        hfs,
+    );
+    spec(
+        "MD-1:search-kept-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "d1b").await,
+        hfs,
+    );
+
+    let answer = delete(json!({"security": [mm_label("d1R")]})).await;
+    spec("MD-2:security", 200, answer.code(), hfs);
+    let meta = mm_returned(&answer);
+    spec(
+        "MD-2:security-return",
+        "-",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MD-2:security-versionId",
+        "3",
+        text(&meta["versionId"]),
+        hfs,
+    );
+    spec(
+        "MD-2:search-removed-security",
+        "-",
+        mm_found(rest, "_security", MM_LABELS, "d1R").await,
+        hfs,
+    );
+
+    let answer = delete(json!({"profile": [MM_PROFILE_OLD]})).await;
+    spec("MD-3:profile", 200, answer.code(), hfs);
+    let meta = mm_returned(&answer);
+    spec("MD-3:profile-return", "-", mm_profiles(&meta), hfs);
+    spec("MD-3:profile-versionId", "4", text(&meta["versionId"]), hfs);
+    spec(
+        "MD-3:profile-tags-untouched",
+        "d1b",
+        mm_codes(&meta["tag"]),
+        hfs,
+    );
+
+    let answer = delete(json!({"tag": [mm_tag("d1-absent")]})).await;
+    spec("MD-4:nothing-to-remove", 200, answer.code(), hfs);
+    spec(
+        "MD-4:nothing-written",
+        "4",
+        text(&mm_returned(&answer)["versionId"]),
+        hfs,
+    );
+
+    let put = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MD-5:put-after-delete", 200, put.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec(
+        "MD-5:nothing-merged-back",
+        "d1b",
+        mm_codes(&meta["tag"]),
+        hfs,
+    );
+    spec(
+        "MD-5:security-stays-removed",
+        "-",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+
+    // meta_operations.rs `meta_delete_removes_labels_that_an_update_would_keep`.
+    let task = id("d2");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({
+                    "tag": [mm_tag("d2a"), mm_tag("d2b")],
+                    "security": [mm_label("d2R")],
+                    "profile": [MM_PROFILE_OLD]
+                })),
+            ),
+            &[],
+        )
+        .await;
+    spec("MD-6:setup", 201, created.code(), hfs);
+    let all = mm_parameters(json!({
+        // `display` is ignored when matching.
+        "tag": [{"system": MM_TAGS, "code": "d2a", "display": "Alpha"}, mm_tag("d2-absent")],
+        "security": [mm_label("d2R")],
+        "profile": [MM_PROFILE_OLD]
+    }));
+    let answer = rest.post(&format!("{path}/$meta-delete"), &all).await;
+    spec("MD-6:delete-all", 200, answer.code(), hfs);
+    let meta = mm_returned(&answer);
+    spec("MD-6:tags", "d2b", mm_codes(&meta["tag"]), hfs);
+    spec("MD-6:security", "-", mm_codes(&meta["security"]), hfs);
+    spec("MD-6:profile", "-", mm_profiles(&meta), hfs);
+    spec("MD-6:versionId", "2", text(&meta["versionId"]), hfs);
+    spec(
+        "MD-6:search-removed",
+        "-",
+        mm_found(rest, "_tag", MM_TAGS, "d2a").await,
+        hfs,
+    );
+    spec(
+        "MD-6:search-kept",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "d2b").await,
+        hfs,
+    );
+    let put = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MD-6:put-after", 200, put.code(), hfs);
+    spec(
+        "MD-6:put-after-tags",
+        "d2b",
+        mm_codes(&read_meta(&rest.get(&path).await)["tag"]),
+        hfs,
+    );
+    let again = rest
+        .post(
+            &format!("{path}/$meta-delete"),
+            &mm_parameters(json!({"tag": [mm_tag("d2a")]})),
+        )
+        .await;
+    spec("MD-6:delete-again", 200, again.code(), hfs);
+    spec(
+        "MD-6:delete-again-versionId",
+        "3",
+        text(&mm_returned(&again)["versionId"]),
+        hfs,
+    );
+
+    // A revive merges nothing: the deleted version's labels, which its
+    // `resources` row still holds (G29), stay behind, as with every other
+    // backend's `restore_deleted`.
+    let task = id("7");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("7a")], "security": [mm_label("7R")]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-7:setup", 201, created.code(), hfs);
+    let deleted = rest.delete(&path, &[]).await;
+    spec("MM-7:delete", 204, deleted.code(), hfs);
+    let revived = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MM-7:revive", 201, revived.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-7:revive-tags", "-", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MM-7:revive-security",
+        "-",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MM-7:search-tag",
+        "-",
+        mm_found(rest, "_tag", MM_TAGS, "7a").await,
+        hfs,
+    );
 }
 
 /// DELETE, the 410 read, a second DELETE and a DELETE of an unknown id (each

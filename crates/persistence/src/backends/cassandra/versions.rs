@@ -66,6 +66,7 @@ use super::errors::{BACKEND_NAME, map_driver_error};
 use super::read::{deleted_at_of, fhir_version_of};
 use super::session::{PAGE_SIZE, StatementKind};
 use super::storage::BULK_WRITE_CONCURRENCY;
+use super::update::UpdateMeta;
 use crate::core::{if_match_field_satisfied, normalize_etag};
 use crate::error::{BackendError, ConcurrencyError, ResourceError, StorageError, StorageResult};
 use crate::tenant::{Operation, TenantContext};
@@ -308,7 +309,8 @@ impl CassandraBackend {
             .parse::<i32>()
             .map_err(|error| internal(format!("update_with_match: version_id: {error}")))?;
         matched_version(resource_type, id, expected_version, version)?;
-        self.update_resource(tenant, &current, resource).await
+        self.update_resource(tenant, &current, resource, UpdateMeta::Merge)
+            .await
     }
 
     /// `ResourceStorage::exists`; see the module docs. A deleted resource is

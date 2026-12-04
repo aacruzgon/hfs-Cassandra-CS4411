@@ -8,7 +8,8 @@
 //! | `create` | `write.rs`, on the shared write engine | real |
 //! | `read`, `count` | `read.rs` | real |
 //! | `count_by_tenant`, `discover_tenants` | `tenant_discovery.rs` | real (row 6.5) |
-//! | `update` | `update.rs`, on the write engine | real (Step 3, L2a) |
+//! | `update` | `update.rs`, on the write engine | real (Step 3, L2a); merges the current version's tags and security labels (#2562) |
+//! | `update_verbatim` | `update.rs`, as `update` without that merge | real (`$meta-delete`) |
 //! | `delete`, `delete_versioned` | `delete.rs`, on the write engine | real (Step 3, L2b) |
 //! | `create_or_update` | `upsert.rs`, on the write engine | real (Step 3, L3), including revive |
 //! | `vread`, `list_versions`, `delete_with_match` | `versions.rs` | real (Step 3, L2c; pulled forward from Step 4, D1) |
@@ -33,6 +34,7 @@ use serde_json::Value;
 
 use super::backend::CassandraBackend;
 use super::errors::BACKEND_NAME;
+use super::update::UpdateMeta;
 use crate::core::{Backend, ResourceStorage, VersionedStorage};
 use crate::error::{BackendError, StorageResult};
 use crate::tenant::TenantContext;
@@ -116,7 +118,20 @@ impl ResourceStorage for CassandraBackend {
         current: &StoredResource,
         resource: Value,
     ) -> StorageResult<StoredResource> {
-        self.update_resource(tenant, current, resource).await
+        self.update_resource(tenant, current, resource, UpdateMeta::Merge)
+            .await
+    }
+
+    /// `update` without the merge of `current`'s tags and security labels,
+    /// through the same compare-and-swap: `$meta-delete`'s write (#2562).
+    async fn update_verbatim(
+        &self,
+        tenant: &TenantContext,
+        current: &StoredResource,
+        resource: Value,
+    ) -> StorageResult<StoredResource> {
+        self.update_resource(tenant, current, resource, UpdateMeta::Verbatim)
+            .await
     }
 
     async fn delete(

@@ -172,6 +172,12 @@ mod crud;
 #[path = "cassandra/versioning.rs"]
 mod versioning;
 
+/// Step 3: an update keeps the current version's tags and security labels,
+/// and `update_verbatim` removes them (HeliosSoftware/hfs#2562,
+/// ADR-aacruzgon-0115).
+#[path = "cassandra/update_meta.rs"]
+mod update_meta;
+
 /// Step 3: the backend-agnostic race suite for version-aware writes (#1404,
 /// #1405, #2111), the compare-and-swap contract (row 3.3). Wrappers in
 /// [`step3_suites`].

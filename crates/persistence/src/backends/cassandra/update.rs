@@ -24,7 +24,11 @@
 //! 4. **[`CassandraBackend::update_attempt`]**: one C2 through the engine
 //!    ([`CasPlan::update`], whose V3 is R1's row `N`, `w(N)` included). The
 //!    engine runs V3, I1, C2, the unknown-outcome table, V1, the X1 move and
-//!    I2.
+//!    I2. The new body first takes the `meta.tag` and `meta.security` that
+//!    `N` holds ([`UpdateMeta::Merge`], [`merge_update_meta`], #2562), as
+//!    every other backend's `update` does; `meta.profile` is the body's own.
+//!    `update_verbatim` ([`UpdateMeta::Verbatim`]), which `$meta-delete`
+//!    calls, stores the body as given.
 //! 5. **The answer.** An applied attempt is returned with its version, the
 //!    content the attempt wrote, `current`'s `created_at` (G14) and
 //!    `current`'s `fhir_version` (G13; C2 binds R1's, which is the same).
@@ -44,7 +48,20 @@ use super::session::StatementKind;
 use super::write::{CasMiss, CasOutcome, CasPlan, CasRequest, RowKey, normalized_body};
 use crate::error::{ConcurrencyError, StorageError, StorageResult};
 use crate::tenant::{Operation, TenantContext};
-use crate::types::StoredResource;
+use crate::types::{StoredResource, merge_update_meta};
+
+/// What an update does with the tags and security labels version `N` holds
+/// (`ResourceStorage::update`'s contract, `core/storage.rs`; #2562).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateMeta {
+    /// `update` and `create_or_update`: `N`'s `meta.tag` and `meta.security`
+    /// are merged into the new body ([`merge_update_meta`]), so an update
+    /// cannot remove one.
+    Merge,
+    /// `update_verbatim`: the body is stored as given, so a label it leaves
+    /// out is removed.
+    Verbatim,
+}
 
 /// What `update` does with the row R1 (or R2) returned, for `current` at
 /// version `N` (walkthrough `:176-180`).
@@ -92,12 +109,14 @@ fn r2_case(row: Option<&ResourceRow>, expected: i32) -> R1Case {
 }
 
 impl CassandraBackend {
-    /// `ResourceStorage::update`; see the module docs.
+    /// `ResourceStorage::update` with [`UpdateMeta::Merge`], and
+    /// `update_verbatim` with [`UpdateMeta::Verbatim`]; see the module docs.
     pub(super) async fn update_resource(
         &self,
         tenant: &TenantContext,
         current: &StoredResource,
         resource: Json,
+        meta: UpdateMeta,
     ) -> StorageResult<StoredResource> {
         let resource_type = current.resource_type();
         let id = current.id();
@@ -144,7 +163,10 @@ impl CassandraBackend {
                 .await?
             {
                 Some(applied) => Ok(applied),
-                None => match self.update_attempt(&mut request, &row, resource).await? {
+                None => match self
+                    .update_attempt(&mut request, &row, resource, meta)
+                    .await?
+                {
                     CasOutcome::Applied(applied) => Ok(applied),
                     CasOutcome::Missed(miss) => Err(miss.into_error(resource_type, id, expected)),
                 },
@@ -183,18 +205,29 @@ impl CassandraBackend {
     /// [`check_earlier_attempts`](Self::check_earlier_attempts) on `row`.
     ///
     /// The plan's V3 is `row` itself: `N`'s `data`, `lu(N)`, `w(N)` and
-    /// `K(N)` (D5, G22, G40), and its `fhir_version` is `row`'s (G13). `K(N+1)`
-    /// comes from the shared extractor ([`CassandraBackend::index_keys_of`]).
+    /// `K(N)` (D5, G22, G40), and its `fhir_version` is `row`'s (G13). With
+    /// [`UpdateMeta::Merge`], `resource` first takes the tags and security
+    /// labels of that same `N` ([`merge_update_meta`]): the version this
+    /// attempt's CAS is conditioned on, read again by each turn of
+    /// `create_or_update`, so a retry merges with the version it replaces and
+    /// never with an earlier turn's. `K(N+1)` comes from the merged body,
+    /// through the shared extractor ([`CassandraBackend::index_keys_of`]).
     pub(crate) async fn update_attempt(
         &self,
         request: &mut CasRequest<'_>,
         row: &ResourceRow,
-        resource: Json,
+        mut resource: Json,
+        meta: UpdateMeta,
     ) -> StorageResult<CasOutcome> {
         let key = request.key();
         // R1's row, decoded: after an unknown outcome its error answers as
         // R2's does (ADR-aacruzgon-0067).
         let previous = request.previous_version(row)?;
+        if meta == UpdateMeta::Merge
+            && let Some(stored) = request.previous_content(&previous)?
+        {
+            merge_update_meta(&stored, &mut resource);
+        }
         let (body, data) = normalized_body("update", key.resource_type, key.id, resource)?;
         let keys = self.index_keys_of(key.tenant_id, key.resource_type, &body);
         let plan = CasPlan::update(previous, body, data, keys);

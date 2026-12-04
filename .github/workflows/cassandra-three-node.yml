@@ -542,6 +542,12 @@ jobs:
           # Each name was checked in "Check the dispatch inputs".
           # shellcheck disable=SC2086
           timeout -k 30 45m "$ft/run-all.sh" "$FT_OUT" $FAILURE_ROWS || status=$?
+          # Cut off by the timeout (124, or 137 after -k), run-all.sh never
+          # wrote its log: write it from what the rows left, the row that was
+          # running and those after it reported as not run.
+          if [ "$status" = 124 ] || [ "$status" = 137 ]; then
+            python3 "$ft/make_log.py" "$FT_OUT" > "$FT_OUT/failure-test-log.md" || true
+          fi
           "$ft/start-hfs.sh" stop
           timeout -k 30 15m "$ft/run-all.sh" --heal || true
           exit "$status"
@@ -612,6 +618,8 @@ jobs:
       - name: Report the tests, the failures, the pause scenarios and the memory
         if: always()
         continue-on-error: true
+        env:
+          FT_STEP_OUTCOME: ${{ steps.failure-tests.outcome || 'skipped' }}
         run: |
           out="$THREE_NODE_OUT" in="$RUNNER_TEMP/ci-report/inputs/three-node"
           mkdir -p "$in"
@@ -627,9 +635,27 @@ jobs:
           python3 "$THREE_NODE_JOB_FILES"/.github/scripts/ci-report.py add memory "Memory: the nodes and the test containers" \
             --markdown "$in/memory.md" --json "$in/memory.json"
           python3 "$THREE_NODE_JOB_FILES"/.github/scripts/ci-report.py cas cas "CAS outcome counters, every repeat" "$out"/logs/*.log
-          if [ -f "$out/failure-tests/failure-test-log.md" ]; then
+          ft_out="$out/failure-tests"
+          # The step's own timeout, or hfs not starting, leaves no log, or an
+          # empty one: write it now from whatever the rows left (the cluster
+          # may be gone, which make_log.py says), or say the tests did not start.
+          if [ "$FAILURE_TESTS" != off ] && [ ! -s "$ft_out/failure-test-log.md" ]; then
+            mkdir -p "$ft_out"
+            if [ -s "$ft_out/selected.tsv" ] && python3 "$THREE_NODE_JOB_FILES/docs/Cassandra/failure-tests/cluster/make_log.py" "$ft_out" \
+                > "$ft_out/failure-test-log.md.tmp"; then
+              { echo "**The failure-test step did not finish (outcome: $FT_STEP_OUTCOME); this log was written after it.**"
+                echo; cat "$ft_out/failure-test-log.md.tmp"; } > "$ft_out/failure-test-log.md"
+            else
+              printf '%s\n' "# Three-node failure tests (roadmap row 8.3)" "" \
+                "**The failure tests did not run: the step's outcome was $FT_STEP_OUTCOME, and no row started (hfs did not start, or the cluster was not ready). See the step's log.**" \
+                > "$ft_out/failure-test-log.md"
+              printf '{"rows": [], "not_run": "failure-test step outcome %s"}\n' "$FT_STEP_OUTCOME" > "$ft_out/summary.json"
+            fi
+            rm -f "$ft_out/failure-test-log.md.tmp"
+          fi
+          if [ -s "$ft_out/failure-test-log.md" ]; then
             python3 "$THREE_NODE_JOB_FILES"/.github/scripts/ci-report.py add failure-tests "Failure tests through hfs (row 8.3)" \
-              --markdown "$out/failure-tests/failure-test-log.md" --json "$out/failure-tests/summary.json"
+              --markdown "$ft_out/failure-test-log.md" --json "$ft_out/summary.json"
           fi
 
       - name: Report the target directory's size

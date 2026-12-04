@@ -129,4 +129,4 @@ gh workflow run cassandra-three-node.yml --repo aacruzgon/hfs-Cassandra-CS4411 \
 
 Each run starts these files afresh: a rerun into the same directory replaces them, and removes the earlier run's `result.json`, `result.md` and own-copy traces before it starts. Row 3 also writes the CQL stream's log and its read at `ALL`. Rows 9 and 12 write every traced read of a node's own copy (`*-own-copy-*.txt`).
 
-`OUT/failure-test-log.md` and `OUT/summary.json` hold every row's result and whether it matches `expected/`.
+`OUT/failure-test-log.md` and `OUT/summary.json` hold the result of every row this run selected, and whether it matches `expected/`; rows from an earlier run in the same `OUT` are not included (`OUT/selected.tsv` lists the run's rows). A row that exited without writing its result, or that a timeout cut off, is listed as not run. When the cluster does not come back to three UN nodes after a row, the rows after it are not run, and `run-all.sh` exits 1, as it does when the log cannot be written. In CI, a run cut off by its timeout, or one where `hfs` never started, still puts a log in the step summary.

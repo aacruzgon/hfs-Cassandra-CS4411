@@ -48,27 +48,63 @@ def compare(result, row_dir):
     return not diffs and not result.get("aborted"), diffs
 
 
-results = []
-for path in sorted(glob.glob(os.path.join(out, "row*", "result.json"))):
-    with open(path, encoding="utf-8") as f:
-        res = json.load(f)
-    res["matches_expected"], res["differences"] = compare(res, os.path.basename(os.path.dirname(path)))
-    results.append(res)
-statuses = {}
-if os.path.exists(os.path.join(out, "statuses.tsv")):
-    for line in open(os.path.join(out, "statuses.tsv")):
-        row, rc, secs = line.rstrip("\n").split("\t")
-        statuses[row] = (int(rc), int(secs))
+def load_statuses():
+    """{row: (exit status or "not-run", seconds, note)} from statuses.tsv."""
+    st = {}
+    path = os.path.join(out, "statuses.tsv")
+    if os.path.exists(path):
+        for line in open(path, encoding="utf-8"):
+            row, rc, secs, *note = line.rstrip("\n").split("\t")
+            st[row] = (int(rc) if rc.lstrip("-").isdigit() else rc, int(secs), note[0] if note else "")
+    return st
 
-_, image = ftlib.run(["docker", "inspect", "-f", "{{.Config.Image}}", ftlib.Cluster.node(1)], timeout=30)
-_, version = ftlib.run(["docker", "exec", "-e", "MAX_HEAP_SIZE=128m", ftlib.Cluster.node(1), "nodetool", "version"], timeout=60)
+
+def selected_rows():
+    """[(row, directory)] of this invocation (run-all.sh's selected.tsv); for an
+    OUT_DIR without one, every row directory there, as before."""
+    path = os.path.join(out, "selected.tsv")
+    if os.path.exists(path):
+        return [tuple(line.rstrip("\n").split("\t")) for line in open(path, encoding="utf-8") if line.strip()]
+    return [(None, os.path.basename(os.path.dirname(p)))
+            for p in sorted(glob.glob(os.path.join(out, "row*", "result.json")))]
+
+
+def not_run(row, why, secs):
+    return {"row": f"row {row}", "passed": False, "aborted": why, "duration_s": float(secs), "checks": [],
+            "measures": {}, "matches_expected": False, "differences": [why], "synthetic": True}
+
+
+statuses = load_statuses()
+results = []
+for row, row_dir in selected_rows():
+    path = os.path.join(out, row_dir, "result.json")
+    st = statuses.get(row)
+    if st and st[0] == "not-run":
+        results.append(not_run(row, st[2] or "not run", 0))
+    elif os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            res = json.load(f)
+        res["matches_expected"], res["differences"] = compare(res, row_dir)
+        results.append(res)
+    elif st:
+        results.append(not_run(row, f"the row exited {st[0]} without writing its result", st[1]))
+    else:
+        results.append(not_run(row, "the run stopped before this row finished (timeout or cancel)", 0))
+
+rc_i, image = ftlib.run(["docker", "inspect", "-f", "{{.Config.Image}}", ftlib.Cluster.node(1)], timeout=30)
+rc_v, version = ftlib.run(["docker", "exec", "-e", "MAX_HEAP_SIZE=128m", ftlib.Cluster.node(1), "nodetool", "version"],
+                          timeout=60)
+# After the cluster is gone (the CI job's fallback report), say so rather than
+# print docker's error as the image.
+image = image if rc_i == 0 else "unknown (node 1 not running)"
+version = version if rc_v == 0 else "Cassandra version unknown"
 summary = {
     "commit": os.environ.get("FT_COMMIT", "unknown"), "hfs_mode": os.environ.get("FT_HFS_MODE", "container"),
     "project": ftlib.PROJECT, "image": image.strip(), "cassandra": version.strip(),
     "rows": [{"row": r["row"], "passed": r["passed"], "aborted": r["aborted"], "duration_s": r["duration_s"],
               "matches_expected": r["matches_expected"], "differences": r["differences"],
               "failed_checks": [c["name"] for c in r["checks"] if c["status"] == "FAIL"]} for r in results],
-    "runner_exit_status": statuses,
+    "runner_exit_status": {row: list(v) for row, v in statuses.items()},
 }
 with open(os.path.join(out, "summary.json"), "w", encoding="utf-8") as f:
     json.dump(summary, f, indent=2)
@@ -87,4 +123,7 @@ for r in results:
     print(f"| {r['row']} | {res} | {'yes' if r['matches_expected'] else 'no'} | {r['duration_s']:.0f} s | {diffs} |")
 print()
 for r in results:
-    print(ftlib.render_row_md(r))
+    if r.get("synthetic"):
+        print(f"### {r['row']}: not run — {r['aborted']}\n")
+    else:
+        print(ftlib.render_row_md(r))

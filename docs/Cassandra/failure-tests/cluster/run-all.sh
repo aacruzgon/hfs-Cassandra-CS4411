@@ -12,12 +12,15 @@
 # with no fault, its control run). Each row writes OUT_DIR/<row>/ (timeline.log,
 # requests.jsonl, result.json, result.md); between two rows every node is
 # unpaused, reconnected and started, and the next row starts only from three
-# nodes UN. At the end, OUT_DIR/failure-test-log.md and OUT_DIR/summary.json.
+# nodes UN: when that heal fails, the rows left are not run. At the end,
+# OUT_DIR/failure-test-log.md and OUT_DIR/summary.json, from this invocation's
+# rows only: OUT_DIR/selected.tsv lists them, OUT_DIR/statuses.tsv how each
+# ended, and a row with no result of its own is reported as not run.
 #
 # The cluster and hfs come first (README.md, "Run"): cluster.sh up and
 # start-hfs.sh start, or the CI job's own steps. Settings: README.md.
 #
-# Exit status: 0 when every row passed, 1 when a row failed or did not run.
+# Exit status: 0 when every row passed and the log was written, 1 otherwise.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -37,28 +40,46 @@ rows=("$@")
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 : > "$out/statuses.tsv"
+: > "$out/selected.tsv"
 
 status=0
+healed=yes
 for row in "${rows[@]}"; do
   case "$row" in
-    3) cmd=("$here/row03_batch_coordinator_kill.py" --out "$out/row03") ;;
-    4) cmd=("$here/row04_concurrent_updates.py" --out "$out/row04") ;;
-    9) cmd=("$here/row09_revive_missed.py" --out "$out/row09") ;;
-    11-none) cmd=("$here/row11_node_down.py" --how none --out "$out/row11-none") ;;
-    11-stop) cmd=("$here/row11_node_down.py" --how stop --out "$out/row11-stop") ;;
-    11-kill) cmd=("$here/row11_node_down.py" --how kill --out "$out/row11-kill") ;;
-    12) cmd=("$here/row12_partition.py" --out "$out/row12") ;;
+    3) script=row03_batch_coordinator_kill.py dir=row03 extra=() ;;
+    4) script=row04_concurrent_updates.py dir=row04 extra=() ;;
+    9) script=row09_revive_missed.py dir=row09 extra=() ;;
+    11-none | 11-stop | 11-kill) script=row11_node_down.py dir=row$row extra=(--how "${row#11-}") ;;
+    12) script=row12_partition.py dir=row12 extra=() ;;
     *) echo "unknown row $row" >&2; status=1; continue ;;
   esac
+  # The invocation's manifest: make_log.py reports these rows and no other.
+  printf '%s\t%s\n' "$row" "$dir" >> "$out/selected.tsv"
+  if [ "$healed" != yes ]; then
+    printf '%s\tnot-run\t0\t%s\n' "$row" "$healed" >> "$out/statuses.tsv"
+    continue
+  fi
+  # A row that stops before its report starts must not leave an earlier
+  # run's result behind to be read as its own.
+  rm -f "$out/$dir/result.json" "$out/$dir/result.md"
+  cmd=("$here/$script" ${extra[@]+"${extra[@]}"} --out "$out/$dir")  # bash 3.2: an empty array is unbound under -u
   echo "=== row $row: ${cmd[*]}"
   started=$(date +%s)
   python3 "${cmd[@]}"
   rc=$?
   printf '%s\t%s\t%s\n' "$row" "$rc" "$(( $(date +%s) - started ))" >> "$out/statuses.tsv"
   [ "$rc" = 0 ] || status=1
-  heal || { echo "the cluster did not come back to three UN nodes after row $row" >&2; status=1; }
+  if ! heal; then
+    echo "the cluster did not come back to three UN nodes after row $row; the rows left are not run" >&2
+    healed="the cluster did not come back to three UN nodes after row $row"
+    status=1
+  fi
 done
 
-python3 "$here/make_log.py" "$out" > "$out/failure-test-log.md"
-echo "failure-test log: $out/failure-test-log.md"
+if python3 "$here/make_log.py" "$out" > "$out/failure-test-log.md"; then
+  echo "failure-test log: $out/failure-test-log.md"
+else
+  echo "make_log.py failed: the failure-test log is incomplete" >&2
+  status=1
+fi
 exit "$status"

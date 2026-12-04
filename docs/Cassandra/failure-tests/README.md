@@ -107,7 +107,7 @@ The `expected/` files assume the defaults: a different `FT_RESOURCES` changes ro
 
 ### The consistency check
 
-Every script ends with RV22's post-suite check (ADR-sam-michaels-0006), as the required job runs it. It sweeps every `test-` tenant once at grace 0, then runs the index consistency check over them: the stored keys against a fresh extraction of every version, no intent left, and no failed scan. It runs only once no writer is left, so the script stops its `hfs` first. The default `FT_CHECK_CMD` is:
+Every script ends with RV22's post-suite check (ADR-sam-michaels-0006), as the required job runs it, and fails if it does, with three exceptions. `row14periodic` reports it as a `record:` line, which never fails the row, since under `periodic` the tables are expected to disagree. `row15` runs it and reports the result as a measure, without failing on it, since it scans this row's tombstones too. `row15limit` does not run it: its tenant is past `tombstone_failure_threshold` on purpose, and the check would fail on it by construction. The check sweeps every `test-` tenant once at grace 0, then runs the index consistency check over them: the stored keys against a fresh extraction of every version, no intent left, and no failed scan. It runs only once no writer is left, so the script stops its `hfs` first. The default `FT_CHECK_CMD` is:
 
 ```bash
 HFS_TEST_POST_SUITE_URL=$FT_CQL HFS_TEST_POST_SUITE_STRICT=1 \

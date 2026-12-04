@@ -132,7 +132,7 @@ def main():
             for _, resp in out:
                 if resp.status != 409:
                     continue
-                issue = ((resp.json() or {}).get("issue") or [{}])[0]
+                issue = ftlib.first_issue(resp) or {}
                 text = str(issue.get("diagnostics") or (issue.get("details") or {}).get("text") or "")
                 m = CONFLICT.search(text)
                 if not (m and current + 3 <= int(m.group(1)) < int(m.group(2)) <= current + len(oks)):

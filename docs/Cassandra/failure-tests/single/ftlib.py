@@ -227,6 +227,19 @@ def request(base, method, path, tenant, body=None, headers=None, timeout=30.0):
         return Response(0, {}, f"{type(e).__name__}: {e}")
 
 
+def first_issue(r):
+    """The first issue of an OperationOutcome answer, as a dict; None when the body is not an
+    OperationOutcome whose `issue` is a list starting with an object (JSON allows `"issue": [null]`). A
+    malformed body then fails the caller's check instead of raising out of the script."""
+    body = r.json()
+    if not isinstance(body, dict) or body.get("resourceType") != "OperationOutcome":
+        return None
+    issues = body.get("issue")
+    if not isinstance(issues, list) or not issues or not isinstance(issues[0], dict):
+        return None
+    return issues[0]
+
+
 def patient(pid, version_tag, birth="1980-01-01", gender="unknown"):
     """A Patient whose identifier names this version, so a token search can tell versions apart."""
     return {

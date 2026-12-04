@@ -55,13 +55,18 @@ case "${1:-}" in
     docker cp "$repo/docs/Cassandra/schema/schema.cql" "$n1:/tmp/schema.cql"
     docker exec "$n1" cqlsh --request-timeout 60 -f /tmp/keyspace-three-node.cql
     docker exec "$n1" cqlsh --request-timeout 60 -k helios -f /tmp/schema.cql
+    # Schema agreement: one version, held by all three nodes. Only the "Schema
+    # versions:" section counts; it ends at the next unindented line ("Stats
+    # for all nodes:"), and Cassandra 5.0.9 prints a blank line after each
+    # version inside it (DescribeCluster.java).
     for _ in $(seq 1 60); do
       versions=$(docker exec -e MAX_HEAP_SIZE=128m "$n1" nodetool describecluster 2>/dev/null \
-        | awk '/Schema versions:/ {f = 1; next} f && /\[/ {c++} f && /^$/ {f = 0} END {print c + 0}')
-      [ "$versions" = 1 ] && break
+        | awk '/Schema versions:/ {f = 1; next} f && /^[^ \t]/ {f = 0} f && /\[/ {c++; if (/UNREACHABLE/) u++; n = split($0, a, ",")}
+               END {print (c == 1 && !u && n == 3) ? "agreed" : (c + 0) " versions, " (u + 0) " unreachable, " (n + 0) " nodes in the last"}')
+      [ "$versions" = agreed ] && break
       sleep 2
     done
-    [ "$versions" = 1 ] || { echo "$versions schema versions, not 1" >&2; exit 1; }
+    [ "$versions" = agreed ] || { echo "no schema agreement: $versions" >&2; exit 1; }
     docker exec -e MAX_HEAP_SIZE=128m "$n1" nodetool status
     echo "cluster $FT_PROJECT up: network ${FT_PROJECT}_cluster, nodes $CASSANDRA_CLUSTER_SUBNET_PREFIX.11 to .13"
     ;;

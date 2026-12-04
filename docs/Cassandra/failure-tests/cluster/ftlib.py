@@ -401,17 +401,37 @@ class Cluster:
                                 consistency="ONE")
         return rows[0][option] if rows else None
 
+    @staticmethod
+    def schema_versions(describecluster):
+        """[(schema version, [addresses])] from nodetool describecluster: only
+        the "Schema versions:" section, which ends at the next line that is not
+        indented ("Stats for all nodes:"). Cassandra 5.0.9 prints a blank line
+        after each version, and later a "Database versions:" list in the same
+        bracketed form (DescribeCluster.java), neither of which is a schema
+        version. An unreachable node is listed under the version UNREACHABLE."""
+        found, inside = [], False
+        for line in describecluster.splitlines():
+            if line.strip() == "Schema versions:":
+                inside = True
+                continue
+            if inside and line.strip() and not line[0].isspace():
+                break
+            if inside and ": [" in line:
+                version, rest = line.strip().split(": [", 1)
+                found.append((version, [x.strip() for x in rest.rstrip("]").split(",") if x.strip()]))
+        return found
+
     def schema_agreement(self, timeout=120):
+        """True once node 1 reports one schema version held by every node."""
         start = now()
         while now() - start < timeout:
             rc, out = self.nodetool(1, "describecluster", timeout=60)
-            block = out.split("Schema versions:")[-1] if "Schema versions:" in out else ""
-            versions = [ln for ln in block.splitlines() if "[" in ln and "UNREACHABLE" not in ln]
-            if rc == 0 and len(versions) == 1:
+            versions = self.schema_versions(out) if rc == 0 else []
+            if len(versions) == 1 and versions[0][0] != "UNREACHABLE" and len(versions[0][1]) == NODE_COUNT:
                 return True
             time.sleep(2)
+        self.log(f"no schema agreement after {timeout} s: {versions}")
         return False
-
 
     # ---- Schema changes, judged by system_schema ---------------------------
 

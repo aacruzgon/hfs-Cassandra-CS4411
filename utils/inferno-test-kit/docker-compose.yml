@@ -1,0 +1,55 @@
+# The kit's Inferno UI: the Inferno web app, its job worker, Redis and nginx.
+# Changed from inferno-template (cfbb19dd799d0e74c9307b016e9d7ef3fa869daf):
+# no hl7_validator_service and no fhirpath service, since no test calls
+# profile validation or FHIRPath (roadmap Step 8, "Inferno test kit");
+# memory limits on every service; nginx on 127.0.0.1 only, on
+# INFERNO_UI_PORT (default 4580) instead of port 80; Redis not published;
+# host.docker.internal mapped for Linux Docker Engine.
+# The headless run (`./run.sh execute`) needs none of these: it runs
+# `inferno execute` in one container from the same image (README.md).
+name: hfs-inferno-kit
+
+services:
+  inferno:
+    image: hfs-inferno-kit:local
+    build:
+      context: ./
+    environment:
+      INFERNO_HOST: http://localhost:${INFERNO_UI_PORT:-4580}
+    volumes:
+      - ./data:/opt/inferno/data
+    # HFS on the host. Docker Desktop and OrbStack resolve the name
+    # themselves; Linux Docker Engine adds it only with this mapping.
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    mem_limit: 768m
+    memswap_limit: 768m
+  worker:
+    image: hfs-inferno-kit:local
+    volumes:
+      - ./data:/opt/inferno/data
+    command: bundle exec sidekiq -r ./worker.rb
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      - redis
+    mem_limit: 768m
+    memswap_limit: 768m
+  nginx:
+    image: nginx:1.29.3@sha256:2f4e10193b0c4f61472245e9d26cea78e7df7af266c7e7cf5e67353ee2731b51 # nginx:1.29.3
+    volumes:
+      - ./config/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:${INFERNO_UI_PORT:-4580}:80"
+    command: [nginx, '-g', 'daemon off;']
+    depends_on:
+      - inferno
+    mem_limit: 64m
+    memswap_limit: 64m
+  redis:
+    image: redis:8.2.3@sha256:0908d9af26bf9b985e984a40a5eb82eed229b07a3317eee6843832c3cc3a9619 # redis:8.2.3
+    volumes:
+      - ./data/redis:/data
+    command: redis-server --appendonly yes
+    mem_limit: 128m
+    memswap_limit: 128m

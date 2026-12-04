@@ -52,6 +52,8 @@ def sh(cmd, **kw):
 
 def fresh_node(args, cfg):
     compose = f"docker compose -p {args.compose_project} -f {os.path.join(REPO, 'docker/cassandra/docker-compose.yml')}"
+    for extra in args.compose_extra:
+        compose += f" -f {os.path.abspath(extra)}"
     env = dict(os.environ, CASSANDRA_HOST_PORT=str(args.cql_port))
     for step in (f"{compose} down -v --remove-orphans", f"{compose} up -d --wait --wait-timeout 300"):
         p = subprocess.run(step, shell=True, env=env, capture_output=True, text=True)
@@ -74,6 +76,11 @@ def context(cfg):
     ctx["cassandra"] = sh(f"docker exec {cfg.container} cqlsh -e 'SELECT release_version FROM system.local'").stdout.split()[2:3]
     ctx["image"] = sh(f"docker inspect -f '{{{{.Config.Image}}}}' {cfg.container}").stdout.strip()
     ctx["host"] = sh("uname -sm").stdout.strip()
+    settings = sh(f"docker exec {cfg.container} cqlsh -e \"SELECT name, value FROM system_views.settings "
+                  f"WHERE name IN ('commitlog_sync', 'commitlog_sync_period', 'commitlog_sync_group_window', "
+                  f"'commitlog_disk_access_mode', 'paxos_variant')\"").stdout
+    ctx["node_settings"] = {l.split("|")[0].strip(): l.split("|")[1].strip()
+                            for l in settings.splitlines() if l.count("|") == 1 and "name" not in l}
     return ctx
 
 
@@ -100,6 +107,8 @@ def main():
     ap.add_argument("--fresh-node", action="store_true")
     ap.add_argument("--compose-project")
     ap.add_argument("--cql-port", type=int)
+    ap.add_argument("--compose-extra", action="append", default=[],
+                    help="another Compose file for --fresh-node, after docker/cassandra/docker-compose.yml")
     args = ap.parse_args()
     cfg = ftlib.Config()
     if args.fresh_node:
@@ -149,6 +158,7 @@ def write_log(path, ctx, cfg, crash, results):
     L = [f"# Failure-test log, single node ({ctx['date_utc']} UTC)", ""]
     L += [f"- Commit: `{ctx['commit']}`{' (with local changes)' if ctx['dirty'] else ''}",
           f"- Cassandra: {' '.join(ctx['cassandra'])}, image `{ctx['image']}`",
+          f"- Node settings: {', '.join(f'`{k}` {v}' for k, v in ctx['node_settings'].items())}",
           f"- hfs: `{ctx['hfs_bin']}`", f"- Host: {ctx['host']}", f"- Run id: `{cfg.run_id}`", ""]
     L += ["| Section 6 row | Test | Result | Seconds |", "| --- | --- | --- | ---: |"]
     if crash:

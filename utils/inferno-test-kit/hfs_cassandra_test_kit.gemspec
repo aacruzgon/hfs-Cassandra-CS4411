@@ -15,6 +15,6 @@ Gem::Specification.new do |spec|
   spec.add_dependency 'inferno_core', '~> 1.4', '>= 1.4.4'
   spec.required_ruby_version = Gem::Requirement.new('>= 3.3.6')
   spec.metadata['inferno_test_kit'] = 'true'
-  spec.files = Dir['lib/**/*.rb', 'config/presets/**/*', 'execution_scripts/**/*', 'LICENSE']
+  spec.files = Dir['lib/**/*.rb', 'config/presets/**/*', 'LICENSE']
   spec.require_paths = ['lib']
 end

@@ -38,7 +38,8 @@ Changed from the template: the example suite is replaced by this kit's suite; th
 (`hl7_validator_service`) and FHIRPath services are removed from `docker-compose.yml`, since no test calls
 profile validation or FHIRPath; every UI service has a memory limit; nginx listens on
 `127.0.0.1:${INFERNO_UI_PORT:-4580}` instead of port 80; the template's GitHub workflows, docs folder,
-requirements spreadsheet and example execution script are left out.
+requirements spreadsheet and `execution_scripts/` directory are left out: CI runs the kit with
+`./run.sh execute`, not with execution scripts.
 
 ## The four groups
 

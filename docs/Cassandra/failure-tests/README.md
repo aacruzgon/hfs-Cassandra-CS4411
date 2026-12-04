@@ -13,9 +13,9 @@ Each section 6 row maps to the test or script that checks it.
 | # | Section 6 row | Single node (8.1) | Three nodes (8.3) |
 | --- | --- | --- | --- |
 | 1 | Intent then crash | `crash_tests::intent_then_crash_is_swept_and_changes_nothing` (precise point); `single/kill9_hfs.py` (random point) | [`cluster/`](cluster/README.md) |
-| 2 | CAS then crash | `crash_tests::cas_then_crash_on_create_is_readable_at_once_and_indexed_after_the_sweep` (precise point; PR #181 adds the search checks and the update case); `sweeper.rs` `a_crash_after_the_cas_heals_within_poll_plus_grace` (the running sweeper's bound); `single/kill9_hfs.py` (random point) | [`cluster/`](cluster/README.md) |
+| 2 | CAS then crash | `crash_tests::cas_then_crash_on_create_is_readable_at_once_and_indexed_after_the_sweep` and `cas_then_crash_on_update_is_hidden_from_search_until_the_sweep` (precise point; search and `count` before and after the sweep); `sweeper.rs` `a_crash_after_the_cas_heals_within_poll_plus_grace` (the running sweeper's bound); `single/kill9_hfs.py` (random point) | [`cluster/`](cluster/README.md) |
 | 3 | Batch partially applied | n/a: a cluster row | [`cluster/`](cluster/README.md) |
-| 4 | Concurrent updates | `single/row04_concurrent_updates.py` (32 clients through `hfs`, with and without `If-Match`); `crash_tests::concurrent_updates_end_with_the_index_equal_to_a_fresh_extraction` (32 unconditional writers in process; PR #181 adds the `If-Match` case) | [`cluster/`](cluster/README.md) (accepts 504) |
+| 4 | Concurrent updates | `single/row04_concurrent_updates.py` (32 clients through `hfs`, with and without `If-Match`); `crash_tests::concurrent_updates_end_with_the_index_equal_to_a_fresh_extraction` (32 unconditional writers in process) | [`cluster/`](cluster/README.md) (accepts 504) |
 | 5 | CAS then crash, then superseded | `crash_tests::cas_then_crash_then_superseded_loses_no_version_and_leaves_no_old_row`, `two_crashes_in_a_row_lose_nothing`; `single/kill9_hfs.py` | [`cluster/`](cluster/README.md) |
 | 6 | Sweeper outage | `crash_tests::sweeper_outage_processes_two_hour_old_intents_on_startup` | [`cluster/`](cluster/README.md) |
 | 7 | Stale batch ordering | `crash_tests::stale_batch_ordering_ignores_the_late_writer` | [`cluster/`](cluster/README.md) |

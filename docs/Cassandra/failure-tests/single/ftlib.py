@@ -56,7 +56,7 @@ def env(name, default=None):
 
 
 class Config:
-    def __init__(self):
+    def __init__(self, check_node=True):
         self.container = env("FT_CONTAINER")
         self.cql = env("FT_CQL")
         self.hfs_bin = env("FT_HFS_BIN")
@@ -67,6 +67,32 @@ class Config:
         os.makedirs(self.out, exist_ok=True)
         if self.cql.endswith(":59042"):
             sys.exit("FT_CQL names the shared dev node (59042): use a node of your own")
+        if check_node:
+            self.check_node()
+
+    def check_node(self):
+        """Exits unless FT_CQL reaches FT_CONTAINER's native port: a host port Docker publishes for the
+        container's 9042, or the container's own address with 9042. Otherwise a script would drain, kill
+        or reconfigure one node while hfs and the consistency check use another, and a row could pass
+        without its node ever changing. run.py calls it after --fresh-node has started the container."""
+        host, _, port = self.cql.rpartition(":")
+        host = host.strip("[]")
+        p = subprocess.run(["docker", "inspect", "-f", "{{json .NetworkSettings}}", self.container],
+                           capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            sys.exit(f"FT_CONTAINER {self.container}: docker inspect failed: {p.stderr.strip()}")
+        net = json.loads(p.stdout)
+        published = [(b.get("HostIp") or "", b.get("HostPort")) for b in (net.get("Ports") or {}).get("9042/tcp") or []]
+        addresses = {n.get("IPAddress") for n in (net.get("Networks") or {}).values()} - {"", None}
+        anywhere = {"", "0.0.0.0", "::"}
+        local = {"127.0.0.1", "localhost", "::1"}
+        ok = (port == "9042" and host in addresses) or any(
+            port == host_port and (host == host_ip or host_ip in anywhere or (host in local and host_ip in local))
+            for host_ip, host_port in published)
+        if not ok:
+            sys.exit(f"FT_CQL {self.cql} does not reach FT_CONTAINER {self.container}, which publishes 9042 on "
+                     f"{[f'{h}:{p}' for h, p in published] or 'no host port'} at {sorted(addresses)}: "
+                     "both must name the same node")
 
     def tenant(self, row):
         # test- prefix: the post-suite check sweeps and checks every test- tenant (RV22).

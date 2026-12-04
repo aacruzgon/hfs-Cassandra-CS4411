@@ -115,11 +115,13 @@ def main():
     ap.add_argument("--compose-extra", action="append", default=[],
                     help="another Compose file for --fresh-node, after docker/cassandra/docker-compose.yml")
     args = ap.parse_args()
-    cfg = ftlib.Config()
+    # The node may not exist before --fresh-node starts it, so FT_CQL is checked against it after.
+    cfg = ftlib.Config(check_node=False)
     if args.fresh_node:
         if not (args.compose_project and args.cql_port):
             sys.exit("--fresh-node needs --compose-project and --cql-port")
         fresh_node(args, cfg)
+    cfg.check_node()
     ctx = context(cfg)
     results, crash = [], None
     if args.crash_tests:

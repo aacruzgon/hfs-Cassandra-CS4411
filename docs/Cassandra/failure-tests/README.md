@@ -25,8 +25,8 @@ Each section 6 row maps to the test or script that checks it.
 | 11 | Node down, RF 3 | n/a: a cluster row | [`cluster/`](cluster/README.md) |
 | 12 | Partition, RF 3 | n/a: a cluster row | [`cluster/`](cluster/README.md) |
 | 13 | Restart | `single/row13_restart.py` | (single node only in section 6's table) |
-| 14 | Node kill, RF 1 | `single/row14_node_kill.py` | n/a: RF 1 |
-| 15 | Tombstone pressure | `single/row15_tombstone_pressure.py` | n/a |
+| 14 | Node kill, RF 1 | `single/row14_node_kill.py`: `row14` checks it under `commitlog_sync: batch`; `row14periodic` records it under `periodic` (see "Rows 14 and 15") | n/a: RF 1 |
+| 15 | Tombstone pressure | `single/row15_tombstone_pressure.py`: `row15` at 100 updates/s; `row15limit` past the limit, a clean 503 (see "Rows 14 and 15") | n/a |
 
 **Why rows 1, 2 and 5 have two tests.** Section 6 says "Helios killed" at a named step of the write path. A real `hfs` process can be killed there only through a fault seam compiled into the binary, and none exists: the checkpoints are `#[cfg(test)]` (`cassandra/mod.rs`). So the precise points are the in-process tests, which RV17 accepted ("Step 5 owns in-process versions of the eight section 6 rows that kill or pause Helios"). `single/kill9_hfs.py` adds what a real process gives: `kill -9` of `hfs` at a random point under load, three times, each followed by the grace-0 sweep and the consistency check. It reports how many in-flight writes each kill caught after their CAS with no version row yet, which is row 2's state.
 
@@ -35,20 +35,37 @@ Each section 6 row maps to the test or script that checks it.
 Each script starts its own `hfs` and writes under its own `test-ft-<row>-<run id>` tenant through the REST API (`X-Tenant-ID`), the way a client does. Each one prints three kinds of line:
 
 - `check: <name> ... PASS|FAIL`;
+- `record: <name> ... held|BROKEN`, a property observed and reported without failing on it (`row14periodic`, and whether `row15limit`'s 503 names the tombstone limit);
 - `measure: <key>=<value>`;
 - `verdict: PASS|FAIL`.
 
-The check and verdict lines must equal `expected/<row>.txt`, whose comment lines quote the section 6 row. The measures are the numbers section 6 and section 7 ask to record. They are not compared, because they vary from run to run.
+The check and verdict lines must equal `expected/<row>.txt`, whose comment lines quote the section 6 row. The measures are the numbers section 6 and section 7 ask to record. They are not compared, because they vary from run to run, and neither are the record lines. The log lists each row's record lines under its measures.
+
+### Rows 14 and 15
+
+Both rows found that section 6's expected outcome does not hold as written, on #193 (2026-12-04, Cassandra 5.0.9, an Apple-silicon Mac), and Alan decided how the scripts treat each.
+
+**Row 14: `batch` is checked, `periodic` is recorded.** Section 6 expects a clean prefix of lost writes and "no index row for a resource whose CAS was lost ... (inferred from the shared commit log, to be measured here)". Under the shipped `commitlog_sync: periodic` the commit log is cut at its last sync, but a table flushed to an SSTable after that sync keeps its writes. After the kill the tables disagree: a resource can read at a version that `vread`, search and `count` do not have, and no intent is left for the sweeper to repair most of it. Forcing that flush 2 s before the kill, `periodic` lost 907 to 1,155 acknowledged writes in 3 of 3 runs, and the consistency check then found 542 to 8,191 defects. With the same flush, `batch` (2 runs) and `group` with a 10 ms window (5 runs) lost no acknowledged write and found no defect. Under `group` and `batch`, Cassandra 5.0.9's commit-log add waits for the sync before any memtable is written, so no flushed table can hold a write that the commit log lost. Alan's decision, option (b): a single node under `periodic` is not durable across tables after a `kill -9`. `batch` closed it in every run, and RF 3 is the production answer. So:
+
+- `row14` runs the test node with `commitlog_sync: batch` and must pass. That is a setting on the test node only: `ftlib.set_commitlog_sync` edits the container's own `cassandra_latest.yaml` and restarts the node. Nothing in `docker/cassandra/` and no backend code changes.
+- `row14periodic` runs the same scenario under `periodic` and records what it finds, lost writes and disagreements included, without failing the job.
+- The benchmark stays on `periodic`, which ADR-aacruzgon-0001 took with the shipped `cassandra_latest.yaml` and ADR-aacruzgon-0005 kept over `group` and `batch`. On the Mac under this load, `batch` acknowledged about 195 writes/s at a p50 of 38 ms, against `periodic`'s 770 writes/s at 10 ms. Those figures are not benchmark numbers (ADR-aacruzgon-0002).
+
+**Row 15: a clean 503 past the limit, success at 100 updates/s.** Every update leaves tombstones in its type's `resources_by_type` partition, which `count` reads, and they stay for `gc_grace_seconds`, 3 h. Once about 100,000 updates of one type fall within 3 h, `count` passes `tombstone_failure_threshold` and `hfs` answers 503 (`READ_TOO_MANY_TOMBSTONES`), as ADR-aacruzgon-0027 G8 predicts. At about 775 updates/s, in 4 runs with `count` a minute apart, the last 200 came after 93,222 to 98,458 updates and the first 503 after 139,744 to 147,680. At 100 updates/s, 10 minutes made 60,072 updates and every check passed; `tablestats` put the largest read of `resources_by_type` at 61,214 tombstones. So the limit depends on the volume within 3 h, not on the rate. Alan's decision: `row15` asserts success at 100 updates/s. `row15limit` asserts that past the limit the failure is clean: a 503 with an OperationOutcome and `Retry-After`, within a bounded time, never a hang or a 500, while `hfs` keeps answering other requests. It reports the update count and tombstones at which the 503 came, as a measured limit for section 7. The OperationOutcome does not name the tombstone limit: it says "Cassandra cannot serve the request right now" (`errors.rs`, `unavailable()`), and the script records that rather than failing on it.
+
+**Which variant runs where.** The nightly job runs all four: `row14`, `row14periodic`, `row15` (10 minutes at 100 updates/s) and `row15limit` (until the first 503, at most 10 minutes). Together they took 18.5 minutes of a 24-minute run on `acruzdebian`, the CI runners' host (2026-12-04). The 3 h case, the volume a slower rate needs to reach the limit, runs in neither the job nor the scripts' defaults. `FT_DURATION` and `FT_RATE` run it by hand.
 
 | Script | What it does | Time on an Apple-silicon Mac |
 | --- | --- | --- |
 | `row04_concurrent_updates.py` | 10 rounds of 32 `PUT`s with `If-Match` on one id, then a stale `If-Match` with no race as a control, then 3 rounds of 32 unconditional `PUT`s on another id. Then the history read by `vread` (Cassandra answers `_history` with 501), a token search, `count`, and the consistency check. | about 1 min |
 | `row13_restart.py` | Loads 60 Patients with three versions each, and deletes one in ten. Records every read and vread, `count` and five searches. Then runs `nodetool drain`, `docker stop` and `docker start`, and compares. The same `hfs` process has to reconnect. | about 1.5 min |
 | `kill9_hfs.py` | Three times: 16 writers create, update and delete; `kill -9` of `hfs` at a random point; the in-flight writes read before any sweep; the grace-0 sweep and the consistency check; then every acknowledged write, `vread` with no gap, search by the current version only, and `count`. | about 6 min |
-| `row14_node_kill.py` | 8 writers through `hfs`, with each acknowledgement time logged. Then `docker kill -s KILL` of the node 12 to 25 s in, and `docker start`. Checks that the lost writes are a suffix of each client's acknowledged writes and fall within 10 s, and that no write sent after a lost acknowledgement survived, a clean cut. Then the bodies; before the sweep, `vread` (only a current version's row may be missing: a CAS that survived its version row, row 2's state) and search for the lost writes; then the sweep and consistency check, `vread` with no gap, search and `count`. Writes every operation to `row14-ops-<run>.jsonl`. | about 4 min |
-| `row15_tombstone_pressure.py` | 1,000 Patients, then 8 clients updating random ones for 10 minutes. Runs `count` every minute, then `count` and a `birthdate` scan paged to its end, then `tablestats` of `resources_by_type`, `date_index` and `date_index_by_end`, and the node log's tombstone warnings. Runs last: its tenant holds so many tombstones that every later consistency check would scan them. | about 12 min |
+| `row14_node_kill.py`, as `row14` | Switches the node to `commitlog_sync: batch` and restarts it. Then 8 writers through `hfs`, with each acknowledgement time logged; `nodetool flush helios resources` 2 s before the kill; `docker kill -s KILL` of the node 12 to 25 s in, and `docker start`. Checks that no acknowledged write was lost (and, if one was, that the lost ones are a suffix of each client's acknowledged writes within 10 s, with a clean cut across clients). Then the bodies; before the sweep, `vread` (only a current version's row may be missing: a CAS that survived its version row, row 2's state) and search for the lost writes; then the sweep and consistency check, every acknowledged write, `vread` with no gap, search and `count`. Writes every operation to `row14-ops-<run>.jsonl`. | about 3 min |
+| `row14_node_kill.py`, as `row14periodic` | The same scenario under `periodic`, which it switches the node back to. The same properties are `record:` lines, which never fail the row; only the node's mode, `hfs` reconnecting and the load are checks. | about 4 min |
+| `row15_tombstone_pressure.py`, as `row15` | 1,000 Patients, then 8 clients updating random ones at 100 updates/s in all for 10 minutes. Runs `count` every minute, then `count` and a `birthdate` scan paged to its end, then `tablestats` of `resources_by_type`, `date_index` and `date_index_by_end`, and the node log's tombstone warnings and aborts. | about 12 min |
+| `row15_tombstone_pressure.py`, as `row15limit` | 1,000 Patients, then 8 clients updating as fast as they go, with `count` every 10 s until it fails (at most 10 minutes). Checks that the failure is a clean 503 within 30 s, stays one, and is tied to the tombstone threshold in the `hfs` and node logs, and that `hfs` keeps answering other requests. Then the date scan, `tablestats` and the logs. Runs last: its tenant is past `tombstone_failure_threshold` on purpose. | about 3 min |
 
-`run.py` runs them in that order, after the crash tests if `--crash-tests` is given. It writes the log as Markdown, `--log`, with the JSON beside it. Its exit status is 1 if any row fails.
+`run.py` runs them in that order, after the crash tests if `--crash-tests` is given. Each of the variants is a row of its own in `--rows` and in the log, with its own `expected/` file. It writes the log as Markdown, `--log`, with the JSON beside it. Its exit status is 1 if any row fails.
 
 ### Setup
 
@@ -80,9 +97,13 @@ python3 docs/Cassandra/failure-tests/single/run.py --fresh-node --compose-projec
 | `FT_ROUNDS`, `FT_UNCOND_ROUNDS` | 10, 3 | Row 4's rounds. |
 | `FT_RESOURCES` | 60 (row 13), 1000 (row 15) | Patients loaded. |
 | `FT_WRITERS`, `FT_KILLS`, `FT_KILL_MIN`, `FT_KILL_MAX` | 8 / 16, 3, 12 / 3, 25 / 10 | Row 14's and `kill9_hfs.py`'s load and kill window, in seconds. |
-| `FT_CLIENTS`, `FT_DURATION`, `FT_RATE`, `FT_PROBE` | 8, 600, 0 (no limit), 60 | Row 15's load. |
+| `FT_FLUSH_BEFORE_KILL`, `FT_FLUSH_LEAD` | `helios resources`, 2 | Row 14's `nodetool flush` arguments, and how many seconds before the kill it runs; `none` for no flush. |
+| `FT_ROW14_RECORD`, `FT_ROW14_SYNC` | set by `run.py` | `1` makes row 14 the recorded variant. `FT_ROW14_SYNC` is the commit-log mode it runs the node with (`batch` or `periodic`); set it in the environment to override `run.py`'s, for a mutant run. |
+| `FT_ROW15_LIMIT` | set by `run.py` | `1` makes row 15 the limit variant. |
+| `FT_CLIENTS`, `FT_DURATION`, `FT_RATE`, `FT_PROBE` | 8, 600, 100 / 0 (no limit), 60 / 10 | Row 15's load: `row15` / `row15limit`. In `row15limit`, `FT_DURATION` is the most it waits for the limit. |
+| `FT_COUNT_BOUND` | 30 | Seconds within which every `row15limit` `count` must answer. |
 
-The `expected/` files assume the defaults: a different `FT_RESOURCES` changes row 15's check names, and a different `FT_KILLS` changes the number of `kill9` checks.
+The `expected/` files assume the defaults: a different `FT_RESOURCES` changes row 15's check names, a different `FT_COUNT_BOUND` changes `row15limit`'s, and a different `FT_KILLS` changes the number of `kill9` checks.
 
 ### The consistency check
 
@@ -98,4 +119,4 @@ The script sets the two variables itself. A check passes only if that test ran o
 
 ## In CI
 
-`.github/workflows/cassandra-failure-tests.yml` runs `single/run.py --crash-tests` on a fresh node. It is report only: it is not a required check. It runs nightly, by dispatch, and on a pull request that changes these scripts or the workflow, and uploads the log, the JSON and every script's output. Its Compose project is `hfs-cassandra-failure`. Its node's host port is 29342 and its `hfs` port 29343, plus 10 × `HFS_CI_SLOT` (`docker/cassandra/README.md`, "CI host ports").
+`.github/workflows/cassandra-failure-tests.yml` runs `single/run.py --crash-tests` on a fresh node, every row and variant above. It is report only: it is not a required check. It is green while the backend behaves as measured on #193: `row14` passes under `batch`, `row15limit` finds a clean 503, and `row14periodic`'s record lines never fail it. It runs nightly, by dispatch, and on a pull request that changes these scripts or the workflow, and uploads the log, the JSON and every script's output. Its Compose project is `hfs-cassandra-failure`. Its node's host port is 29342 and its `hfs` port 29343, plus 10 × `HFS_CI_SLOT` (`docker/cassandra/README.md`, "CI host ports").

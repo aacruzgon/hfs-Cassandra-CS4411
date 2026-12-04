@@ -7,16 +7,21 @@ name: Cassandra failure tests, single node (report only)
 # crash tests (crash_tests.rs, again; the required job runs them too), then
 # row 4 (32 clients with and without If-Match through hfs), row 13 (nodetool
 # drain, stop, start), the random-point kill -9 of hfs (rows 1, 2, 5 and 6,
-# RV17), row 14 (kill -9 of the node under write load) and row 15 (10 minutes
-# of update load, then count and a date scan). docs/Cassandra/failure-tests/
-# README.md maps all 15 rows.
+# RV17), row 14 (kill -9 of the node under write load) in two variants, and
+# row 15 (update load on one type, then count and a date scan) in two.
+# docs/Cassandra/failure-tests/README.md maps all 15 rows, and its "Rows 14
+# and 15" gives the decisions on #193: row14 runs the job's node with
+# commitlog_sync: batch and must pass, row14periodic records the shipped
+# periodic mode's losses without failing; row15 must succeed at 100
+# updates/s, and row15limit must find a clean 503 past the tombstone limit.
 #
 # Report only: it is not a required check and its name is none of theirs.
 # Like the paging job, it goes red when a row fails, so a regression shows,
-# but nothing waits on it. Nightly, by dispatch, and on a pull request that
-# changes the scripts or this file. Row 14 kills and row 13 restarts the job's
-# own node, which is why the job has its own node and does not run inside the
-# required job.
+# but nothing waits on it. It is green while the backend behaves as measured
+# on #193. Nightly, by dispatch, and on a pull request that changes the
+# scripts or this file. Row 14 kills, restarts and reconfigures the job's own
+# node and row 13 restarts it, which is why the job has its own node and does
+# not run inside the required job.
 #
 # Self-hosted with the fork guard (ADR-aacruzgon-0018), actions pinned to a
 # full SHA (ADR-aacruzgon-0022). Light (ADR-aacruzgon-0023, 0080): it builds
@@ -61,7 +66,8 @@ jobs:
     # Fork guard (ADR-aacruzgon-0018).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, hfs-cassandra-light]
-    # A cold build takes up to about 20 minutes; the tests about 30.
+    # A cold build takes up to about 20 minutes; the tests about 25 (24 on
+    # acruzdebian, 2026-12-04).
     timeout-minutes: 90
     env:
       CASSANDRA_BASE_PORT: 29342

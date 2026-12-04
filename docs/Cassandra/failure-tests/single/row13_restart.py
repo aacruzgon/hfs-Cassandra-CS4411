@@ -99,10 +99,13 @@ def main():
         replayed = ftlib.replayed_mutations(ftlib.node_logs(cfg, t1))
         res.measure("commitlog_replayed_mutations", replayed)
 
-        # hfs reconnects by itself (driver recovery); give it up to 180 s.
+        # hfs reconnects by itself (driver recovery); give it up to 180 s. The probe reads a live id, or a
+        # missing one (404) when every id was deleted (FT_RESOURCES=1), so it still reads the node.
+        live = [p for p in ids if p not in deleted]
+        probe, want = (live[0], 200) if live else ("none", 404)
         deadline, back = time.time() + 180, None
         while time.time() < deadline:
-            if ftlib.request(base, "GET", f"/Patient/{ids[1]}", tenant).status == 200:
+            if ftlib.request(base, "GET", f"/Patient/{probe}", tenant).status == want:
                 back = round(time.time() - t1, 1)
                 break
             time.sleep(1)

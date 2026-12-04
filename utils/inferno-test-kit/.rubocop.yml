@@ -11,6 +11,8 @@ AllCops:
 
 Layout/LineLength:
   Max: 132
+  Exclude:
+    - lib/hfs_cassandra_test_kit/rows.rb
 
 Layout/MultilineMethodCallIndentation:
   EnforcedStyle: 'indented'

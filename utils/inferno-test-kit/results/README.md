@@ -1,12 +1,12 @@
 # Recorded runs
 
 The results JSON of `./run.sh execute`, as `inferno execute --outputter json` writes it: one object per
-test, group and suite, with each test's citation as its first message and the requests it made.
+test, group and suite, with each test's citation (spec sentences, design row, and where the expectation is the design's alone) as its first message and the requests it made.
 
 | File | Server | Tests passed | Run |
 | --- | --- | --- | --- |
-| `cassandra.json` | `hfs` on the Cassandra backend, one Cassandra 5.0.9 node (`docker/cassandra/docker-compose.yml`, schema from `docs/Cassandra/schema/`) | 43 of 43 | 2026-12-04 03:48 UTC |
-| `postgres.json` | `hfs` on the PostgreSQL backend (`docker/postgres/docker-compose.yml`, memory limit lowered to 1 GiB for the Mac's Docker budget) | 24 of 43 | 2026-12-04 03:49 UTC |
+| `cassandra.json` | `hfs` on the Cassandra backend, one Cassandra 5.0.9 node (`docker/cassandra/docker-compose.yml`, schema from `docs/Cassandra/schema/`) | 43 of 43 | 2026-12-04 04:13 UTC |
+| `postgres.json` | `hfs` on the PostgreSQL backend (`docker/postgres/docker-compose.yml`, memory limit lowered to 1 GiB for the Mac's Docker budget) | 24 of 43 | 2026-12-04 04:13 UTC |
 
 Both ran against the same `hfs` binary, `cargo build --release -p helios-hfs --features cassandra,postgres` at
 `3681a42c8`, whose `crates/persistence/src/backends/cassandra`, `crates/rest` and `crates/hfs/src` are those of

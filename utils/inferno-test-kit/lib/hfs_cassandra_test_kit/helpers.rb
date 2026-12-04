@@ -67,15 +67,22 @@ module HfsCassandraTestKit
         .map { |e| e.dig('resource', 'id') }
     end
 
-    # GET /metadata, parsed. Tests that need the statement fetch their own
-    # copy, so each can run alone from the UI.
+    # GET /metadata with Inferno's fhir_get_capability_statement, checked as
+    # us-core-test-kit's ConformanceSupportTest checks it, then parsed as JSON
+    # so a test sees exactly the elements the server sent. Tests in group 4
+    # fetch their own copy, so each can run alone from the UI.
     def capability_statement
-      get('metadata', name: nil)
-      assert_status(200)
-      body = json_body
-      assert body.is_a?(Hash) && body['resourceType'] == 'CapabilityStatement',
-             "GET /metadata: expected a CapabilityStatement, got #{request.response_body.to_s[0, 200]}"
-      body
+      fhir_get_capability_statement
+      assert_response_status(200)
+      assert_resource_type(:capability_statement)
+      statement_json
+    end
+
+    # The statement a request returned (the last one by default, or the
+    # `uses_request` one), as parsed JSON.
+    def statement_json(req = request)
+      assert_valid_json(req.response_body)
+      JSON.parse(req.response_body)
     end
 
     def statement_types(statement)
@@ -121,21 +128,53 @@ module HfsCassandraTestKit
     end
   end
 
-  # Builds a test from one row: its id, title, the design row and the R4
-  # sentence it enforces. The citation is the test's description and its
-  # first message, so it is also in the results JSON.
+  # One sentence of the FHIR spec a test relies on: its requirement level as
+  # the page states it ('SHALL', 'SHOULD', 'MAY', 'should (lower case)' or
+  # 'descriptive' for a sentence with no conformance keyword), the sentence
+  # quoted from the page, and the page's URL with its anchor.
+  Spec = Struct.new(:level, :quote, :url) do
+    def markdown
+      "**Spec (#{level}):** \"#{quote}\" ([#{url.delete_prefix('https://hl7.org/fhir/')}](#{url}))"
+    end
+
+    def line
+      "#{level} #{url}: \"#{quote}\""
+    end
+  end
+
+  # Builds a test in the style of inferno-framework/us-core-test-kit: the
+  # description quotes the spec sentences the test checks, with their level
+  # and anchor, then names the rejection-table row of the design document.
+  # The row comes from ROWS by the test's id. `design:` is set when the
+  # expectation comes from the design and not from the spec, and says how
+  # the two relate; `note:` adds context that is neither; `inferno:` names the Inferno
+  # feature the test relies on where that is not obvious. The same citation
+  # is the test's first message, so it is in the results JSON too.
   module CitedTests
-    def cited_test(id, title, row:, spec:, url:, &body)
-      citation = "Rejection-table row: #{row} (#{DESIGN}). Spec: \"#{spec}\" (#{url})."
+    # `makes:` and `uses:` name a request shared between tests (Inferno's
+    # makes_request and uses_request, as us-core-test-kit's capability tests do).
+    def cited_test(id, title, specs:, design: nil, note: nil, inferno: nil, makes: nil, uses: nil, &body)
+      specs = [specs].flatten # not Array(): a Struct splats into its fields
+      row = ROWS.fetch(id)
+      parts = specs.map(&:markdown)
+      parts << "**Design (rejection table, #{DESIGN}):** #{row}"
+      parts << "**Design, not a spec requirement:** #{design}" if design
+      parts << "**Note:** #{note}" if note
+      parts << "**Inferno:** #{inferno}" if inferno
+      message = "Spec: #{specs.map(&:line).join(' | ')}. Design row: #{row}."
+      message += " Design, not a spec requirement: #{design}" if design
+      test_body = body
       test do
         id id
         title title
-        description citation
+        description parts.join("\n\n")
+        makes_request makes if makes
+        uses_request uses if uses
         include Helpers
 
         run do
-          info citation
-          instance_exec(&body)
+          info message
+          instance_exec(&test_body)
         end
       end
     end

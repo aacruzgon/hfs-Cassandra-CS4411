@@ -8,6 +8,11 @@ module HfsCassandraTestKit
   # own five Patients under a fresh `_tag`, which every search ANDs, so a
   # shared server's other data never matches. Must pass on Cassandra and on
   # PostgreSQL.
+  #
+  # Searches use the generic `get` (Inferno HTTP requests) rather than
+  # fhir_search, so the URL is exactly the one the test names: fhir_search
+  # builds the query itself from a params Hash, and these tests need exact
+  # URLs, a repeated key (FHIR's AND) among them. Seeding uses fhir_update.
   class SupportedSearchGroup < Inferno::TestGroup
     extend CitedTests
 
@@ -17,6 +22,9 @@ module HfsCassandraTestKit
                 'the native sort, and keyset paging through `next` links with no duplicate or missing id.'
 
     SEARCH = "#{R4}/search.html".freeze
+    PAGING = Spec.new('SHOULD (paging) and SHALL (the method)',
+                      'Servers SHOULD support paging for the results of a search or history interaction, and if they do, ' \
+                      'they SHALL conform to this method', "#{R4}/http.html#paging").freeze
     SYSTEM = 'urn:hfs-inferno-kit:mrn'.freeze
     COHORT = 'urn:hfs-inferno-kit:cohort'.freeze
 
@@ -45,14 +53,13 @@ module HfsCassandraTestKit
                  'c' => ['2000-02-29', true, true], 'd' => ['2000-12-31', false, false],
                  'e' => ['1945-05-08', false, false] }
         stamps = rows.map do |key, (birth, with_profile, with_source)|
-          meta = { 'tag' => [{ 'system' => COHORT, 'code' => run_suffix }] }
-          meta['profile'] = [profile] if with_profile
-          meta['source'] = source if with_source
-          identifier = key == 'e' ? { 'value' => "e-#{run_suffix}" } : { 'system' => SYSTEM, 'value' => "#{key}-#{run_suffix}" }
-          put_resource("Patient/#{ids[key]}", { 'resourceType' => 'Patient', 'id' => ids[key], 'meta' => meta,
-                                                'identifier' => [identifier], 'birthDate' => birth })
-          assert_status([200, 201])
-          json_body.dig('meta', 'lastUpdated')
+          meta = { tag: [{ system: COHORT, code: run_suffix }] }
+          meta[:profile] = [profile] if with_profile
+          meta[:source] = source if with_source
+          identifier = key == 'e' ? { value: "e-#{run_suffix}" } : { system: SYSTEM, value: "#{key}-#{run_suffix}" }
+          fhir_update(FHIR::Patient.new(id: ids[key], meta:, identifier: [identifier], birthDate: birth), ids[key])
+          assert_response_status([200, 201])
+          resource.meta&.lastUpdated
         end
         stamps.compact.min
       end
@@ -71,8 +78,14 @@ module HfsCassandraTestKit
       end
     end
 
-    def self.search_test(id, title, row:, spec:, url:, &body)
-      cited_test(id, title, row:, spec:, url:) do
+    # One row of the prefix table in search.html#prefix: the second column,
+    # the meaning for a value with a range, such as a date.
+    def self.prefix(code, quote)
+      Spec.new("descriptive, prefix #{code}", quote, "#{SEARCH}#prefix")
+    end
+
+    def self.search_test(id, title, **, &body)
+      cited_test(id, title, **) do
         extend Cohort
 
         instance_exec(&body)
@@ -80,10 +93,9 @@ module HfsCassandraTestKit
     end
 
     search_test :ss_01_id, '_id, alone and as an OR list',
-                row: 'Token search ○, including _id',
-                spec: 'because servers SHALL use exact match with it, there is no system for the _id parameter. ' \
-                      'Note that matches on _id are always case sensitive.',
-                url: "#{SEARCH}#id" do
+                specs: Spec.new('SHALL', 'Note that although the _id parameter has a type of token, because servers SHALL use ' \
+                                         'exact match with it, there is no system for the _id parameter. Note that matches on ' \
+                                         '_id are always case sensitive.', "#{SEARCH}#id") do
       seed_cohort
       expect_matches("_id=#{ids['a']}", %w[a])
       expect_matches("_id=#{ids['a']},#{ids['b']}", %w[a b])
@@ -91,10 +103,17 @@ module HfsCassandraTestKit
     end
 
     search_test :ss_02_identifier, 'identifier as system|code, code, |code and system|',
-                row: 'Token search ○ (in scope)',
-                spec: '[parameter]=[system]|[code]: the value of [code] matches a Coding.code or Identifier.value, and ' \
-                      'the value of [system] matches the system property of the Identifier or Coding',
-                url: "#{SEARCH}#token" do
+                specs: [Spec.new('descriptive', '[parameter]=[code]: the value of [code] matches a Coding.code or ' \
+                                                'Identifier.value irrespective of the value of the system property',
+                                 "#{SEARCH}#token"),
+                        Spec.new('descriptive', '[parameter]=[system]|[code]: the value of [code] matches a Coding.code or ' \
+                                                'Identifier.value, and the value of [system] matches the system property ' \
+                                                'of the Identifier or Coding', "#{SEARCH}#token"),
+                        Spec.new('descriptive', '[parameter]=|[code]: the value of [code] matches a Coding.code or ' \
+                                                'Identifier.value, and the Coding/Identifier has no system property',
+                                 "#{SEARCH}#token"),
+                        Spec.new('descriptive', '[parameter]=[system]|: any element where the value of [system] matches ' \
+                                                'the system property of the Identifier or Coding', "#{SEARCH}#token")] do
       seed_cohort
       pipe = '%7C'
       expect_matches("identifier=#{SYSTEM}#{pipe}a-#{run_suffix}", %w[a])
@@ -106,9 +125,14 @@ module HfsCassandraTestKit
     end
 
     search_test :ss_03_date_prefixes, 'birthdate with eq, ne, gt, lt, ge, le, sa and eb, and partial dates',
-                row: 'Date search ○ (in scope)',
-                spec: 'eq: the range of the search value fully contains the range of the target value',
-                url: "#{SEARCH}#prefix" do
+                specs: [prefix('eq', 'the range of the search value fully contains the range of the target value'),
+                        prefix('ne', 'the range of the search value does not fully contain the range of the target value'),
+                        prefix('gt', 'the range above the search value intersects (i.e. overlaps) with the range of the ' \
+                                     'target value'),
+                        prefix('sa', 'the range of the search value does not overlap with the range of the target value, ' \
+                                     'and the range above the search value contains the range of the target value'),
+                        Spec.new('descriptive', 'If a parameter repeats, such as /Patient?language=FR&language=NL, then this ' \
+                                                'matches a patient who speaks both languages.', "#{SEARCH}#combining")] do
       seed_cohort
       {
         'birthdate=1985' => %w[b], 'birthdate=eq2000' => %w[c d], 'birthdate=2000-02' => %w[c],
@@ -121,10 +145,8 @@ module HfsCassandraTestKit
     end
 
     search_test :ss_04_last_updated, '_lastUpdated with ge and lt around the seed',
-                row: 'Date search ○, including _lastUpdated',
-                spec: 'The search parameter _lastUpdated can be used to select resources based on the last time they ' \
-                      'were changed',
-                url: "#{SEARCH}#lastUpdated" do
+                specs: Spec.new('descriptive', 'The search parameter _lastUpdated can be used to select resources based on ' \
+                                               'the last time they were changed', "#{SEARCH}#lastUpdated") do
       first = seed_cohort
       assert first, 'the seeded resources have no meta.lastUpdated'
       expect_matches("_lastUpdated=ge#{CGI.escape(first)}&#{cohort_tag}", %w[a b c d e])
@@ -133,9 +155,8 @@ module HfsCassandraTestKit
     end
 
     search_test :ss_05_uri, 'URI: _profile and _source match the whole URI',
-                row: 'URI search ○ (in scope: _profile and _source)',
-                spec: 'By default, matches are precise (e.g. case, accent, and escape) sensitive, and the entire URI must match.',
-                url: "#{SEARCH}#uri" do
+                specs: Spec.new('descriptive', 'By default, matches are precise (e.g. case, accent, and escape) sensitive, ' \
+                                               'and the entire URI must match.', "#{SEARCH}#uri") do
       seed_cohort
       expect_matches("_profile=#{CGI.escape(profile)}", %w[a c])
       expect_matches("_source=#{CGI.escape(source)}", %w[b c])
@@ -144,9 +165,8 @@ module HfsCassandraTestKit
     end
 
     search_test :ss_06_native_sort, '_sort=-_lastUpdated, the native order, is served newest first',
-                row: 'Offset pagination; single- and multi-field sorting ✗: _sort is accepted only when it equals the native order',
-                spec: 'Servers can choose how to sort the return results, though they SHOULD honor the _sort parameter.',
-                url: "#{SEARCH}#conformance" do
+                specs: Spec.new('SHOULD', 'Servers can choose how to sort the return results, though they SHOULD honor ' \
+                                          'the _sort parameter.', "#{SEARCH}#conformance") do
       seed_cohort
       search("Patient?#{cohort_tag}&_sort=-_lastUpdated")
       assert_status(200)
@@ -157,10 +177,13 @@ module HfsCassandraTestKit
     end
 
     search_test :ss_07_paging, 'Keyset paging: _count=2 through next links gives every id once',
-                row: 'Cursor (keyset) pagination ○ (in scope)',
-                spec: 'Servers SHOULD support paging for the results of a search or history interaction, and if they do, ' \
-                      'they SHALL conform to this method',
-                url: "#{R4}/http.html#paging" do
+                specs: [PAGING,
+                        Spec.new('SHALL', 'Servers SHALL NOT return more resources than requested, even if they don\'t ' \
+                                          'support paging, but may return less than the client requested.',
+                                 "#{SEARCH}#count")],
+                design: 'the spec gives the paging method (page links) but no sentence that the pages together hold ' \
+                        'each match exactly once; no duplicate and no missing id is the roadmap\'s keyset-paging check ' \
+                        '(Step 8, "Inferno test kit", group 3). Nothing is written while the test pages.' do
       seed_cohort
       url = "Patient?#{cohort_tag}&_count=2"
       seen = []

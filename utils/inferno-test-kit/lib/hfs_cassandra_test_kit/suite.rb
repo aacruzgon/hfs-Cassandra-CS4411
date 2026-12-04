@@ -1,3 +1,4 @@
+require_relative 'rows'
 require_relative 'helpers'
 require_relative 'groups/capability_truth'
 require_relative 'groups/crud_versioning'
@@ -23,6 +24,14 @@ module HfsCassandraTestKit
     DESCRIPTION
 
     input :url, title: 'FHIR server base URL', description: 'The HFS base URL, for example http://127.0.0.1:58080'
+
+    # Both clients point at the same base (Inferno docs, "Making Requests"):
+    # fhir_client for the FHIR interactions (fhir_read, fhir_create, ...),
+    # http_client for the generic get/post/put a test uses when it must send
+    # an exact URL or a header the FHIR methods cannot.
+    fhir_client do
+      url :url
+    end
 
     http_client do
       url :url

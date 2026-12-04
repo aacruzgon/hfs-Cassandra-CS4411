@@ -5,6 +5,14 @@ module HfsCassandraTestKit
   # crates/hfs/tests/cassandra_milestone_a.rs, the current truth on Cassandra.
   # Against PostgreSQL several fail by design: it serves string and reference
   # search, includes, transactions and history.
+  #
+  # The spec requires a statement that "describes the functionality of the
+  # server end-point" (R4 http.html#capabilities, SHALL) and defines each
+  # element descriptively; it has no sentence that forbids listing a
+  # parameter or interaction the server refuses. That the statement lists
+  # only what Cassandra serves is the design's reading ("Capabilities and
+  # rejection": without it "a Cassandra deployment would therefore
+  # over-advertise"), and each test that relies on it says so.
   class CapabilityTruthGroup < Inferno::TestGroup
     extend CitedTests
 
@@ -14,33 +22,56 @@ module HfsCassandraTestKit
       `GET /metadata` lists only token, date and URI search parameters, plus `_list` (and `_in` from R5),
       which REST resolves into `_id`; no string parameters, no reference parameters other than `_in`,
       no `_include` or `_revinclude`, no `transaction` interaction and no history interactions, while
-      `vread`, `readHistory` and `versioning: versioned` stay.
+      `vread`, `readHistory` and `versioning: versioned` stay. The first test fetches the statement and
+      the others read that same response (Inferno's `makes_request` / `uses_request`).
     DESCRIPTION
 
     DEFS = "#{R4}/capabilitystatement-definitions.html".freeze
+    CAPABILITIES = Spec.new('SHALL', 'Applications SHALL return a resource that describes the functionality of the server ' \
+                                     'end-point.', "#{R4}/http.html#capabilities").freeze
+    INTERACTION = Spec.new('descriptive', 'Identifies a restful operation supported by the solution.',
+                           "#{DEFS}#CapabilityStatement.rest.resource.interaction").freeze
+    SEARCH_PARAM = Spec.new('descriptive', 'Search parameters for implementations to support and/or make use of - either ' \
+                                           'references to ones defined in the specification, or additional ones defined ' \
+                                           'for/by the implementation.',
+                            "#{DEFS}#CapabilityStatement.rest.resource.searchParam").freeze
+    # Where the design says the statement must not over-advertise: the bullet
+    # on SearchCapabilityProvider under "Consistency, failure handling and
+    # rejection" in docs/Cassandra/cassandra-discussion.md.
+    SECTION = 'cassandra-discussion.md, "Consistency, failure handling and rejection"'.freeze
+    LISTS_ONLY_SERVED = 'that the statement lists only what the server serves is the design\'s reading of "describes the ' \
+                        "functionality\" (#{SECTION}: otherwise \"a Cassandra deployment would therefore over-advertise\"); " \
+                        'the spec has no sentence that forbids listing something the server refuses.'.freeze
 
     cited_test :ct_01_metadata, 'GET /metadata answers a CapabilityStatement',
-               row: 'all rows: the statement is read to check each of them',
-               spec: 'Applications SHALL return a resource that describes the functionality of the server end-point.',
-               url: "#{R4}/http.html#capabilities" do
-      statement = capability_statement
+               specs: CAPABILITIES,
+               inferno: '`fhir_get_capability_statement` with `makes_request :capability_statement`, as ' \
+                        'us-core-test-kit\'s ConformanceSupportTest does.',
+               makes: :capability_statement do
+      fhir_get_capability_statement(name: :capability_statement)
+      assert_response_status(200)
+      assert_resource_type(:capability_statement)
+      statement = statement_json
       assert statement.dig('rest', 0, 'mode') == 'server', "rest[0].mode is #{statement.dig('rest', 0, 'mode').inspect}"
     end
 
     cited_test :ct_02_search_type_everywhere, 'Every resource type lists search-type',
-               row: 'Token search ○, Date search ○, URI search ○ (in scope)',
-               spec: 'Identifies a restful operation supported by the solution.',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.interaction" do
-      statement = capability_statement
+               specs: [CAPABILITIES, INTERACTION],
+               design: 'the expectation is the design\'s: Cassandra serves search on every type, so the statement ' \
+                       "lists search-type on every type (#{SECTION}: \"Since that commit `/metadata` lists `search-type` " \
+                       'on every type").',
+               uses: :capability_statement do
+      statement = statement_json
       without = statement_types(statement).reject { |t| interaction_codes(t).include?('search-type') }.map { |t| t['type'] }
       assert without.empty?, "types without search-type: #{without.inspect}"
     end
 
     cited_test :ct_03_only_token_date_uri, 'Every listed search parameter is token, date or uri, besides _list and _in',
-               row: 'String, reference, number, quantity, composite search ✗ (rejected with 400)',
-               spec: 'Search parameters for implementations to support and/or make use of',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.searchParam" do
-      statement = capability_statement
+               specs: [CAPABILITIES, SEARCH_PARAM],
+               design: "#{LISTS_ONLY_SERVED} `_list` and, from R5, `_in` (a reference parameter there) are listed " \
+                       'because REST resolves them into `_id` before the backend is called.',
+               uses: :capability_statement do
+      statement = statement_json
       from_r5 = r5_or_later?(statement)
       unserved = statement_types(statement).flat_map { |t| search_params(t) }
         .reject { |name, type| %w[token date uri].include?(type) || name == '_list' || (from_r5 && name == '_in') }
@@ -50,69 +81,78 @@ module HfsCassandraTestKit
     end
 
     cited_test :ct_04_no_text_or_content, 'No _text or _content parameter is listed',
-               row: '_text, _content, _filter, chaining, _has, _include, _revinclude ✗ (_text and _content 501 by name)',
-               spec: 'Search parameters for implementations to support and/or make use of',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.searchParam" do
-      statement = capability_statement
+               specs: [CAPABILITIES, SEARCH_PARAM],
+               design: LISTS_ONLY_SERVED, uses: :capability_statement do
+      statement = statement_json
       listed = statement_types(statement).flat_map { |t| search_params(t) }
         .map(&:first).select { |n| %w[_text _content].include?(n) }.uniq
       assert listed.empty?, "listed: #{listed.inspect}"
     end
 
     cited_test :ct_05_list_everywhere, 'Every resource type lists _list',
-               row: 'note under the table: chain, _list and include resolution are rewritten into _id filters',
-               spec: 'Search parameters for implementations to support and/or make use of',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.searchParam" do
-      statement = capability_statement
+               specs: [Spec.new('descriptive', 'The _list parameter allows for the retrieval of resources that are ' \
+                                               'referenced by a List resource.', "#{R4}/search.html#list"),
+                       SEARCH_PARAM],
+               design: 'the spec does not require `_list`; the design serves it on every type because REST resolves ' \
+                       'it into an `_id` filter (`list_resolver.rs`).',
+               uses: :capability_statement do
+      statement = statement_json
       without = statement_types(statement).reject { |t| search_params(t).any? { |n, _| n == '_list' } }.map { |t| t['type'] }
       assert without.empty?, "types without _list: #{without.inspect}"
     end
 
     cited_test :ct_06_in_from_r5, '_in is listed exactly from R5',
-               row: 'note under the table: _list and, from R5, _in are rewritten into an _id filter',
-               spec: 'The _in parameter is defined in R5 (search.html#_in); R4 and R4B have no such parameter',
-               url: 'https://hl7.org/fhir/R5/search.html#_in' do
-      statement = capability_statement
+               specs: Spec.new('descriptive', 'The standard search parameter _in is used to match resources against ' \
+                                              'active membership in collection resources.',
+                               'https://hl7.org/fhir/R5/search.html#_in'),
+               design: 'R4 defines no `_in` (R4 search.html does not name it); the design lists it from R5 because ' \
+                       'REST resolves it into `_id` (`in_resolver.rs`).',
+               uses: :capability_statement do
+      statement = statement_json
       from_r5 = r5_or_later?(statement)
       wrong = statement_types(statement).reject { |t| search_params(t).any? { |n, _| n == '_in' } == from_r5 }.map { |t| t['type'] }
       assert wrong.empty?, "fhirVersion #{statement['fhirVersion']}: types whose _in listing is wrong: #{wrong.first(20).inspect}"
     end
 
     cited_test :ct_07_no_includes, 'No resource type lists searchInclude or searchRevInclude',
-               row: '_text, _content, _filter, chaining, _has, _include, _revinclude ✗ (_include and _revinclude 501)',
-               spec: 'A list of _include values supported by the server.',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.searchInclude" do
-      statement = capability_statement
+               specs: [CAPABILITIES, Spec.new('descriptive', 'A list of _include values supported by the server.',
+                                              "#{DEFS}#CapabilityStatement.rest.resource.searchInclude")],
+               design: LISTS_ONLY_SERVED, uses: :capability_statement do
+      statement = statement_json
       with = statement_types(statement).select { |t| t.key?('searchInclude') || t.key?('searchRevInclude') }.map { |t| t['type'] }
       assert with.empty?, "types with includes: #{with.first(20).inspect}"
     end
 
     cited_test :ct_08_no_modifier_extension, 'No search parameter carries a modifier extension',
-               row: ':contains, :text, :not, :missing, :of-type, :text-advanced, :above/:below on a URI ✗; :exact ✗',
-               spec: 'Server SHALL reject any search request that contains is suffixed by a modifier that the server ' \
-                     'does not support for that parameter.',
-               url: "#{R4}/search.html#modifiers" do
-      statement = capability_statement
+               specs: [CAPABILITIES,
+                       Spec.new('SHALL', 'Server SHALL reject any search request that contains is suffixed by a modifier ' \
+                                         'that the server does not support for that parameter.',
+                                "#{R4}/search.html#modifiers")],
+               design: 'the R4 CapabilityStatement has no element for modifiers; HFS declares them in an extension on ' \
+                       '`searchParam`, and Cassandra serves no modifier, so the design expects none declared.',
+               uses: :capability_statement do
+      statement = statement_json
       with = statement_types(statement).flat_map { |t| Array(t['searchParam']) }
         .select { |p| p.key?('extension') }.map { |p| p['name'] }.uniq
       assert with.empty?, "parameters with a modifier extension: #{with.first(20).inspect}"
     end
 
     cited_test :ct_09_batch_not_transaction, 'The system interactions list batch and not transaction',
-               row: 'Batch bundles ○ (in scope); Transaction bundles, conditional operations, conditional patch ✗',
-               spec: 'A coded identifier of the operation, supported by the system.',
-               url: "#{DEFS}#CapabilityStatement.rest.interaction" do
-      statement = capability_statement
+               specs: [CAPABILITIES, Spec.new('descriptive', 'A coded identifier of the operation, supported by the system.',
+                                              "#{DEFS}#CapabilityStatement.rest.interaction.code")],
+               design: LISTS_ONLY_SERVED, uses: :capability_statement do
+      statement = statement_json
       system = Array(statement.dig('rest', 0, 'interaction')).map { |i| i['code'] }
       assert system.include?('batch'), "system interactions #{system.inspect} lack batch"
       assert !system.include?('transaction'), "system interactions #{system.inspect} list transaction"
     end
 
     cited_test :ct_10_no_history, 'No history interaction is listed, on any type or the system',
-               row: 'Instance, type and system history; delete history ✗',
-               spec: 'Identifies a restful operation supported by the solution.',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.interaction" do
-      statement = capability_statement
+               specs: [CAPABILITIES, INTERACTION],
+               design: "#{LISTS_ONLY_SERVED} ADR-aacruzgon-0025: \"no history\" means the history interactions, " \
+                       'not `readHistory`.',
+               uses: :capability_statement do
+      statement = statement_json
       with = statement_types(statement)
         .select { |t| interaction_codes(t).intersect?(%w[history-instance history-type]) }.map { |t| t['type'] }
       assert with.empty?, "types with a history interaction: #{with.first(20).inspect}"
@@ -121,10 +161,12 @@ module HfsCassandraTestKit
     end
 
     cited_test :ct_11_vread_versioned, 'Every type lists vread, readHistory true and versioning versioned',
-               row: 'Versioning (vread) ○ (in scope); readHistory stays true (ADR-aacruzgon-0025)',
-               spec: 'A flag for whether the server is able to return past versions as part of the vRead operation.',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.readHistory" do
-      statement = capability_statement
+               specs: [CAPABILITIES,
+                       Spec.new('descriptive', 'A flag for whether the server is able to return past versions as part of ' \
+                                               'the vRead operation.',
+                                "#{DEFS}#CapabilityStatement.rest.resource.readHistory")],
+               uses: :capability_statement do
+      statement = statement_json
       ok = lambda do |t|
         interaction_codes(t).include?('vread') && t['readHistory'] == true && t['versioning'] == 'versioned'
       end
@@ -133,30 +175,38 @@ module HfsCassandraTestKit
     end
 
     cited_test :ct_12_patient_crud, 'Patient lists read, vread, create, update, patch and delete, and updateCreate',
-               row: 'CRUD ○ (in scope); Versioning (vread) ○; Optimistic locking ○',
-               spec: 'Identifies a restful operation supported by the solution.',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.interaction" do
-      patient = statement_type(capability_statement, 'Patient')
+               specs: [CAPABILITIES, INTERACTION,
+                       Spec.new('descriptive', 'A flag to indicate that the server allows or needs to allow the client to ' \
+                                               'create new identities on the server (that is, the client PUTs to a location ' \
+                                               'where there is no existing resource).',
+                                "#{DEFS}#CapabilityStatement.rest.resource.updateCreate")],
+               uses: :capability_statement do
+      patient = statement_type(statement_json, 'Patient')
       missing = %w[read vread create update patch delete] - interaction_codes(patient)
       assert missing.empty?, "Patient lacks #{missing.inspect}"
       assert patient['updateCreate'] == true, "Patient.updateCreate is #{patient['updateCreate'].inspect}"
     end
 
     cited_test :ct_13_no_conditional, 'Patient declares no conditional create, update or delete',
-               row: 'Transaction bundles, conditional operations, conditional patch ✗',
-               spec: 'A flag that indicates that the server supports conditional create.',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.conditionalCreate" do
-      patient = statement_type(capability_statement, 'Patient')
+               specs: [CAPABILITIES,
+                       Spec.new('descriptive', 'A flag that indicates that the server supports conditional create.',
+                                "#{DEFS}#CapabilityStatement.rest.resource.conditionalCreate"),
+                       Spec.new('descriptive', 'A flag that indicates that the server supports conditional update.',
+                                "#{DEFS}#CapabilityStatement.rest.resource.conditionalUpdate"),
+                       Spec.new('descriptive', 'A code that indicates how the server supports conditional delete.',
+                                "#{DEFS}#CapabilityStatement.rest.resource.conditionalDelete")],
+               uses: :capability_statement do
+      patient = statement_type(statement_json, 'Patient')
       assert patient['conditionalCreate'] == false, "conditionalCreate is #{patient['conditionalCreate'].inspect}"
       assert patient['conditionalUpdate'] == false, "conditionalUpdate is #{patient['conditionalUpdate'].inspect}"
       assert patient['conditionalDelete'] == 'not-supported', "conditionalDelete is #{patient['conditionalDelete'].inspect}"
     end
 
     cited_test :ct_14_patient_control, 'Control: Patient lists _id, _lastUpdated, _profile, birthdate, identifier, typed',
-               row: 'Token search ○ including _id; Date search ○ including _lastUpdated; URI search ○ (_profile)',
-               spec: 'It SHALL be the same as the type in the search parameter definition.',
-               url: "#{DEFS}#CapabilityStatement.rest.resource.searchParam.type" do
-      patient = statement_type(capability_statement, 'Patient')
+               specs: Spec.new('SHALL', 'It SHALL be the same as the type in the search parameter definition.',
+                               "#{DEFS}#CapabilityStatement.rest.resource.searchParam.type"),
+               uses: :capability_statement do
+      patient = statement_type(statement_json, 'Patient')
       wanted = %w[_id _lastUpdated _profile birthdate identifier]
       got = search_params(patient).filter_map { |n, t| "#{n}:#{t}" if wanted.include?(n) }.sort
       expected = %w[_id:token _lastUpdated:date _profile:uri birthdate:date identifier:token]

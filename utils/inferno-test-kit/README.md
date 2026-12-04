@@ -4,8 +4,26 @@ This is roadmap row 8.7 (`docs/Cassandra/development-roadmap.md`, Step 8, "Infer
 [Inferno](https://inferno-framework.github.io/docs/) test kit, a Ruby gem outside the cargo workspace,
 that checks an HFS server on the Cassandra backend against what the design says it serves and refuses.
 Every test is written from one row of the rejection table in `docs/Cassandra/cassandra-discussion.md`
-("Scope: the Cassandra column of the capability matrix") and cites the FHIR R4 sentence it enforces.
-The citation is the test's description and its first message, so it is in the results JSON too.
+("Scope: the Cassandra column of the capability matrix").
+
+## How a test cites its grounds
+
+Each test's `description`, in the style of `inferno-framework/us-core-test-kit`'s capability tests, has:
+
+- **Spec**: every FHIR sentence the test relies on, quoted word for word from the page, with its URL and
+  anchor (R4, and R5 for `_in`) and its level as the page states it: SHALL, SHOULD, MAY, lower-case
+  "should", or "descriptive" for a sentence with no conformance keyword;
+- **Design**: the test's row of the rejection table, quoted (`lib/hfs_cassandra_test_kit/rows.rb`);
+- **Design, not a spec requirement**: where the expectation comes from the design and not from the spec,
+  what the spec does say and how the design departs from it (most of groups 1 and 4: the spec lets a server
+  leave these features out, and by default it says servers SHOULD ignore an unsupported search parameter);
+- **Inferno**: the Inferno feature the test relies on, where it is not obvious.
+
+The same citation is the test's first message, so it is in the results JSON too. The kit uses Inferno's
+FHIR methods (`fhir_get_capability_statement`, `fhir_create`, `fhir_read`, `fhir_vread`, `fhir_update`,
+`fhir_delete`, `fhir_transaction`) with `assert_response_status` and `assert_resource_type`, and the generic
+`get`, `post` and `put` only where a test must send an exact URL or a header those methods cannot: the
+searches (modifiers, repeated keys), `If-Match`, and a create whose body carries a client-chosen id.
 
 ## Pins
 

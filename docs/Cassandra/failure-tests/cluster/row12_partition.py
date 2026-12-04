@@ -21,6 +21,17 @@ repair, every resource's history has no gap, its content is one its writers
 sent, no acknowledged write is lost, resources at ALL equal REST, and, after
 the sweeper's wait, search and count are right.
 
+No intent row may be left for the tenant, with one exception, the known gap
+of ADR-aacruzgon-0119 (issue #194): a write whose intent INSERT timed out at
+the partition's start answers 504 and never sends its compare-and-swap, but
+its intent can land on node 1 alone; after the heal the running sweeper's one
+quorum read of that time slice can miss it, and only an hfs restart's
+startup scan (or the 24 h TTL) clears it. Such an intent is recorded on its
+own INFO line, not failed, only when no stored version of the resource
+carries its write_id (its write never applied) and one of this row's own
+requests for that resource answered 504 while it was enqueued
+(ftlib.check_no_intents). Any other leftover intent fails the row.
+
 Part B, section 7's trigger "count off from the live resource count after a
 sub-quorum write". No fault outside the process can land between hfs's
 compare-and-swap and its index batch (that needs a seam in the backend,
@@ -38,7 +49,8 @@ node 1's log shows no hint file opened after handoff went off delivered to
 node 2 or 3. Handoff goes back on after the reads. count through hfs is then
 read 40 times. Run with the
 table's read_repair as it is (BLOCKING), then with read_repair = 'NONE', the
-re-run section 7 asks for, and the setting restored. A measurement for the
+re-run section 7 asks for, and the setting restored.
+ A measurement for the
 report: section 7 says "how long and how often counts as too much is set when
 row 8.3 measures it". After a repair, count must equal the live count.
 """
@@ -173,7 +185,7 @@ def main():
         r.check("no search returned a resource whose identifier is not the value searched for", not load.stale,
                 f"{load.searches} searches; stale: {load.stale[:5]}")
         live = {rid: cur[1] for rid, cur in current.items()}
-        ftlib.check_index_final(r, h, c, ten, live, old_values=load.old_values(live, sample=3))
+        ftlib.check_index_final(r, h, c, ten, live, old_values=load.old_values(live, sample=3), known_gap=True)
 
     def subquorum_case(label):
         tc = ftlib.tenant(f"row12-count-{label}")

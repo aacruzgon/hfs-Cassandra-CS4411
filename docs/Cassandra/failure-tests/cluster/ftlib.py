@@ -71,6 +71,7 @@ class Report:
         os.makedirs(out, exist_ok=True)
         self.t0 = now()
         self.checks, self.measures, self.notes, self.events = [], {}, [], []
+        self.writes_504 = []  # {tenant, id, t0, t1} (epoch s) of writes that answered 504
         self._lock = threading.Lock()
         self._timeline = open(os.path.join(out, "timeline.log"), "a", encoding="utf-8")
         self._requests = open(os.path.join(out, "requests.jsonl"), "a", encoding="utf-8")
@@ -101,6 +102,9 @@ class Report:
             rec["error"] = resp.error
         with self._lock:
             self._requests.write(json.dumps(rec) + "\n")
+            if resp.status == 504 and resp.method in ("PUT", "DELETE"):
+                self.writes_504.append({"tenant": resp.tenant, "id": fields.get("id") or resp.path.rsplit("/", 1)[-1],
+                                        "t0": resp.t0, "t1": resp.t1})
         return rec
 
     def check(self, name, ok, detail="", level="check"):
@@ -320,9 +324,17 @@ class Cluster:
         return rc == 0, took
 
     def pending_intents(self, tenant, n=1):
-        rows = self.select_json(n, f"SELECT JSON id, version_id FROM pending_index_writes WHERE tenant_id = '{tenant}' ALLOW FILTERING;",
-                                consistency="QUORUM")
+        rows = self.select_json(n, "SELECT JSON resource_type, id, version_id, write_id, "
+                                   "toUnixTimestamp(enqueued_at) AS enqueued_ms FROM pending_index_writes "
+                                   f"WHERE tenant_id = '{tenant}' ALLOW FILTERING;", consistency="QUORUM")
         return rows
+
+    def version_write_ids(self, tenant, rtype, rid, n=1):
+        """{version_id: write_id} of every stored version of a resource, at QUORUM."""
+        rows = self.select_json(n, "SELECT JSON version_id, write_id FROM resource_versions WHERE "
+                                   f"tenant_id = '{tenant}' AND resource_type = '{rtype}' AND id = '{rid}';",
+                                consistency="QUORUM")
+        return {row["version_id"]: row.get("write_id") for row in rows}
 
     def wait_no_intents(self, tenant, timeout):
         """Polls until no intent of tenant is left; (seconds or None, last rows)."""
@@ -726,16 +738,70 @@ def statuses_by_phase(records, bounds, ops=None):
     return out
 
 
-def check_index_final(report, hfs, cluster, ten, live, gone=(), old_values=None):
+# The known gap (ADR-aacruzgon-0119, issue #194). A write whose intent INSERT
+# (I1) times out answers 504 and never sends its CAS, but the intent may have
+# landed on fewer than a quorum of replicas (node 1 only, in a partition). The
+# running sweeper reads each time slice once, at LOCAL_QUORUM, and moves its
+# mark past it whether or not rows came back, so such an intent, copied to the
+# other replicas later by hints or repair, stays until its 24 h TTL or the next
+# hfs restart's startup scan. Nothing a client reads depends on it. A leftover
+# intent is that case only when (a) no stored version of its resource carries
+# its write_id, so its write never applied, and (b) one of this row's own
+# requests for that resource answered 504 while the intent was enqueued.
+KNOWN_GAP_SLACK_S = 2.0
+
+
+def classify_leftover_intents(report, cluster, ten, rows):
+    """(known gap, other) of leftover intent rows; see the note above."""
+    known, other, wids = [], [], {}
+    for row in rows:
+        key = (row.get("resource_type"), row.get("id"))
+        if key not in wids:
+            wids[key] = cluster.version_write_ids(ten, *key)
+        applied = row.get("write_id") is not None and row["write_id"] in wids[key].values()
+        enq = (row.get("enqueued_ms") or 0) / 1000
+        answered_504 = [w for w in report.writes_504 if w["tenant"] == ten and w["id"] == row.get("id")
+                        and w["t0"] - KNOWN_GAP_SLACK_S <= enq <= w["t1"] + KNOWN_GAP_SLACK_S]
+        entry = {"id": row.get("id"), "version_id": row.get("version_id"), "write_id": row.get("write_id"),
+                 "enqueued_ms": row.get("enqueued_ms"), "write_applied": applied,
+                 "answered_504": [(report.rel(w["t0"]), report.rel(w["t1"])) for w in answered_504]}
+        (known if (not applied and answered_504 and row.get("write_id")) else other).append(entry)
+    return known, other
+
+
+def check_no_intents(report, cluster, ten, known_gap=False):
+    """After the sweeper's wait, no intent row is left for the tenant. With
+    known_gap, an intent of the known gap above is recorded, not failed (one
+    INFO line naming ADR-aacruzgon-0119 and #194); any other leftover fails."""
+    took, rows = cluster.wait_no_intents(ten, SWEEPER_WAIT_S + 60)
+    known, other = [], rows
+    if took is None and known_gap and rows:
+        known, other = classify_leftover_intents(report, cluster, ten, rows)
+    if took is not None:
+        detail = f"after {took} s"
+    elif known_gap and rows and not other:
+        detail = f"none but the known gap's {len(known)} (the next line)"
+    else:
+        detail = f"left: {other}"
+    report.check("no intent row left for the tenant (sweeper finished)", took is not None or (rows and not other),
+                 detail)
+    if known_gap:
+        report.check("known gap (ADR-aacruzgon-0119, #194): no intent left for a write that answered 504 and "
+                     "never applied", not known,
+                     f"{len(known)} left until the TTL or an hfs restart: {known}" if known else "none",
+                     level="info")
+    return known, other
+
+
+def check_index_final(report, hfs, cluster, ten, live, gone=(), old_values=None, known_gap=False):
     """After the sweeper's wait: no intent left, each live id found by its
     current identifier and nothing else, old values and deleted ids found by
     nobody, and count equal to the live count.
 
     live: {id: current identifier value}; gone: identifier values of deleted
-    resources; old_values: {id: [values no longer current]} (sampled)."""
-    took, rows = cluster.wait_no_intents(ten, SWEEPER_WAIT_S + 60)
-    report.check("no intent row left for the tenant (sweeper finished)", took is not None,
-                 f"after {took} s" if took is not None else f"left: {rows}")
+    resources; old_values: {id: [values no longer current]} (sampled);
+    known_gap: see check_no_intents."""
+    check_no_intents(report, cluster, ten, known_gap=known_gap)
     wrong = []
     for rid, value in live.items():
         resp, hits = hfs.search_ident(ten, value, phase="final")

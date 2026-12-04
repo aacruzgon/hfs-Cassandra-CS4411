@@ -10,6 +10,7 @@ PASS reconciliation: no history gap, every version holds a sent value, no acknow
 PASS resources at ALL equal REST after the heal and repair
 PASS no search returned a resource whose identifier is not the value searched for
 PASS no intent row left for the tenant (sweeper finished)
+INFO known gap (ADR-aacruzgon-0119, #194): no intent left for a write that answered 504 and never applied
 PASS search by each live resource's current identifier returns exactly it
 PASS search by an old or deleted identifier returns nothing
 PASS count equals the live resources, five reads

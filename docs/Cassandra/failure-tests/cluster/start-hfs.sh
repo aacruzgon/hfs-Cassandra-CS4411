@@ -47,7 +47,6 @@ out=${FT_OUT:-$PWD/ft-out}
 name="$project-hfs"
 contacts=${FT_CONTACT_POINTS:-$prefix.11:9042,$prefix.12:9042,$prefix.13:9042}
 data_dir=${FT_HFS_DATA_DIR:-$repo/data}
-[ -f "$data_dir/search-parameters-r4.json" ] || { echo "no search-parameters-r4.json in $data_dir" >&2; exit 1; }
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
@@ -64,6 +63,8 @@ wait_ready() {
 case "${1:-}" in
   start)
     [ -x "$bin" ] || { echo "no hfs binary at $bin" >&2; exit 1; }
+    # Only start needs the data; stop must work without it.
+    [ -f "$data_dir/search-parameters-r4.json" ] || { echo "no search-parameters-r4.json in $data_dir" >&2; exit 1; }
     bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
     # The port must be free: only a refused connection counts (demo/README.md).
     rc=0; curl -s -m 2 -o /dev/null "http://127.0.0.1:$port/metadata" || rc=$?
@@ -80,14 +81,18 @@ case "${1:-}" in
         -e HFS_BASE_URL="http://127.0.0.1:$port" -e HFS_LOG_LEVEL="${HFS_LOG_LEVEL:-info}" \
         --entrypoint /usr/local/bin/hfs-under-test "$image" > /dev/null
       echo "hfs container $name on ${project}_cluster, contact points $contacts"
-      wait_ready || { docker logs --tail 80 "$name" >&2; exit 1; }
+      # Not ready: keep its log, and remove the container this start made, so
+      # the next start finds the port free.
+      wait_ready || { docker logs "$name" > "$out/hfs.log" 2>&1; tail -n 80 "$out/hfs.log" >&2
+                      docker rm -f "$name" >/dev/null 2>&1; exit 1; }
     else
       HFS_STORAGE_BACKEND=cassandra HFS_CASSANDRA_CONTACT_POINTS="$contacts" \
       HFS_DATA_DIR="$data_dir" HFS_SERVER_HOST=127.0.0.1 HFS_SERVER_PORT="$port" HFS_BASE_URL="http://127.0.0.1:$port" \
       HFS_LOG_LEVEL="${HFS_LOG_LEVEL:-info}" nohup "$bin" > "$out/hfs.log" 2>&1 &
       echo $! > "$out/hfs.pid"
       echo "hfs pid $(cat "$out/hfs.pid") on the host, contact points $contacts"
-      wait_ready || { tail -n 80 "$out/hfs.log" >&2; exit 1; }
+      # Not ready: stop the process this start began (its log stays).
+      wait_ready || { tail -n 80 "$out/hfs.log" >&2; kill "$(cat "$out/hfs.pid")" 2>/dev/null; rm -f "$out/hfs.pid"; exit 1; }
     fi
     ;;
   stop)

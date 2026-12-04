@@ -140,20 +140,36 @@ def main():
     ten = ftlib.tenant(f"row11-{a.how}")
     peer = next((n for n in ftlib.NODES if n != a.node), 1)
 
+    stop_ev = threading.Event()
+    threads = []
+
     def body():
+        try:
+            run_row()
+        finally:
+            # Whatever ended the row, its load stops before the report closes.
+            stop_ev.set()
+            for t in threads:
+                t.join(timeout=120)
+
+    def run_row():
         ftlib.preflight(r, c, h)
-        stop_ev = threading.Event()
         workers = [Worker(k, r, h, ten, stop_ev, a.pause) for k in range(a.workers)]
-        threads = [threading.Thread(target=w.loop, daemon=True) for w in workers]
+        threads.extend(threading.Thread(target=w.loop, daemon=True) for w in workers)
         r.event("load started", workers=a.workers)
         for t in threads:
             t.start()
         time.sleep(a.before)
         t_fault = r.event(a.how, node=a.node)
         if a.how != "none":
-            c.docker(a.how, a.node)
+            # The outage is scored only once it is real: the fault command
+            # succeeded and the peer reports the node down.
+            if not c.docker(a.how, a.node):
+                raise ftlib.NotReady(f"docker {a.how} of node {a.node} failed: the fault was not made")
             dn = c.wait_state(a.node, "DN", from_n=peer, timeout=90)
             r.measure("seconds_until_marked_down", dn)
+            if dn is None:
+                raise ftlib.NotReady(f"node {peer} did not see node {a.node} down within 90 s of the {a.how}")
             r.event("marked DN", node=a.node, after_s=dn)
         time.sleep(max(0, a.outage - (ftlib.now() - r.t0 - t_fault)))
         t_start = r.event("start", node=a.node)

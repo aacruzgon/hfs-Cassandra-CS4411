@@ -20,6 +20,6 @@ check: the 503 is an OperationOutcome (issue code transient) with Retry-After ..
 check: hfs keeps answering other requests: metadata, a read, a create, a search, another tenant's count ... PASS
 check: load: every update answered 200, or 409 after the retry budget ... PASS
 check: date scan pages to its end, or ends in a clean 503 ... PASS
-check: hfs logged the tombstone threshold (READ_TOO_MANY_TOMBSTONES) for every 503 count ... PASS
-check: the node log has the tombstone abort ('Scanned over N tombstones during query') ... PASS
+check: hfs logged the tombstone threshold (READ_TOO_MANY_TOMBSTONES) for each 503 count, within its request's time ... PASS
+check: the node log has the tombstone abort for this tenant's resources_by_type ('Scanned over N tombstones during query') ... PASS
 verdict: PASS

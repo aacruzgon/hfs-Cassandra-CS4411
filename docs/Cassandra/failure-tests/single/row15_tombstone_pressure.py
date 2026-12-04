@@ -42,7 +42,11 @@ TABLES = ["resources_by_type", "date_index", "date_index_by_end"]
 # abort (StorageProxy, "Scanned over 100001 tombstones during query").
 HFS_TOMBSTONE_REASON = "READ_TOO_MANY_TOMBSTONES"
 TOMBSTONE_FAILURE_THRESHOLD = 100000  # docker/cassandra/docker-compose.yml, "Unchanged"
-NODE_ABORT = re.compile(r"Scanned over (\d+) tombstones during query")
+# The abort names its query, so it is matched to this row's tenant, as NODE_WARN is.
+NODE_ABORT = re.compile(r"Scanned over (\d+) tombstones during query 'SELECT .* FROM "
+                        r"helios\.resources_by_type WHERE tenant_id = '([^']+)'")
+# The hfs log line's leading UTC timestamp, e.g. 2026-12-04T16:02:56.911608Z.
+HFS_LOG_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z")
 # The node's tombstone_warn_threshold line for a read that succeeded: exact, where `tablestats`'s
 # "Maximum tombstones per slice" is a histogram bucket (88,148, then 105,778).
 NODE_WARN = re.compile(r"Read (\d+) live rows and (\d+) tombstone cells for query SELECT .* FROM "
@@ -108,9 +112,10 @@ def main():
                 return sum(statuses.values())
 
         def timed_count():
-            t = time.monotonic()
+            """The count's answer, its seconds, and its wall-clock window (to find its hfs log line)."""
+            t, wall = time.monotonic(), time.time()
             r = ftlib.request(base, "GET", "/Patient?_summary=count", tenant, timeout=120.0)
-            return r, round(time.monotonic() - t, 2)
+            return r, round(time.monotonic() - t, 2), (round(wall, 3), round(time.time(), 3))
 
         t0 = time.monotonic()
         threads = ftlib.run_writers(clients, updater, stop)
@@ -122,9 +127,10 @@ def main():
                 continue
             next_probe += probe_every
             done = updates()
-            r, secs = timed_count()
+            r, secs, wall = timed_count()
             rbt = ftlib.tablestats(cfg, "resources_by_type")
             probes.append({"t": round(time.monotonic() - t0), "updates": done, "status": r.status, "seconds": secs,
+                           "wall": wall,
                            "count": (r.json() or {}).get("total") if r.status == 200 else None,
                            "rbt_max_tombstones_per_slice": rbt.get("max_tombstones_per_slice")})
             print(f"probe: {probes[-1]}", flush=True)
@@ -133,9 +139,10 @@ def main():
                 break
 
         # row15limit creates one more Patient after the limit, which the date scan then finds too.
-        expected = n
+        expected, limit_counts = n, []
         if limit:
-            expected += after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound)
+            created, limit_counts = after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound)
+            expected += created
         stop.set()
         for t in threads:
             t.join(90)
@@ -149,7 +156,7 @@ def main():
                   set(statuses) <= {200, 409}, f"{dict(statuses)}")
 
         if not limit:
-            r, secs = timed_count()
+            r, secs, _ = timed_count()
             total = (r.json() or {}).get("total") if r.status == 200 else None
             res.measure("count_status", r.status)
             res.measure("count_seconds", secs)
@@ -172,7 +179,7 @@ def main():
         for table in TABLES:
             res.measure(f"tablestats_{table}", ftlib.tablestats(cfg, table))
         lines = ftlib.node_logs(cfg, wall_start).splitlines()
-        aborts = [l for l in lines if NODE_ABORT.search(l) or "TombstoneOverwhelmingException" in l]
+        aborts = [l for l in lines if "Scanned over" in l or "TombstoneOverwhelmingException" in l]
         warnings = [l for l in lines if "tombstone cells" in l]
         res.measure("node_log_tombstone_warnings", len(warnings))
         res.measure("node_log_tombstone_aborts", len(aborts))
@@ -180,20 +187,26 @@ def main():
             res.note(line.strip()[:400])
         hfs_reasons = [l for l in open(hfs.log_path, errors="replace") if HFS_TOMBSTONE_REASON in l]
         res.measure("hfs_log_read_too_many_tombstones", len(hfs_reasons))
+        # The node's tombstone_warn_threshold lines for this tenant's resources_by_type reads: exact counts.
+        # An aborted read logs the warning too, with 100,001: a read that succeeded scanned at most 100,000.
+        scanned = [int(m.group(2)) for l in warnings for m in [NODE_WARN.search(l)] if m and m.group(3) == tenant]
+        most = max((t for t in scanned if t <= TOMBSTONE_FAILURE_THRESHOLD), default=None)
         if limit:
-            fails = [p for p in res.measures.get("limit_counts", []) if p["status"] == 503]
-            count_reasons = [l for l in hfs_reasons if 'operation="count"' in l]
-            res.check("hfs logged the tombstone threshold (READ_TOO_MANY_TOMBSTONES) for every 503 count",
-                      fails and len(count_reasons) >= len(fails), f"{len(count_reasons)} for {len(fails)} 503s")
-            # An aborted read logs the warning too, with 100,001: a read that succeeded scanned at most 100,000.
-            scanned = [int(m.group(2)) for l in warnings for m in [NODE_WARN.search(l)] if m and m.group(3) == tenant]
-            res.measure("limit_tombstones_most_in_a_successful_resources_by_type_read",
-                        max((t for t in scanned if t <= TOMBSTONE_FAILURE_THRESHOLD), default=None))
-            thresholds = sorted({int(m.group(1)) for l in aborts for m in [NODE_ABORT.search(l)] if m})
-            res.measure("node_log_abort_scanned_tombstones", thresholds)
-            res.check("the node log has the tombstone abort ('Scanned over N tombstones during query')",
-                      bool(thresholds), f"{len(aborts)} aborts")
+            fails = [c for c in limit_counts if c["status"] == 503]
+            unmatched = match_hfs_log(hfs_reasons, fails)
+            res.check("hfs logged the tombstone threshold (READ_TOO_MANY_TOMBSTONES) for each 503 count, "
+                      "within its request's time", bool(fails) and not unmatched,
+                      f"{len(fails) - len(unmatched)} of {len(fails)} 503s matched; unmatched {unmatched[:3]}")
+            res.measure("limit_tombstones_most_in_a_successful_resources_by_type_read", most)
+            mine = [m for l in aborts for m in [NODE_ABORT.search(l)] if m and m.group(2) == tenant]
+            res.measure("node_log_abort_scanned_tombstones", sorted({int(m.group(1)) for m in mine}))
+            res.check("the node log has the tombstone abort for this tenant's resources_by_type "
+                      "('Scanned over N tombstones during query')",
+                      bool(mine), f"{len(mine)} of {len(aborts)} aborts")
         else:
+            # Section 6 asks only for tombstones per read recorded, which tablestats gives as a histogram
+            # bucket; the node's warnings give the exact number when a read passes tombstone_warn_threshold.
+            res.measure("tombstones_most_in_a_resources_by_type_read", most)
             res.check("no read aborted for tombstones (node log, hfs log)", not aborts and not hfs_reasons,
                       f"node {len(aborts)}, hfs {len(hfs_reasons)}")
     finally:
@@ -213,15 +226,15 @@ def main():
 def after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound):
     """row15limit, once `count` failed (or the load ran its whole duration): the limit's measures, and
     whether the failure is clean and the server keeps answering. The load is still running. Returns
-    the number of Patients it created (1, or 0 if the create failed)."""
+    the number of Patients it created (1, or 0 if the create failed) and every count it made."""
     res.check("count reached the tombstone limit under the load and answered 503",
               failed is not None and failed.status == 503,
               "no failure within FT_DURATION" if failed is None else f"{failed.status} {failed.body[:200]}")
     counts = [dict(p) for p in probes]
     # Two more counts: the failure stays, and stays clean.
     for _ in range(2):
-        r, secs = timed_count()
-        counts.append({"status": r.status, "seconds": secs})
+        r, secs, wall = timed_count()
+        counts.append({"status": r.status, "seconds": secs, "wall": wall})
     res.measure("limit_counts", [{"status": c["status"], "seconds": c["seconds"]} for c in counts])
     ok_before = [p for p in probes if p["status"] == 200]
     if failed is not None:
@@ -268,7 +281,29 @@ def after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound):
     res.check("hfs keeps answering other requests: metadata, a read, a create, a search, another tenant's count",
               answers == {"metadata": 200, "read": 200, "create": 201, "search by identifier": "found",
                           "another tenant's count": 200}, f"{answers}")
-    return 1 if answers["create"] in (200, 201) else 0
+    return (1 if answers["create"] in (200, 201) else 0), counts
+
+
+def match_hfs_log(lines, fails, slack=1.0):
+    """Each 503 count must have its own hfs log line: operation="count" with READ_TOO_MANY_TOMBSTONES,
+    stamped within the request's wall-clock window (plus `slack` seconds each side). Returns the windows
+    of the 503s that found no line; a line serves one 503 only."""
+    import datetime
+    stamps = []
+    for line in lines:
+        m = HFS_LOG_TIME.match(line)
+        if m and 'operation="count"' in line:
+            when = datetime.datetime.fromisoformat(m.group(1)).replace(tzinfo=datetime.timezone.utc)
+            stamps.append(when.timestamp())
+    unmatched = []
+    for c in fails:
+        start, end = c["wall"]
+        hit = next((s for s in stamps if start - slack <= s <= end + slack), None)
+        if hit is None:
+            unmatched.append(c["wall"])
+        else:
+            stamps.remove(hit)
+    return unmatched
 
 
 if __name__ == "__main__":

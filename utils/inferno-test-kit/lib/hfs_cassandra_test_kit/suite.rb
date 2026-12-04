@@ -1,5 +1,6 @@
 require_relative 'helpers'
 require_relative 'groups/capability_truth'
+require_relative 'groups/crud_versioning'
 
 module HfsCassandraTestKit
   class Suite < Inferno::TestSuite
@@ -26,5 +27,6 @@ module HfsCassandraTestKit
     end
 
     group from: :capability_truth
+    group from: :crud_versioning
   end
 end

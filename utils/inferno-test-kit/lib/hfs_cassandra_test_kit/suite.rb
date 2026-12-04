@@ -1,4 +1,5 @@
 require_relative 'helpers'
+require_relative 'groups/capability_truth'
 
 module HfsCassandraTestKit
   class Suite < Inferno::TestSuite
@@ -23,5 +24,7 @@ module HfsCassandraTestKit
     http_client do
       url :url
     end
+
+    group from: :capability_truth
   end
 end

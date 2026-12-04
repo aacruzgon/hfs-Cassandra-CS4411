@@ -492,12 +492,15 @@ class Cluster:
     # files existed).
 
     def handoff(self, n, enable):
-        """nodetool enablehandoff / disablehandoff on node n; True when statushandoff agrees."""
+        """nodetool enablehandoff / disablehandoff on node n; True only when
+        statushandoff itself succeeds and says so explicitly: a status that
+        failed or says neither confirms nothing, either way."""
         rc, out = self.nodetool(n, "enablehandoff" if enable else "disablehandoff", timeout=60)
         rc2, st = self.nodetool(n, "statushandoff", timeout=60)
-        running = rc2 == 0 and "is running" in st and "not running" not in st
-        self.log(f"node {n}: {'enable' if enable else 'disable'}handoff exit {rc}; statushandoff: {st.strip()[:120]}")
-        return rc == 0 and running == enable
+        said = "not running" if "not running" in st else ("running" if "is running" in st else None)
+        self.log(f"node {n}: {'enable' if enable else 'disable'}handoff exit {rc}; statushandoff exit {rc2}: "
+                 f"{st.strip()[:120]}")
+        return rc == 0 and rc2 == 0 and said == ("running" if enable else "not running")
 
     def total_hints(self, n):
         """StorageMetrics TotalHints on node n: hints written since it started."""

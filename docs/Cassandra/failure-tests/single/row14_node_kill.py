@@ -128,19 +128,29 @@ def main():
     else:
         res.check("across clients, no write sent after a lost write's acknowledgement survived (clean cut)", True)
 
-    # No half-applied write: the current row's body is its own version's, and every version up to it reads.
-    body_ok, gaps = True, []
-    for pid, (status, cur, body) in current.items():
-        if status == 200 and body["identifier"][0]["value"] != f"{pid}-v{cur}":
-            body_ok = False
-        if status == 200:
+    # No half-applied write: the current row's body is its own version's. Before the sweep only the current
+    # version's row may be missing: a CAS that survived while its version row, written after it (step 4), was
+    # lost is section 6 row 2's state ("`vread` of N+1 is 404 if the kill came before step 4, and correct
+    # after the sweep"). Every earlier version must read.
+    def vread_gaps():
+        gaps = []
+        for pid, (status, cur, _) in current.items():
+            if status != 200:
+                continue
             for v in range(1, cur + 1):
                 if ftlib.request(base, "GET", f"/Patient/{pid}/_history/{v}", tenant).status != 200:
-                    gaps.append(f"{pid}/{v}")
+                    gaps.append((pid, v, cur))
             if ftlib.request(base, "GET", f"/Patient/{pid}/_history/{cur + 1}", tenant).status != 404:
-                gaps.append(f"{pid}/{cur + 1} not 404")
+                gaps.append((pid, cur + 1, cur))
+        return gaps
+
+    body_ok = all(body["identifier"][0]["value"] == f"{pid}-v{cur}"
+                  for pid, (status, cur, body) in current.items() if status == 200)
     res.check("every read body is its own version's", body_ok)
-    res.check("every surviving version reads with vread, with no gap", not gaps, f"{gaps[:5]}")
+    before = vread_gaps()
+    res.measure("before_sweep_missing_version_rows", len(before))
+    res.check("before the sweep: no version row is missing but a current version's (row 2's state)",
+              all(v == cur for _, v, cur in before), f"{before[:5]}")
 
     # No index row for a lost write, before any sweep.
     lost_values = [f"{op.id}-v{op.version}" for op in lost][:SAMPLE]
@@ -156,6 +166,8 @@ def main():
     ftlib.consistency_check(cfg, res, "after-sweep")
 
     hfs.start()
+    after = vread_gaps()
+    res.check("after the sweep: every surviving version reads with vread, with no gap", not after, f"{after[:5]}")
     live = [pid for pid, (status, cur, _) in current.items() if status == 200]
     missing = []
     for pid in live[:SAMPLE]:

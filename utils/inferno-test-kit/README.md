@@ -37,7 +37,9 @@ Groups 1 and 4 agree row by row with `metadata_through_rest` and `step6_search_r
 
 Docker is the only requirement. `./setup.sh` builds the image and prepares the UI's database.
 
-Headless, which is what CI runs:
+Headless, which is what CI runs (`.github/workflows/inferno-kit.yml`, on GitHub-hosted `ubuntu-24.04`: it
+builds `hfs` with the `cassandra` feature, starts one node, runs the kit, fails unless all 43 tests pass, and
+uploads the results JSON and the `hfs` log):
 
 ```bash
 ./run.sh execute http://127.0.0.1:58080 results-cassandra.json

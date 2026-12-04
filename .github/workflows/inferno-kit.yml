@@ -1,0 +1,157 @@
+name: Inferno test kit (Cassandra)
+
+# Roadmap row 8.7 (docs/Cassandra/development-roadmap.md, Step 8, "Inferno
+# test kit"): the kit in utils/inferno-test-kit runs headless with
+# `inferno execute` against hfs on one Cassandra 5.0.9 node, and the results
+# JSON is uploaded. On a GitHub-hosted runner, as the roadmap says:
+# ADR-aacruzgon-0018 left the Inferno workflows to Step 8, and Alan decided
+# on 2026-12-03 that they run on ubuntu-24.04, like coverage.yml. Report-only:
+# not a required check, so this file may carry a paths filter.
+#
+# The job fails unless every test passed and the results hold exactly
+# EXPECTED_TESTS tests, so a run in which tests skipped or never ran cannot
+# pass (upstream HeliosSoftware/hfs#491: the US Core gate ignored skips).
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - utils/inferno-test-kit/**
+      - crates/persistence/**
+      - crates/rest/**
+      - crates/hfs/**
+      - docs/Cassandra/schema/**
+      - docker/cassandra/**
+      - Cargo.lock
+      - .github/workflows/inferno-kit.yml
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inferno-kit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+  CARGO_INCREMENTAL: 0
+  # The number of tests in the suite (14 + 10 + 7 + 12). Change it with the kit.
+  EXPECTED_TESTS: 43
+  HFS_URL: http://127.0.0.1:58080
+
+jobs:
+  inferno-kit:
+    name: Inferno test kit (Cassandra)
+    # The fork guard every job in this repository carries (ADR-aacruzgon-0018).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang lld pkg-config libssl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-09
+        with:
+          toolchain: stable
+
+      - name: Disk before the build
+        run: df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build hfs (release, cassandra)
+        # Only the cassandra feature: the PostgreSQL contrast is a one-off run
+        # committed in utils/inferno-test-kit/results/. A release build without
+        # debug info keeps target/ near 2 GB on the runner's 14 GB disk.
+        env:
+          RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
+        run: cargo build --locked --release -p helios-hfs --bin hfs --features cassandra
+
+      - name: Start one Cassandra node and apply the schema
+        run: |
+          docker compose -f docker/cassandra/docker-compose.yml up -d --wait --wait-timeout 240
+          docker compose -f docker/cassandra/docker-compose.yml cp docs/Cassandra/schema/keyspace-single-node.cql cassandra:/tmp/
+          docker compose -f docker/cassandra/docker-compose.yml cp docs/Cassandra/schema/schema.cql cassandra:/tmp/
+          docker compose -f docker/cassandra/docker-compose.yml exec -T cassandra cqlsh -f /tmp/keyspace-single-node.cql
+          docker compose -f docker/cassandra/docker-compose.yml exec -T cassandra cqlsh -k helios -f /tmp/schema.cql
+
+      - name: Build the kit's image
+        working-directory: utils/inferno-test-kit
+        run: docker compose build inferno
+
+      - name: Start hfs
+        run: |
+          mkdir -p inferno-results
+          HFS_STORAGE_BACKEND=cassandra \
+          HFS_CASSANDRA_CONTACT_POINTS=127.0.0.1:59042 \
+          HFS_SERVER_PORT=58080 HFS_BASE_URL="$HFS_URL" \
+          ./target/release/hfs > inferno-results/hfs.log 2>&1 &
+          echo "HFS_PID=$!" >> "$GITHUB_ENV"
+          for _ in $(seq 1 60); do
+            if curl -sf -m 2 -o /dev/null "$HFS_URL/metadata"; then exit 0; fi
+            sleep 2
+          done
+          echo "hfs did not answer /metadata in 120 s" >&2
+          cat inferno-results/hfs.log >&2
+          exit 1
+
+      - name: Run the kit headless
+        working-directory: utils/inferno-test-kit
+        run: ./run.sh execute "$HFS_URL" ../../inferno-results/cassandra.json
+
+      - name: Check every test passed, and the count
+        if: always()
+        run: |
+          python3 - inferno-results/cassandra.json <<'EOF'
+          import collections, json, os, sys
+          path = sys.argv[1]
+          if not os.path.exists(path) or os.path.getsize(path) == 0:
+              sys.exit(f"{path} is missing or empty")
+          results = json.load(open(path))
+          tests = [r for r in results if r.get("test_id")]
+          counts = collections.Counter(r["result"] for r in tests)
+          expected = int(os.environ["EXPECTED_TESTS"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("\n| Result | Tests |\n| --- | --- |\n")
+              for result, n in sorted(counts.items()):
+                  summary.write(f"| {result} | {n} |\n")
+              summary.write(f"| expected | {expected} |\n\n")
+              for r in tests:
+                  if r["result"] != "pass":
+                      summary.write(f"- `{r['test_id']}`: {r['result']}: {r.get('result_message', '')}\n")
+          failed = [r["test_id"] for r in tests if r["result"] != "pass"]
+          if failed or len(tests) != expected:
+              sys.exit(f"{len(tests)} tests (expected {expected}); not passed: {failed}")
+          EOF
+
+      - name: Check hfs is still the process that answered
+        if: always()
+        run: kill -0 "$HFS_PID"
+
+      - name: Disk after the run
+        if: always()
+        run: df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results JSON and the hfs log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inferno-kit-cassandra
+          path: inferno-results/
+          if-no-files-found: warn
+
+      - name: Stop hfs and the node
+        if: always()
+        run: |
+          kill "$HFS_PID" 2> /dev/null || true
+          docker compose -f docker/cassandra/docker-compose.yml down -v

@@ -2,6 +2,7 @@ require_relative 'helpers'
 require_relative 'groups/capability_truth'
 require_relative 'groups/crud_versioning'
 require_relative 'groups/declared_rejections'
+require_relative 'groups/supported_search'
 
 module HfsCassandraTestKit
   class Suite < Inferno::TestSuite
@@ -30,5 +31,6 @@ module HfsCassandraTestKit
     group from: :capability_truth
     group from: :crud_versioning
     group from: :declared_rejections
+    group from: :supported_search
   end
 end

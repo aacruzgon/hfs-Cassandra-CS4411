@@ -170,11 +170,15 @@ module HfsCassandraTestKit
 
     cited_test :ct_11_vread_versioned, 'Every type lists vread, readHistory true and versioning versioned',
                specs: [CAPABILITIES,
+                       Spec.new('SHOULD', 'Servers that support this API SHOULD provide full version support - that is, ' \
+                                          'populate and track versionId correctly, support vread, and implement version ' \
+                                          'aware updates.', "#{R4}/http.html#versions"),
                        Spec.new('descriptive', 'A flag for whether the server is able to return past versions as part of ' \
                                                'the vRead operation.',
                                 "#{DEFS}#CapabilityStatement.rest.resource.readHistory")],
-               design: 'the spec makes versioning a server\'s choice (the definition above only describes the flag); that ' \
-                       'every type lists `vread`, `readHistory: true` and `versioning: versioned` is the design\'s ' \
+               design: 'the spec recommends full version support (SHOULD, above) and leaves it the server\'s choice; that ' \
+                       'every type declares it, with `vread`, `readHistory: true` and `versioning: versioned`, is the ' \
+                       'design\'s ' \
                        '"Versioning (vread) | ○ | In scope", and ADR-aacruzgon-0025 keeps `readHistory` true without ' \
                        'history interactions.',
                uses: :capability_statement do

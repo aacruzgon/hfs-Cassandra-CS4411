@@ -148,7 +148,7 @@ def main():
             unknown = {f"{rid}-g{gn}" for gn in load.unknown[rid]}
             seen = {}
             for v in range(2, (g.version or 0) + 1):  # v1 was the setup create
-                vr = h.vread(ten, rid, v, phase="reconcile")
+                vr, _ = h.vread_settled(ten, rid, v, phase="reconcile")
                 if vr.status != 200:
                     problems.append(f"{rid} v{v}: vread {vr.status}")
                     continue

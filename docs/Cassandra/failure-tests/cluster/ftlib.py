@@ -142,7 +142,7 @@ class Report:
 
 
 def render_row_md(r):
-    verdict = ("not run: " + r["aborted"]) if r.get("aborted") else ("passed" if r["passed"] else "FAILED")
+    verdict = ("not run: " + " ".join(r["aborted"].split())) if r.get("aborted") else ("passed" if r["passed"] else "FAILED")
     lines = [f"### {r['row']}: {r['title']} — {verdict}", "",
              f"Expected (roadmap section 6): {r['expected']}", "",
              f"Started {r['started_utc']}, {r['duration_s']:.0f} s, project `{r['project']}`, run `{r['run_id']}`.", "",
@@ -633,6 +633,21 @@ class Hfs:
 
     def vread(self, tenant, rid, v, **rec):
         return self.request("GET", f"/Patient/{rid}/_history/{v}", tenant, op="vread", id=rid, **rec)
+
+    def vread_settled(self, tenant, rid, v, bound_s=None, **rec):
+        """vread of a version known to exist, retried while it answers 404 for
+        up to the sweeper's wait. A write whose outcome was unknown (504) may
+        have applied without its version row, which the sweeper writes: section
+        6's "CAS then crash" row, "vread of N+1 is 404 if the kill came before
+        step 4, and correct after the sweep". (resp, seconds it took to settle,
+        0 when the first answer was not 404.)"""
+        bound = SWEEPER_WAIT_S if bound_s is None else bound_s
+        t0 = now()
+        resp = self.vread(tenant, rid, v, **rec)
+        while resp.status == 404 and now() - t0 < bound:
+            time.sleep(2)
+            resp = self.vread(tenant, rid, v, retry=True, **rec)
+        return resp, (round(now() - t0, 1) if now() - t0 > 0.5 else 0)
 
     def delete(self, tenant, rid, **rec):
         return self.request("DELETE", f"/Patient/{rid}", tenant, op="delete", id=rid, **rec)

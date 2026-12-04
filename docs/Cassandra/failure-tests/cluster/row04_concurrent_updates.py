@@ -15,6 +15,20 @@
   content; a 409 only when the retry budget ran out (ADR-aacruzgon-0024), a
   504 accepted; the versions the round added are exactly the 200s plus the
   504s that applied, one client each, with no gap.
+- in every round: a 412 only when the version moved (R4, R4B and R5
+  http.html#concurrency: "If the version id given in the If-Match header does
+  not match, the server returns a 412 Precondition Failed status code instead
+  of updating the resource"), so a round that added no version answers no 412;
+  and every round adds a version unless some answer was a 504 (all clients
+  sent the current version, or no condition, so a refusal means another
+  client's write won, and a winner answers 200, or 504 when its outcome was
+  unknown).
+
+A version that a 504'd write applied has no version row until the sweeper
+writes it, so its vread may answer 404 until the sweep (section 6, "CAS then
+crash": "vread of N+1 is 404 if the kill came before step 4, and correct
+after the sweep"). The round's vreads retry a 404 for up to the sweeper's
+wait (FT_SWEEPER_WAIT_S, poll plus grace plus a margin) before counting it.
 
 Then, after the sweeper's wait, the final index state: search by the current
 identifier finds the resource, every older value finds nothing, count is 1,
@@ -81,7 +95,7 @@ def main():
         written = ["row4-r0"]  # every value the history holds, oldest first
         version_of = {1: "row4-r0"}
         statuses_all = []
-        problems = []
+        problems, progress, false_412, no_winner, settled = [], [], [], [], []
         answered = {}  # every value sent so far -> its status, for a 504 that applies late
         n = 0
         for if_match, rounds in ((True, a.if_match_rounds), (False, a.unconditional_rounds)):
@@ -102,7 +116,9 @@ def main():
                 # Read every version the round added.
                 added = {}
                 for v in range(v0 + 1, (v1 or v0) + 1):
-                    vr = h.vread(ten, rid, v, round=n)
+                    vr, waited = h.vread_settled(ten, rid, v, round=n)
+                    if waited:
+                        settled.append((n, v, vr.status, waited))
                     added[v] = ftlib.Hfs.ident(vr.json) if vr.status == 200 else f"vread {vr.status}"
                     version_of[v] = added[v]
                 bad = [s for s in st if s not in (allowed_cond if if_match else allowed_uncond)]
@@ -124,6 +140,13 @@ def main():
                 for (k, value, v) in winners:
                     if added.get(v) != value:
                         problems.append(f"round {n}: client {k}'s 200 at v{v} is lost (v{v} holds {added.get(v)!r})")
+                if not added and 504 not in st:
+                    progress.append(f"round {n}: no version added, and no answer was a 504: {hist}")
+                if 412 in st and not added:
+                    false_412.append(f"round {n}: {st.count(412)} x 412 while the version stayed at v{v0}, "
+                                     f"the If-Match version")
+                if 200 not in st:
+                    no_winner.append(n)
                 if len(set(added.values())) != len(added):
                     problems.append(f"round {n}: one client's content at two versions {added}")
                 if if_match:
@@ -144,10 +167,16 @@ def main():
                 written += [added[v] for v in sorted(added)]
         r.measure("statuses_all_rounds", ftlib.histogram(statuses_all))
         r.check("every round kept the invariants (winners, versions, contents)", not problems, "; ".join(problems[:8]))
+        r.check("a 412 only when the version moved (no 412 in a round that added no version)", not false_412,
+                "; ".join(false_412[:6]))
+        r.check("every round added a version unless some answer was a 504", not progress, "; ".join(progress[:6]))
+        r.measure("vread_404_until_the_sweep", settled)
+        r.check("every round had a 200 (a round without one is allowed on RF 3 when a 504 answered)", not no_winner,
+                f"rounds with no 200: {len(no_winner)} of {n} {no_winner}", level="info")
         final = h.get(ten, rid, phase="final")
         gaps = []
         for v in range(1, final.version + 1):
-            vr = h.vread(ten, rid, v, phase="final")
+            vr, _ = h.vread_settled(ten, rid, v, phase="final")
             if vr.status != 200:
                 gaps.append((v, vr.status))
         r.check("no history gap: vread of every version 1..current answers 200", not gaps,

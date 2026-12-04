@@ -5,7 +5,9 @@
 # server keeps answering other requests), and report the update count and tombstones at which it
 # happened as a measured limit (the limit_* measures). Whether the OperationOutcome names the tombstone
 # limit is a record line, not a check: errors.rs maps every ReadFailure to "Cassandra cannot serve the
-# request right now".
+# request right now". The issue code `transient` and `Retry-After: 5` are pinned as today's answer, which
+# misleads for a condition lasting up to gc_grace_seconds (3 h); Alan decided (2026-12-04) to fix it after
+# Step 8 with a distinct issue code and retry time, and this file changes with that fix.
 # Defaults: FT_RESOURCES=1000, FT_CLIENTS=8, FT_RATE=0 (no limit), FT_PROBE=10, FT_DURATION=600 (the
 # most it waits for the limit), FT_COUNT_BOUND=30.
 check: the node runs the shipped commit-log mode (periodic) ... PASS

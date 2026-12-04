@@ -242,6 +242,11 @@ def after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound):
     res.measure("limit_503_issue", {"code": issue.get("code"), "diagnostics": issue.get("diagnostics"),
                                     "details": issue.get("details"), "retry_after": retry_after})
     res.measure("limit_503_body", failed.body[:400] if failed is not None else None)
+    # Pins today's answer: issue code `transient` and Retry-After: 5 (crates/rest/src/error.rs). Both mislead
+    # for this condition, which lasts until the tombstones pass gc_grace_seconds (3 h) and compact, so a
+    # retry in 5 s meets the same tombstones. Alan decided (2026-12-04) to report the gap in Step 8 and fix
+    # it after Step 8 with a distinct issue code and retry time carried through the shared error types (own
+    # PR and ADR); this check and expected/row15limit.txt change with that fix.
     res.check("the 503 is an OperationOutcome (issue code transient) with Retry-After",
               body.get("resourceType") == "OperationOutcome" and issue.get("code") == "transient" and retry_after,
               f"{(failed.body[:300] if failed is not None else '')} Retry-After {retry_after}")

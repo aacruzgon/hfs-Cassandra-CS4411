@@ -50,6 +50,22 @@ node 2 or 3. Handoff goes back on after the reads. count through hfs is then
 read 40 times. Run with the
 table's read_repair as it is (BLOCKING), then with read_repair = 'NONE', the
 re-run section 7 asks for, and the setting restored.
+
+The 'NONE' re-run needs hfs's count statement prepared again after the
+ALTER. A prepared statement keeps the table metadata it was prepared with,
+read_repair included (SelectStatement.table; ReadRepair.create reads
+command.metadata().params.readRepair), and an ALTER that changes only
+read_repair does not invalidate it (QueryProcessor.onAlterTable invalidates
+only when TableMetadata.changeAffectsPreparedStatements: columns, indexes,
+default TTL or gc_grace). Restarting hfs is not enough: its PREPARE is
+answered from the node's cache, stale metadata and all
+(QueryProcessor.prepare returns the cached statement; Cassandra 5.0.9). So
+gc_grace_seconds is raised by one second right after read_repair = 'NONE',
+which invalidates the table's prepared statements on every node; hfs's
+driver re-prepares on the Unprepared answer, now with 'NONE'. Before this,
+hfs's count still did blocking read repair under 'NONE'
+(validate-o1, ADR-aacruzgon-0119). The re-run then checks that the count
+reads repaired nothing: nodes 2 and 3 still lack the row after them.
  A measurement for the
 report: section 7 says "how long and how often counts as too much is set when
 row 8.3 measures it". After a repair, count must equal the live count.
@@ -257,6 +273,11 @@ def main():
                     if ip in (c.ip(2), c.ip(3)) and ts >= t_off]
             r.check(f"[{label}] setup: no hint file opened after handoff went off was delivered to nodes 2 and 3 "
                     f"(node 1's log)", not late, f"handoff off at {t_off} ms; late deliveries {late}")
+            if label == "read-repair-none":
+                r.check(f"[{label}] the count reads did no read repair: nodes 2 and 3 still lack the row after them "
+                        f"(each node's own copy, traced)",
+                        after_views == {1: True, 2: False, 3: False} and all(after_local.values()),
+                        f"own copies after the reads {after_views}; served by the node itself {after_local}")
         finally:
             c.docker("unpause", 2)
             c.docker("unpause", 3)
@@ -271,6 +292,29 @@ def main():
                          f"replicas holding the row afterwards {after_views}", level="info")
         return label, tc, live
 
+    def reprepare():
+        """Makes every node drop its prepared statements on resources_by_type,
+        so hfs's count is prepared again with read_repair = 'NONE' (docstring)."""
+        gc = c.table_option("resources_by_type", "gc_grace_seconds")
+        if gc is None:
+            raise RuntimeError("gc_grace_seconds of resources_by_type not read")
+        restore["gc_grace"] = gc
+        applied, rc = c.alter_table("resources_by_type", "gc_grace_seconds", gc + 1)
+        if not applied:
+            raise RuntimeError(f"gc_grace_seconds {gc + 1} not applied (cqlsh exit {rc})")
+        r.log(f"prepared statements on resources_by_type invalidated: gc_grace_seconds {gc} -> {gc + 1}")
+
+    def restore_tables():
+        if "gc_grace" in restore:
+            applied, rc = c.alter_table("resources_by_type", "gc_grace_seconds", restore["gc_grace"])
+            if not applied:
+                raise RuntimeError(f"gc_grace_seconds not restored (cqlsh exit {rc})")
+            restore.pop("gc_grace")
+        applied, rc = c.alter_table("resources_by_type", "read_repair", restore["read_repair"])
+        if not applied:
+            raise RuntimeError(f"read_repair not restored (cqlsh exit {rc})")
+        restore["altered"] = False
+
     def part_b():
         restore["read_repair"] = c.table_option("resources_by_type", "read_repair") or "BLOCKING"
         cases = [subquorum_case("blocking")]
@@ -278,12 +322,10 @@ def main():
         applied, rc = c.alter_table("resources_by_type", "read_repair", "NONE")
         if not applied:
             raise RuntimeError(f"read_repair 'NONE' not applied (cqlsh exit {rc})")
+        reprepare()
         c.schema_agreement()
         cases.append(subquorum_case("read-repair-none"))
-        applied, rc = c.alter_table("resources_by_type", "read_repair", restore["read_repair"])
-        if not applied:
-            raise RuntimeError(f"read_repair not restored (cqlsh exit {rc})")
-        restore["altered"] = False
+        restore_tables()
         c.schema_agreement()
         ok, took = c.repair(1)
         r.check("repair after the count cases", ok, f"{took} s")
@@ -306,6 +348,8 @@ def main():
                 c.heal_all()
                 if restore.get("handoff_off"):
                     c.handoff(1, True)
+                if "gc_grace" in restore:
+                    c.alter_table("resources_by_type", "gc_grace_seconds", restore["gc_grace"])
                 if restore.get("altered"):
                     c.alter_table("resources_by_type", "read_repair", restore["read_repair"])
 

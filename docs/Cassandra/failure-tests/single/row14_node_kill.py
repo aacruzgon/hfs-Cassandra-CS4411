@@ -163,11 +163,16 @@ def main():
     res.measure("failed_answers", sorted({op.status for op in ops if op.acked is None}))
     res.check("load: writes were acknowledged before the kill", len(acked) > 0)
 
-    # Current version of every id the load touched: the read after the restart.
+    # Current version of every id the load touched: the read after the restart. Version 0 stands for a 404,
+    # a confirmed absence; any other failed read (a 503) establishes nothing, so it fails the claim below
+    # instead of passing as version 0.
     current = {}
     for pid in sorted({op.id for op in ops}):
         r = ftlib.request(base, "GET", f"/Patient/{pid}", tenant)
         current[pid] = (r.status, r.etag_version() if r.status == 200 else 0, r.json() if r.status == 200 else None)
+    unread = [(pid, s[0]) for pid, s in current.items() if s[0] not in (200, 404)]
+    claim("before the sweep: every id the load touched reads 200 or 404 (no failed read)", not unread,
+          f"{len(unread)} e.g. {unread[:5]}")
     survived = lambda op: current[op.id][1] >= op.version  # noqa: E731
     lost = [op for op in acked if not survived(op)]
     res.measure("lost_acknowledged_writes", len(lost))
@@ -249,6 +254,9 @@ def main():
     for pid in list(current):
         r = ftlib.request(base, "GET", f"/Patient/{pid}", tenant)
         current[pid] = (r.status, r.etag_version() if r.status == 200 else 0, r.json() if r.status == 200 else None)
+    unread = [(pid, s[0]) for pid, s in current.items() if s[0] not in (200, 404)]
+    claim("after the sweep: every id the load touched reads 200 or 404 (no failed read)", not unread,
+          f"{len(unread)} e.g. {unread[:5]}")
     completed = [pid for pid in current if current[pid][1] != before_versions[pid]]
     res.measure("writes_completed_by_the_sweep", len(completed))
     lost_after = [op for op in acked if current[op.id][1] < op.version]

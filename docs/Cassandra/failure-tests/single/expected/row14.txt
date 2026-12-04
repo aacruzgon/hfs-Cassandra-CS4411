@@ -16,6 +16,7 @@ check: the node runs the commit-log mode this variant asks for ... PASS
 check: every writer stopped before the node restarted ... PASS
 check: hfs serves requests again without a restart ... PASS
 check: load: writes were acknowledged before the kill ... PASS
+check: before the sweep: every id the load touched reads 200 or 404 (no failed read) ... PASS
 check: no acknowledged write was lost ... PASS
 check: lost acknowledged writes were all acknowledged in the last 10 s ... PASS
 check: per client, the surviving writes are a prefix of its acknowledged writes ... PASS
@@ -24,6 +25,7 @@ check: every read body is its own version's ... PASS
 check: before the sweep: no version row is missing but a current version's (row 2's state) ... PASS
 check: before the sweep: a lost write's identifier finds nothing ... PASS
 check: after-sweep: grace-0 sweep and consistency check pass ... PASS
+check: after the sweep: every id the load touched reads 200 or 404 (no failed read) ... PASS
 check: after the sweep: no acknowledged write was lost ... PASS
 check: after the sweep: no resource went back a version ... PASS
 check: after the sweep: every surviving version reads with vread, with no gap ... PASS

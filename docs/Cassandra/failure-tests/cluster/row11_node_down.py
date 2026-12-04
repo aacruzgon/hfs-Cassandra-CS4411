@@ -204,7 +204,8 @@ def main():
         r.event("three UN", node=a.node)
         ok, took = c.repair(a.node)
         t_repaired = r.event("repaired", node=a.node, seconds=took)
-        r.check("restart and repair at once, within 3 h of the stop", ok and (t_repaired - t_fault) < 3 * 3600,
+        r.check("repair at once, with all three nodes up (control: no node stopped)" if a.how == "none" else
+                "restart and repair at once, within 3 h of the stop", ok and (t_repaired - t_fault) < 3 * 3600,
                 f"repair {'ok' if ok else 'failed'} in {took} s; {t_repaired - t_fault:.0f} s after the {a.how}")
         time.sleep(a.after)
         stop_ev.set()
@@ -222,13 +223,16 @@ def main():
         r.measure("unexpected_answers_by_phase", {p: len(v) for p, v in by_phase.items()})
         settle = by_phase.get(bounds[1][0], [])
         rest = [b for p, v in by_phase.items() if p != bounds[1][0] for b in v]
-        r.check(f"every request answered as expected in the first {SETTLE_S} s after the {a.how}", not settle,
+        r.check(f"every request answered as expected in the control's first {SETTLE_S} s (all nodes up)"
+                if a.how == "none" else f"every request answered as expected in the first {SETTLE_S} s after the {a.how}",
+                not settle,
                 f"{len(settle)} unexpected: {settle[:5]}")
         r.check("every request answered as expected before, during and after the outage", not rest,
                 f"{len(rest)} unexpected: {rest[:5]}")
         lwt_down = sum(1 for x in recs if x.get("op") == "update" and x["status"] == 200
                        and t_fault + SETTLE_S <= x["t0"] < t_start)
-        r.check("LWTs continue: If-Match updates answered 200 while the node was down", lwt_down > 0,
+        r.check("LWTs: If-Match updates answered 200 with all three nodes up (control)" if a.how == "none" else
+                "LWTs continue: If-Match updates answered 200 while the node was down", lwt_down > 0,
                 f"{lwt_down} after the first {SETTLE_S} s and before the restart")
 
         # Writes whose outcome was unknown: each resource read until it settles.

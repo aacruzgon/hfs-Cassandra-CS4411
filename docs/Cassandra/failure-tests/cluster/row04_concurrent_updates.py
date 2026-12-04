@@ -82,13 +82,25 @@ def main():
 
         def one(k):
             value = f"{rid}-r{rnd_no}-c{k}"
-            barrier.wait()
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                return  # another client could not start; fire() raises
             resp = h.put(ten, rid, value, if_match=version if if_match else None, round=rnd_no, client=k)
             results[k] = (k, value, resp.status, resp.version)
 
-        threads = [threading.Thread(target=one, args=(k,)) for k in range(a.clients)]
-        for t in threads:
-            t.start()
+        threads, started = [threading.Thread(target=one, args=(k,)) for k in range(a.clients)], []
+        try:
+            for t in threads:
+                t.start()
+                started.append(t)
+        except BaseException:
+            # The clients already started wait at the barrier for the rest:
+            # release them, so the row ends instead of hanging.
+            barrier.abort()
+            for t in started:
+                t.join()
+            raise
         for t in threads:
             t.join()
         return results

@@ -139,8 +139,19 @@ def main():
         for if_match, rounds in ((True, a.if_match_rounds), (False, a.unconditional_rounds)):
             for _ in range(rounds):
                 n += 1
-                before = h.get(ten, rid, round=n)
-                v0 = before.version
+                # The pre-round read must give the version: without it an
+                # If-Match round would go out unconditional (Hfs.put omits the
+                # header for None) and change the resource before the row stops.
+                for _ in range(5):
+                    before = h.get(ten, rid, round=n)
+                    if before.status == 200 and before.version:
+                        break
+                    time.sleep(1)
+                v0 = before.version if before.status == 200 else None
+                if not v0:
+                    problems.append(f"round {n}: no version to start from (the read answered {before.status} "
+                                    f"five times); round not sent")
+                    continue
                 between(v0, ftlib.SettleDeadline(0 if gave_up else None), f"before round {n}")
                 res = fire(rid, v0, n, if_match)
                 time.sleep(1)  # an unknown outcome's CAS may still be landing

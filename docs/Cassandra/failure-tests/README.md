@@ -103,7 +103,7 @@ python3 docs/Cassandra/failure-tests/single/run.py --fresh-node --compose-projec
 | `FT_CLIENTS`, `FT_DURATION`, `FT_RATE`, `FT_PROBE` | 8, 600, 100 / 0 (no limit), 60 / 10 | Row 15's load: `row15` / `row15limit`. In `row15limit`, `FT_DURATION` is the most it waits for the limit. |
 | `FT_COUNT_BOUND` | 30 | Seconds within which every `row15limit` `count` must answer. |
 
-The `expected/` files assume the defaults: a different `FT_RESOURCES` changes row 15's check names, a different `FT_COUNT_BOUND` changes `row15limit`'s, and a different `FT_KILLS` changes the number of `kill9` checks.
+The `expected/` files assume the defaults: a different `FT_RESOURCES` changes row 15's check names, a different `FT_COUNT_BOUND` changes `row15limit`'s, and a different `FT_KILLS` changes the number of `kill9` checks. So `run.py` refuses to run those rows with another value, and says so; run the script directly for one. It also refuses a run with no row and no `--crash-tests`.
 
 ### The consistency check
 

@@ -44,6 +44,13 @@ ROWS = {
     "row15limit": ("row15_tombstone_pressure.py", "15", "Tombstone pressure past the limit (clean 503)",
                    {"FT_ROW15_LIMIT": "1"}),
 }
+# Settings an expected/ file's check names depend on, with the value the file holds. Another value
+# changes the checks a row prints, so the run is refused rather than failed on a mismatch.
+EXPECTED_SETTINGS = {
+    "kill9": {"FT_KILLS": "3"},
+    "row15": {"FT_RESOURCES": "1000"},
+    "row15limit": {"FT_COUNT_BOUND": "30"},
+}
 CRASH_CMD = (
     "cargo test -p helios-persistence --features cassandra --lib -- backends::cassandra::crash_tests "
     "--nocapture --test-threads 4"
@@ -60,14 +67,16 @@ def sh(cmd, **kw):
 
 
 def fresh_node(args, cfg):
-    compose = f"docker compose -p {args.compose_project} -f {os.path.join(REPO, 'docker/cassandra/docker-compose.yml')}"
+    # An argument list, so a Compose file path with a space stays one argument.
+    compose = ["docker", "compose", "-p", args.compose_project, "-f",
+               os.path.join(REPO, "docker/cassandra/docker-compose.yml")]
     for extra in args.compose_extra:
-        compose += f" -f {os.path.abspath(extra)}"
+        compose += ["-f", os.path.abspath(extra)]
     env = dict(os.environ, CASSANDRA_HOST_PORT=str(args.cql_port))
-    for step in (f"{compose} down -v --remove-orphans", f"{compose} up -d --wait --wait-timeout 300"):
-        p = subprocess.run(step, shell=True, env=env, capture_output=True, text=True)
+    for step in (compose + ["down", "-v", "--remove-orphans"], compose + ["up", "-d", "--wait", "--wait-timeout", "300"]):
+        p = subprocess.run(step, env=env, capture_output=True, text=True)
         if p.returncode != 0:
-            sys.exit(f"{step} failed: {p.stderr}")
+            sys.exit(f"{ftlib.quote_cmd(step)} failed: {p.stderr}")
     schema = os.path.join(REPO, "docs/Cassandra/schema")
     for cql, ks in (("keyspace-single-node.cql", []), ("schema.cql", ["-k", "helios"])):
         with open(os.path.join(schema, cql)) as f:
@@ -115,6 +124,17 @@ def main():
     ap.add_argument("--compose-extra", action="append", default=[],
                     help="another Compose file for --fresh-node, after docker/cassandra/docker-compose.yml")
     args = ap.parse_args()
+    rows = [r.strip() for r in args.rows.split(",") if r.strip()]
+    if not rows and not args.crash_tests:
+        sys.exit("nothing to run: --rows names no row and --crash-tests is not given")
+    unknown = [r for r in rows if r not in ROWS]
+    if unknown:
+        sys.exit(f"unknown rows {unknown}; the rows are {', '.join(ROWS)}")
+    for row in rows:
+        for name, value in EXPECTED_SETTINGS.get(row, {}).items():
+            if os.environ.get(name, "").strip() not in ("", value):
+                sys.exit(f"{row}: expected/{row}.txt holds {name}={value}, and {name}={os.environ[name]} changes "
+                         f"its checks; run {ROWS[row][0]} directly for another value")
     # The node may not exist before --fresh-node starts it, so FT_CQL is checked against it after.
     cfg = ftlib.Config(check_node=False)
     if args.fresh_node:
@@ -128,7 +148,7 @@ def main():
         print("== crash tests (crash_tests.rs)", flush=True)
         crash = run_crash_tests(cfg, cfg.out)
         print(f"{crash['summary']}", flush=True)
-    for row in [r.strip() for r in args.rows.split(",") if r.strip()]:
+    for row in rows:
         script, section_row, title, row_env = ROWS[row]
         log_path = os.path.join(cfg.out, f"{row}-{cfg.run_id}.log")
         started = time.time()

@@ -87,7 +87,7 @@ python3 docs/Cassandra/failure-tests/single/run.py --fresh-node --compose-projec
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FT_CONTAINER` | (required) | The node's container: `docker exec`, `kill`, `stop` and `start` act on it. |
-| `FT_CQL` | (required) | `host:port` of its native port, as `hfs` and the consistency check reach it. Every script exits unless it reaches `FT_CONTAINER`: a host port Docker publishes for the container's 9042, or the container's own address with 9042. |
+| `FT_CQL` | (required) | `host:port` of its native port, as `hfs` and the consistency check reach it. Every script exits unless it reaches `FT_CONTAINER`: a host port Docker publishes for the container's 9042, or the container's own address with 9042. A port published on any address (`0.0.0.0`, `::`) counts only with a host on this machine. |
 | `FT_HFS_BIN` | (required) | The `hfs` binary. |
 | `FT_HFS_PORT` | `39080` | The port each script starts `hfs` on. It must be free: a script refuses to start if anything answers there. |
 | `FT_OUT` | `./ft-out` | Logs: `hfs` logs, the consistency-check logs, one JSON file per script, and row 14's operations. |

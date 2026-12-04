@@ -24,6 +24,7 @@ import os
 import random
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -73,9 +74,11 @@ class Config:
 
     def check_node(self):
         """Exits unless FT_CQL reaches FT_CONTAINER's native port: a host port Docker publishes for the
-        container's 9042, or the container's own address with 9042. Otherwise a script would drain, kill
-        or reconfigure one node while hfs and the consistency check use another, and a row could pass
-        without its node ever changing. run.py calls it after --fresh-node has started the container."""
+        container's 9042, or the container's own address with 9042. A port published on any address
+        (0.0.0.0, ::) is the container's only on this machine, so FT_CQL's host must then be this machine.
+        Otherwise a script would drain, kill or reconfigure one node while hfs and the consistency check use
+        another, and a row could pass without its node ever changing. run.py calls it after --fresh-node has
+        started the container."""
         host, _, port = self.cql.rpartition(":")
         host = host.strip("[]")
         p = subprocess.run(["docker", "inspect", "-f", "{{json .NetworkSettings}}", self.container],
@@ -88,7 +91,8 @@ class Config:
         anywhere = {"", "0.0.0.0", "::"}
         local = {"127.0.0.1", "localhost", "::1"}
         ok = (port == "9042" and host in addresses) or any(
-            port == host_port and (host == host_ip or host_ip in anywhere or (host in local and host_ip in local))
+            port == host_port and (host == host_ip or (host in local and host_ip in local)
+                                   or (host_ip in anywhere and this_machine(host)))
             for host_ip, host_port in published)
         if not ok:
             sys.exit(f"FT_CQL {self.cql} does not reach FT_CONTAINER {self.container}, which publishes 9042 on "
@@ -98,6 +102,22 @@ class Config:
     def tenant(self, row):
         # test- prefix: the post-suite check sweeps and checks every test- tenant (RV22).
         return f"test-ft-{row}-{self.run_id}"
+
+
+def this_machine(host):
+    """Whether `host` names this machine: it resolves, and a socket here can bind every address it resolves
+    to (127.0.0.1, localhost, 0.0.0.0, this machine's own LAN address; never another machine's)."""
+    try:
+        found = {info[4][0] for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+    except OSError:
+        return False
+    for address in found:
+        try:
+            with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((address, 0))
+        except OSError:
+            return False
+    return bool(found)
 
 
 # ---------------------------------------------------------------- results

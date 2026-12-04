@@ -80,13 +80,20 @@ if mode == "stream":
             outstanding[0] -= 1
         slots.release()
 
-    start, i = time.time(), 0
+    # Paced from the last batch actually sent, so a wait for a free slot is
+    # not made up afterwards with a burst; the deadline is checked again once
+    # a slot is free, so nothing is sent after it.
+    start, i, next_at = time.time(), 0, time.time()
     while time.time() - start < duration and i < limit:
-        ahead = start + i / rate - time.time()
+        ahead = next_at - time.time()
         if ahead > 0:
             time.sleep(ahead)
         if not slots.acquire(timeout=1):
             continue
+        if time.time() - start >= duration:
+            slots.release()
+            break
+        next_at = time.time() + 1 / rate
         batch = BatchStatement(batch_type=BatchType.LOGGED, consistency_level=ConsistencyLevel.LOCAL_QUORUM)
         batch.add(insert, (tenant, "Patient", lu, f"b{i}"))
         batch.add(insert, (tenant, "Observation", lu, f"b{i}"))

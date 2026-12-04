@@ -15,7 +15,10 @@ The fault is checked, not assumed. A probe written with handoff still on
 shows that the harness sees a hint (TotalHints on node 1 goes up, and once
 node 3 is back node 1's log shows the probe's file delivered). With handoff
 off, TotalHints on nodes 1 and 2 stays put through the revive, and no hint
-file opened after that point is delivered to node 3. Node 3's own copy is
+file opened after that point is delivered to node 3. (That delivery check
+is blind for node 1: its probe's file stays open while node 3 is down, so a
+later hint from node 1 would go into it. TotalHints and node 3's own copy
+cover node 1.) Node 3's own copy is
 then read on node 3 itself (traced, ftlib.own_copy) before any quorum read
 could repair it. Then node 2 is stopped, so every quorum read and the next
 update's Paxos round must use nodes 1 and 3, and node 3's stale copy takes

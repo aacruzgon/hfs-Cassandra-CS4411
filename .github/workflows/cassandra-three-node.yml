@@ -7,7 +7,10 @@ name: Cassandra three nodes (report only)
 # SIMPLE, Unavailable once two replicas are marked down, or a two-partition
 # batch timing out as BATCH_LOG and still applying (PR #90 review,
 # 2026-11-19). This job runs the existing tests there and reports what fails;
-# it does not own row 8.3's failure tests (ADR-aacruzgon-0083).
+# it does not own row 8.3's failure tests (ADR-aacruzgon-0083). Those run here
+# on dispatch only, with failure_tests "also" or "only": section 6's cluster
+# rows (docs/Cassandra/failure-tests/cluster/) through a real hfs in a
+# container on the cluster's network, report only like everything else here.
 #
 # A report, not a check: the job succeeds when tests fail, and its name is in
 # no ruleset. It is a workflow of its own, with no pull_request trigger, so it
@@ -63,6 +66,15 @@ on:
         description: "How many times each test binary runs (a full pass takes seconds; repeats measure the #77 rate)"
         required: false
         default: "5"
+      failure_tests:
+        description: "Section 6's cluster failure tests through hfs (row 8.3): off; also, after the tests and the pause scenarios; or only, without them"
+        type: choice
+        options: ["off", "also", "only"]
+        default: "off"
+      failure_rows:
+        description: "Which failure-test rows (run-all.sh: 4 3 9 11-none 11-stop 11-kill 12, space-separated; empty: all)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -113,7 +125,9 @@ jobs:
     # medium's 20G, but medium also runs on sam-7900x, a developer's desktop,
     # where the containers would sit beside that cap (ADR-aacruzgon-0083).
     runs-on: [self-hosted, hfs-cassandra-heavy]
-    timeout-minutes: 120
+    # 120 minutes, or 180 with the failure tests (their step's own limit is
+    # 75; about 30 minutes expected for every row).
+    timeout-minutes: ${{ (inputs.failure_tests == 'also' || inputs.failure_tests == 'only') && 180 || 120 }}
     env:
       THREE_NODE_PROJECT: hfs-cassandra-3n
       # Each test binary runs this many times on the same cluster: a pass of
@@ -121,6 +135,12 @@ jobs:
       # not a yes or no (0 to 4 race failures per run before PR #83,
       # ADR-aacruzgon-0072; none in run 44758590016 on #83's code).
       THREE_NODE_REPEATS: ${{ inputs.repeats || '5' }}
+      # off (the nightly, and the default), also or only.
+      FAILURE_TESTS: ${{ inputs.failure_tests || 'off' }}
+      # The failure tests' hfs, published on the runner: next to the
+      # cluster's 29642 to 29644 and, like them, unslotted (one run at a
+      # time, concurrency below) and below Linux's ephemeral range.
+      FT_HFS_PORT: 29645
       # This workflow's own .github/ and docker/ (the second checkout below).
       THREE_NODE_JOB_FILES: .three-node-job
       COMPOSE_FILE: .three-node-job/docker/cassandra/docker-compose.cluster.yml:.three-node-job/docker/cassandra/docker-compose.cluster.heap512m.yml
@@ -153,7 +173,18 @@ jobs:
       - name: Check the dispatch inputs
         env:
           REF: ${{ inputs.ref }}
+          FAILURE_ROWS: ${{ inputs.failure_rows }}
         run: |
+          case "$FAILURE_TESTS" in
+            off|also|only) ;;
+            *) printf '::error::failure_tests must be off, also or only, not %q\n' "$FAILURE_TESTS"; exit 1 ;;
+          esac
+          for row in $FAILURE_ROWS; do
+            case "$row" in
+              3|4|9|11-none|11-stop|11-kill|12) ;;
+              *) printf '::error::failure_rows takes 4 3 9 11-none 11-stop 11-kill 12, not %q\n' "$row"; exit 1 ;;
+            esac
+          done
           if ! [[ $THREE_NODE_REPEATS =~ ^([1-9]|1[0-9]|20)$ ]]; then
             printf '::error::repeats must be a whole number from 1 to 20, not %q\n' "$THREE_NODE_REPEATS"
             exit 1
@@ -206,6 +237,7 @@ jobs:
           sparse-checkout: |
             .github
             docker
+            docs/Cassandra/failure-tests
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -233,6 +265,7 @@ jobs:
       - name: Remove leftovers of an earlier run
         run: |
           docker ps -aq --filter "name=^hfs-cassandra-3n-tests-" | xargs -r docker rm -f
+          docker rm -f "$THREE_NODE_PROJECT-hfs" 2>/dev/null || true
           docker compose -p "$THREE_NODE_PROJECT" unpause 2>/dev/null || true
           docker compose -p "$THREE_NODE_PROJECT" down -v --remove-orphans
           echo "THREE_NODE_IMAGE=$(docker compose -p "$THREE_NODE_PROJECT" config --images | sort -u | head -1)" >> "$GITHUB_ENV"
@@ -305,6 +338,7 @@ jobs:
       # executables for the steps below, which run them directly.
       - name: Build tests/cassandra_tests.rs and the --lib tests, and report the memory peak
         id: build
+        if: env.FAILURE_TESTS != 'only'
         run: |
           set -o pipefail
           python3 "$THREE_NODE_JOB_FILES"/.github/scripts/ci-report.py build build-three-node \
@@ -329,6 +363,17 @@ jobs:
                   print("PERSISTENCE_LIB_BIN=" + m["executable"])
           ' | tee -a "$GITHUB_ENV"
           grep -q '^CASSANDRA_TESTS_BIN=' "$GITHUB_ENV" && grep -q '^PERSISTENCE_LIB_BIN=' "$GITHUB_ENV"
+
+      # The hfs binary the failure tests talk to, from the code under test,
+      # in the same target directory, before the cluster starts.
+      - name: Build hfs for the failure tests, and report the memory peak
+        id: build-hfs
+        if: env.FAILURE_TESTS != 'off'
+        run: |
+          python3 "$THREE_NODE_JOB_FILES"/.github/scripts/ci-report.py build build-hfs \
+            "Build: hfs with the Cassandra backend (failure tests)" -- \
+            nice -n 10 cargo build -p helios-hfs --bin hfs --features cassandra
+          test -x "$CARGO_TARGET_DIR/debug/hfs"
 
       # From before the boot to the end: the three nodes and the test
       # containers every 5 s, and the host's MemAvailable.
@@ -421,7 +466,7 @@ jobs:
       # only (continue-on-error), and the reports below read every repeat.
       - name: tests/cassandra_tests.rs against the three nodes
         id: cassandra-tests
-        if: ${{ !cancelled() && steps.schema.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.schema.outcome == 'success' && env.FAILURE_TESTS != 'only' }}
         continue-on-error: true
         timeout-minutes: 45
         env:
@@ -442,7 +487,7 @@ jobs:
       # variables and a node of their own.
       - name: --lib node_tests against the three nodes
         id: lib-tests
-        if: ${{ !cancelled() && steps.schema.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.schema.outcome == 'success' && env.FAILURE_TESTS != 'only' }}
         continue-on-error: true
         timeout-minutes: 35
         env:
@@ -462,11 +507,41 @@ jobs:
       # at ALL (pause-scenarios.sh). It unpauses every node when it ends.
       - name: Pause scenarios (one replica, two, two marked down, a two-partition batch)
         id: pause
-        if: ${{ !cancelled() && steps.schema.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.schema.outcome == 'success' && env.FAILURE_TESTS != 'only' }}
         continue-on-error: true
         timeout-minutes: 15
         run: |
           "$THREE_NODE_JOB_FILES"/.github/scripts/cassandra-three-node/pause-scenarios.sh "$THREE_NODE_OUT/pause"
+
+      # Section 6's cluster rows through hfs (docs/Cassandra/failure-tests/
+      # cluster/README.md): hfs from the code under test in a container on
+      # the cluster's network (start-hfs.sh, as run-tests.sh runs the test
+      # binaries), the scripts from this workflow's commit, the failure-test
+      # log in the step summary and the artifact. Each row ends with every
+      # node up, connected and repaired; heal brings back any node a stopped
+      # row left down. Report only.
+      - name: Failure tests through hfs (roadmap row 8.3)
+        id: failure-tests
+        if: ${{ !cancelled() && steps.schema.outcome == 'success' && env.FAILURE_TESTS != 'off' }}
+        continue-on-error: true
+        timeout-minutes: 75
+        env:
+          FAILURE_ROWS: ${{ inputs.failure_rows }}
+        run: |
+          ft="$THREE_NODE_JOB_FILES/docs/Cassandra/failure-tests/cluster"
+          export FT_PROJECT="$THREE_NODE_PROJECT" FT_SUBNET_PREFIX="$CASSANDRA_CLUSTER_SUBNET_PREFIX" \
+            FT_HFS_MODE=container HFS_URL="http://127.0.0.1:$FT_HFS_PORT" FT_HFS_BIN="$CARGO_TARGET_DIR/debug/hfs" \
+            FT_HFS_DATA_DIR="$GITHUB_WORKSPACE/data" FT_HFS_IMAGE="$THREE_NODE_IMAGE" \
+            FT_OUT="$THREE_NODE_OUT/failure-tests" FT_COMMIT="$CI_REPORT_COMMIT"
+          "$ft/start-hfs.sh" start
+          status=0
+          # Each name was checked in "Check the dispatch inputs".
+          # shellcheck disable=SC2086
+          timeout -k 30 70m "$ft/run-all.sh" "$FT_OUT" $FAILURE_ROWS || status=$?
+          "$ft/start-hfs.sh" stop
+          "$ft/run-all.sh" --heal || true
+          cat "$FT_OUT/failure-test-log.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          exit "$status"
 
       # What each node saw, before anything below can stop it: nodetool
       # status and describecluster from every node, each node's state, its
@@ -524,6 +599,7 @@ jobs:
         if: always()
         run: |
           docker ps -aq --filter "name=^hfs-cassandra-3n-tests-" | xargs -r docker rm -f
+          docker rm -f "$THREE_NODE_PROJECT-hfs" 2>/dev/null || true
           docker compose -p "$THREE_NODE_PROJECT" unpause 2>/dev/null || true
           docker compose -p "$THREE_NODE_PROJECT" down -v --remove-orphans
 
@@ -548,6 +624,10 @@ jobs:
           python3 "$THREE_NODE_JOB_FILES"/.github/scripts/ci-report.py add memory "Memory: the nodes and the test containers" \
             --markdown "$in/memory.md" --json "$in/memory.json"
           python3 "$THREE_NODE_JOB_FILES"/.github/scripts/ci-report.py cas cas "CAS outcome counters, every repeat" "$out"/logs/*.log
+          if [ -f "$out/failure-tests/failure-test-log.md" ]; then
+            python3 "$THREE_NODE_JOB_FILES"/.github/scripts/ci-report.py add failure-tests "Failure tests through hfs (row 8.3)" \
+              --markdown "$out/failure-tests/failure-test-log.md" --json "$out/failure-tests/summary.json"
+          fi
 
       - name: Report the target directory's size
         if: always()

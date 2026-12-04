@@ -9,6 +9,7 @@ PASS every write that answered 504 settled: a read shows whether it applied
 PASS every resource reads back as last acknowledged (live at its version, deleted 410)
 PASS resources at ALL equal REST for every live resource
 PASS every acknowledged write reads back by vread with its content
+PASS every acknowledged delete left its marker: vread of the version after it answers 410
 PASS no intent row left for the tenant (sweeper finished)
 PASS search by each live resource's current identifier returns exactly it
 PASS search by an old or deleted identifier returns nothing

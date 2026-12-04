@@ -48,6 +48,7 @@ class Worker:
         self.live = {}  # id -> (version, value) last acknowledged
         self.gone = {}  # id -> last value, deleted
         self.acked = []  # (id, version, value) of every 2xx write
+        self.deleted = []  # (id, version of its delete marker) of every 2xx delete: a delete is a version
         self.bad = []  # requests that did not answer as expected
         # A write that answered 504 may or may not have applied (issue #77,
         # ADR-aacruzgon-0072 decision 4): it is recorded here, not as bad,
@@ -123,6 +124,7 @@ class Worker:
         elif op == "delete":
             resp = self.h.delete(self.ten, rid, worker=self.k)
             if self.expect(resp, (200, 204), "delete", rid):
+                self.deleted.append((rid, version + 1))
                 self.gone[rid] = self.live.pop(rid)[1]
                 g = self.h.get(self.ten, rid, worker=self.k)
                 self.expect(g, (410,), "read after delete")
@@ -270,6 +272,14 @@ def main():
                 lost.append((rid, v, value, vr.status))
         r.check("every acknowledged write reads back by vread with its content", not lost,
                 f"{len(acked)} acknowledged; lost: {lost[:5]}")
+        deleted = [x for w in workers for x in w.deleted]
+        no_marker = []
+        for rid, v in deleted:
+            vr = h.vread(ten, rid, v, phase="final")
+            if vr.status != 410:
+                no_marker.append((rid, v, vr.status))
+        r.check("every acknowledged delete left its marker: vread of the version after it answers 410", not no_marker,
+                f"{len(deleted)} acknowledged deletes; without a marker: {no_marker[:5]}")
         olds = {}
         for rid, _v, value in acked:
             if rid in live and value != live[rid][1]:

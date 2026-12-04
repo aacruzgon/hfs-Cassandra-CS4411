@@ -124,21 +124,23 @@ def one_kill(cfg, res, rand, n):
     wrong = []
     for pid in live[:SAMPLE]:
         cur = state[pid][1]
+        # A search that failed (a 503, an OperationOutcome) found nothing: it is a failure, not a match or
+        # an empty result.
         found, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{pid}-v{cur}")
-        if found != [pid]:
+        if found != [pid] or err:
             wrong.append((pid, "current", found, err))
         if cur > 1:
             found, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{pid}-v{cur - 1}")
-            if found:
+            if found or err:
                 wrong.append((pid, "earlier", found, err))
     res.check(f"kill{n}: search finds each live resource by its current version only", not wrong, f"{wrong[:3]}")
     deleted = [pid for pid, s in state.items() if s[0] == 410]
     gone = []
     for pid in deleted[:SAMPLE]:
         found, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{pid}-v3")
-        if found:
-            gone.append(pid)
-    res.check(f"kill{n}: search finds no deleted resource", not gone, f"{gone[:5]}")
+        if found or err:
+            gone.append((pid, found, err))
+    res.check(f"kill{n}: search finds no deleted resource", not gone, f"{gone[:3]}")
     total, status = ftlib.count(base, tenant)
     res.check(f"kill{n}: count is the live resources", total == len(live), f"{total} vs {len(live)} ({status})")
     hfs.stop()

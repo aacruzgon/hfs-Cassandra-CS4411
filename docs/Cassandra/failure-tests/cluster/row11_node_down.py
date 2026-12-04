@@ -173,7 +173,7 @@ def main():
 
         bounds = [("before", 0), (f"first {SETTLE_S} s after the {a.how}", t_fault),
                   ("node down", t_fault + SETTLE_S), ("restart and repair", t_start), ("after", t_repaired)]
-        recs = [json.loads(l) for l in open(f"{a.out}/requests.jsonl")]
+        recs = [json.loads(ln) for ln in open(f"{a.out}/requests.jsonl")]
         r.measure("statuses_by_phase", ftlib.statuses_by_phase(recs, bounds))
         bad = sorted((b for w in workers for b in w.bad), key=lambda b: b["t"])
         by_phase = {}
@@ -215,7 +215,7 @@ def main():
         r.check("every acknowledged write reads back by vread with its content", not lost,
                 f"{len(acked)} acknowledged; lost: {lost[:5]}")
         olds = {}
-        for rid, v, value in acked:
+        for rid, _v, value in acked:
             if rid in live and value != live[rid][1]:
                 olds.setdefault(rid, []).append(value)
         olds = {rid: vals[:1] + vals[-2:] for rid, vals in olds.items()}

@@ -28,6 +28,7 @@
 #                                   without them hfs serves only _id,
 #                                   _lastUpdated and the common parameters and
 #                                   ignores identifier with a warning
+#   FT_HFS_CPUS [4]                 the container's CPU limit (its memory limit is 2 GiB)
 #   FT_OUT [./ft-out]               hfs.log goes here
 #
 # hfs keeps its defaults otherwise: request timeout 10 s, connect timeout
@@ -71,7 +72,7 @@ case "${1:-}" in
       image=${FT_HFS_IMAGE:-$(docker inspect -f '{{.Config.Image}}' "$project-cassandra-1-1")}
       docker rm -f "$name" >/dev/null 2>&1 || true
       docker run -d --name "$name" --network "${project}_cluster" \
-        -p "127.0.0.1:$port:8080" --memory 2g --memory-swap 2g \
+        -p "127.0.0.1:$port:8080" --memory 2g --memory-swap 2g --cpus "${FT_HFS_CPUS:-4}" \
         -v "$bin:/usr/local/bin/hfs-under-test:ro" -v "$data_dir:/hfs-data:ro" -w /tmp \
         -e HFS_DATA_DIR=/hfs-data \
         -e HFS_STORAGE_BACKEND=cassandra -e HFS_CASSANDRA_CONTACT_POINTS="$contacts" \

@@ -121,8 +121,8 @@ def main():
             f.write(out)
         try:
             found = json.loads(out.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            raise RuntimeError(f"the read at ALL failed (exit {rc}): {out[-400:]}")
+        except (ValueError, IndexError) as e:
+            raise RuntimeError(f"the read at ALL failed (exit {rc}): {out[-400:]}") from e
         pat, obs = set(found["Patient"]), set(found["Observation"])
         half = sorted(pat ^ obs)
         r.measure("cql_batches", {"sent": len(sent), "acknowledged": len(acked), "errors": len(errors),
@@ -148,7 +148,7 @@ def main():
         r.measure("searches_during_load", load.searches)
         r.check("no search returned a resource whose identifier is not the value searched for",
                 not load.stale, f"{load.searches} searches; stale hits: {load.stale[:5]}")
-        recs = [json.loads(l) for l in open(os.path.join(a.out, "requests.jsonl"))]
+        recs = [json.loads(ln) for ln in open(os.path.join(a.out, "requests.jsonl"))]
         bounds = [("before the kill", 0), ("node down", t_kill), ("after the restart", t_up)]
         r.measure("hfs_statuses_by_phase", ftlib.statuses_by_phase(recs, bounds, ops=("update", "search")))
         ok, took = c.repair(victim)

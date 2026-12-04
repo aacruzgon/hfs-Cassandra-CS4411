@@ -82,7 +82,8 @@ print("| Row | Result | Matches expected/ | Time | Differences from expected/ |"
 print("| --- | --- | --- | ---: | --- |")
 for r in results:
     res = "not run: " + r["aborted"] if r["aborted"] else ("passed" if r["passed"] else "FAILED")
-    diffs = "; ".join(r["differences"]).replace("|", "\\|") or "none"
+    res = " ".join(res.split()).replace("|", "\\|")  # one table row, even when an abort message has newlines
+    diffs = " ".join("; ".join(r["differences"]).split()).replace("|", "\\|") or "none"
     print(f"| {r['row']} | {res} | {'yes' if r['matches_expected'] else 'no'} | {r['duration_s']:.0f} s | {diffs} |")
 print()
 for r in results:

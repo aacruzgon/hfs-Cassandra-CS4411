@@ -516,15 +516,19 @@ jobs:
       # Section 6's cluster rows through hfs (docs/Cassandra/failure-tests/
       # cluster/README.md): hfs from the code under test in a container on
       # the cluster's network (start-hfs.sh, as run-tests.sh runs the test
-      # binaries), the scripts from this workflow's commit, the failure-test
-      # log in the step summary and the artifact. Each row ends with every
-      # node up, connected and repaired; heal brings back any node a stopped
-      # row left down. Report only.
+      # binaries), the scripts from this workflow's commit; the report step
+      # puts the failure-test log in the summary and the artifact. Each row
+      # ends with every node up, connected and repaired; heal brings back any
+      # node a stopped row left down. Report only. Times: every row took
+      # 21 min on acruzdebian (2026-12-04, PR #192's audit, row 9 aborted
+      # early; about 25 min in full); the rows get 45 min, the heal 15 min (its
+      # worst case is about 23 min, every node at its healthcheck limit), and
+      # the step 65 min for both, the hfs start and a margin.
       - name: Failure tests through hfs (roadmap row 8.3)
         id: failure-tests
         if: ${{ !cancelled() && steps.schema.outcome == 'success' && env.FAILURE_TESTS != 'off' }}
         continue-on-error: true
-        timeout-minutes: 75
+        timeout-minutes: 65
         env:
           FAILURE_ROWS: ${{ inputs.failure_rows }}
         run: |
@@ -537,10 +541,9 @@ jobs:
           status=0
           # Each name was checked in "Check the dispatch inputs".
           # shellcheck disable=SC2086
-          timeout -k 30 70m "$ft/run-all.sh" "$FT_OUT" $FAILURE_ROWS || status=$?
+          timeout -k 30 45m "$ft/run-all.sh" "$FT_OUT" $FAILURE_ROWS || status=$?
           "$ft/start-hfs.sh" stop
-          "$ft/run-all.sh" --heal || true
-          cat "$FT_OUT/failure-test-log.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          timeout -k 30 15m "$ft/run-all.sh" --heal || true
           exit "$status"
 
       # What each node saw, before anything below can stop it: nodetool

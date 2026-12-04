@@ -2,10 +2,13 @@
 # date scan" -> "Tombstones scanned per read recorded; no `TombstoneOverwhelmingException`; numbers feed
 # section 7". The tombstone figures are measures (the log), not checks. So is the post-suite consistency
 # check after the load: it scans every partition of resources_by_type, this row's tombstones included.
-# Defaults: FT_RESOURCES=1000, FT_CLIENTS=8, FT_DURATION=600, FT_RATE=0 (no limit).
+# Alan's decision on #193: at 100 updates/s (60,000 updates in 10 minutes, under the 100,000-tombstone
+# threshold within gc_grace_seconds, 3 h) it must succeed. The rate past the limit is row15limit's.
+# Defaults: FT_RESOURCES=1000, FT_CLIENTS=8, FT_DURATION=600, FT_RATE=100.
+check: the node runs the shipped commit-log mode (periodic) ... PASS
 check: setup: every create answered 2xx ... PASS
 check: load: every update answered 200, or 409 after the retry budget ... PASS
 check: count answers 200 with 1000 ... PASS
 check: date scan pages to its end and returns the 1000 Patients once each ... PASS
-check: no TombstoneOverwhelmingException (node log, hfs log) ... PASS
+check: no read aborted for tombstones (node log, hfs log) ... PASS
 verdict: PASS

@@ -1,20 +1,34 @@
 #!/usr/bin/env python3
-"""Row 15, "Tombstone pressure", on the single node (roadmap section 6).
+"""Row 15, "Tombstone pressure", on the single node (roadmap section 6), in two variants.
 
 Section 6: "10 minutes of update load on one resource type, then `count` and a date scan" ->
 "Tombstones scanned per read recorded; no `TombstoneOverwhelmingException`; numbers feed section 7".
 
-Creates FT_RESOURCES Patients (default 1000) through hfs, then FT_CLIENTS clients (default 8) update
-random ones for FT_DURATION seconds (default 600), changing `birthDate` and `gender` each time, at
-FT_RATE updates per second in all (default 0: as fast as the clients go). Every FT_PROBE seconds
-(default 60) it runs `count` and records its status and `tablestats`. After the load: `count`, a
-`birthdate` scan paged to its end, `tablestats` of `resources_by_type`, `date_index` and
-`date_index_by_end`, and the node log's tombstone warnings and `TombstoneOverwhelmingException`s.
-Section 7's first trigger is above 1,000 tombstones per read; Cassandra fails a read at 100,000
-(`tombstone_failure_threshold`, docker/cassandra/docker-compose.yml).
+Measured on #193: the outcome depends on the update rate, not only on the 10 minutes. Every update
+leaves tombstones in its type's `resources_by_type` partition, which `count` reads, and they stay for
+`gc_grace_seconds` (3 h, schema.cql). So once about 100,000 updates of one type fall inside 3 h,
+`count` passes `tombstone_failure_threshold` (100,000) and fails, as ADR-aacruzgon-0027 G8 predicts.
+Alan's decision on #193:
+
+- `row15` (the default) updates at FT_RATE per second in all (default 100) for FT_DURATION seconds
+  (default 600), then checks that `count` answers 200, the date scan pages to its end, and no read
+  was aborted for tombstones.
+- `row15limit` (FT_ROW15_LIMIT=1) updates as fast as the clients go (FT_RATE default 0, no limit; about
+  775 per second on an Apple-silicon Mac) and runs `count` every FT_PROBE seconds (default 10) until it
+  fails, for at most FT_DURATION seconds. It checks that the failure is clean: HTTP 503 with an
+  OperationOutcome and `Retry-After`, within FT_COUNT_BOUND seconds (default 30), never a 500 or no
+  answer; that hfs and the node log tie it to the tombstone threshold; and that hfs keeps answering
+  other requests. It measures the update count and tombstones at which it happened (section 7's first
+  trigger, ADR-aacruzgon-0027 G8). Whether the OperationOutcome names the tombstone limit is a record
+  line: today it does not ("Cassandra cannot serve the request right now", errors.rs `unavailable()`).
+
+Both create FT_RESOURCES Patients (default 1000) through hfs, then FT_CLIENTS clients (default 8) update
+random ones, changing `birthDate` and `gender` each time. Both run on the shipped commit-log mode,
+`periodic` (ftlib.set_commitlog_sync, after row 14's `batch` variant), since `batch` would slow the load.
 """
 
 import os
+import re
 import sys
 import threading
 import time
@@ -24,25 +38,42 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ftlib  # noqa: E402
 
 TABLES = ["resources_by_type", "date_index", "date_index_by_end"]
+# hfs logs the read failure's reason with the 503 (errors.rs, `map_driver_error`); the node logs the
+# abort (StorageProxy, "Scanned over 100001 tombstones during query").
+HFS_TOMBSTONE_REASON = "READ_TOO_MANY_TOMBSTONES"
+TOMBSTONE_FAILURE_THRESHOLD = 100000  # docker/cassandra/docker-compose.yml, "Unchanged"
+NODE_ABORT = re.compile(r"Scanned over (\d+) tombstones during query")
+# The node's tombstone_warn_threshold line for a read that succeeded: exact, where `tablestats`'s
+# "Maximum tombstones per slice" is a histogram bucket (88,148, then 105,778).
+NODE_WARN = re.compile(r"Read (\d+) live rows and (\d+) tombstone cells for query SELECT .* FROM "
+                       r"helios\.resources_by_type WHERE tenant_id = '([^']+)'")
 
 
 def main():
     cfg = ftlib.Config()
-    res = ftlib.Result(cfg, "row15", "Tombstone pressure (update load on one type, then count and a date scan)")
-    tenant = cfg.tenant("row15")
+    limit = os.environ.get("FT_ROW15_LIMIT", "") == "1"
+    row = "row15limit" if limit else "row15"
+    title = ("Tombstone pressure past the limit (updates as fast as the clients go, until count fails)" if limit
+             else "Tombstone pressure (update load on one type at a set rate, then count and a date scan)")
+    res = ftlib.Result(cfg, row, title)
+    tenant = cfg.tenant(row)
     n = int(os.environ.get("FT_RESOURCES", "1000"))
     clients = int(os.environ.get("FT_CLIENTS", "8"))
     duration = float(os.environ.get("FT_DURATION", "600"))
-    rate = float(os.environ.get("FT_RATE", "0"))
-    probe_every = float(os.environ.get("FT_PROBE", "60"))
-    rand, seed = ftlib.rng(cfg, "row15")
+    rate = float(os.environ.get("FT_RATE", "0" if limit else "100"))
+    probe_every = float(os.environ.get("FT_PROBE", "10" if limit else "60"))
+    bound = float(os.environ.get("FT_COUNT_BOUND", "30"))
+    rand, seed = ftlib.rng(cfg, row)
     res.measure("seed", seed)
     res.measure("resources", n)
     res.measure("clients", clients)
     res.measure("duration_seconds", duration)
     res.measure("rate_limit_per_s", rate or "none")
+    res.measure("node_restart_for_commitlog_sync_seconds", ftlib.set_commitlog_sync(cfg, "periodic"))
+    res.check("the node runs the shipped commit-log mode (periodic)",
+              ftlib.node_settings(cfg).get("commitlog_sync") == "periodic")
     wall_start = time.time()
-    hfs = ftlib.Hfs(cfg, "row15")
+    hfs = ftlib.Hfs(cfg, row)
     hfs.start()
     base = hfs.base
     try:
@@ -72,67 +103,167 @@ def main():
                     nxt += interval
                     time.sleep(max(0.0, nxt - time.monotonic()))
 
+        def updates():
+            with lock:
+                return sum(statuses.values())
+
+        def timed_count():
+            t = time.monotonic()
+            r = ftlib.request(base, "GET", "/Patient?_summary=count", tenant, timeout=120.0)
+            return r, round(time.monotonic() - t, 2)
+
         t0 = time.monotonic()
         threads = ftlib.run_writers(clients, updater, stop)
-        probes = []
+        probes, failed = [], None
         next_probe = t0 + probe_every
         while time.monotonic() - t0 < duration:
             time.sleep(min(1.0, max(0.0, t0 + duration - time.monotonic())))
-            if time.monotonic() >= next_probe:
-                next_probe += probe_every
-                total, st = ftlib.count(base, tenant)
-                rbt = ftlib.tablestats(cfg, "resources_by_type")
-                with lock:
-                    done = sum(statuses.values())
-                probes.append({"t": round(time.monotonic() - t0), "updates": done, "count": total, "status": st,
-                               "rbt_max_tombstones_per_slice": rbt.get("max_tombstones_per_slice")})
-                print(f"probe: {probes[-1]}", flush=True)
+            if time.monotonic() < next_probe:
+                continue
+            next_probe += probe_every
+            done = updates()
+            r, secs = timed_count()
+            rbt = ftlib.tablestats(cfg, "resources_by_type")
+            probes.append({"t": round(time.monotonic() - t0), "updates": done, "status": r.status, "seconds": secs,
+                           "count": (r.json() or {}).get("total") if r.status == 200 else None,
+                           "rbt_max_tombstones_per_slice": rbt.get("max_tombstones_per_slice")})
+            print(f"probe: {probes[-1]}", flush=True)
+            if limit and r.status != 200:
+                failed = r
+                break
+
+        # row15limit creates one more Patient after the limit, which the date scan then finds too.
+        expected = n
+        if limit:
+            expected += after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound)
         stop.set()
         for t in threads:
             t.join(90)
         elapsed = time.monotonic() - t0
-        updates = sum(statuses.values())
-        res.measure("updates", updates)
-        res.measure("update_rate_per_s", round(updates / elapsed, 1))
+        total_updates = updates()
+        res.measure("updates", total_updates)
+        res.measure("update_rate_per_s", round(total_updates / elapsed, 1))
         res.measure("update_statuses", dict(sorted(statuses.items())))
         res.measure("probes", probes)
         res.check("load: every update answered 200, or 409 after the retry budget",
                   set(statuses) <= {200, 409}, f"{dict(statuses)}")
 
-        total, st = ftlib.count(base, tenant)
-        res.measure("count_status", st)
-        res.check(f"count answers 200 with {n}", st == 200 and total == n, f"{total} ({st})")
+        if not limit:
+            r, secs = timed_count()
+            total = (r.json() or {}).get("total") if r.status == 200 else None
+            res.measure("count_status", r.status)
+            res.measure("count_seconds", secs)
+            res.check(f"count answers 200 with {n}", r.status == 200 and total == n, f"{total} ({r.status})")
         t1 = time.monotonic()
         found, pages, err = ftlib.search_ids(base, tenant, "birthdate=ge1900-01-01", page=100)
         res.measure("date_scan_seconds", round(time.monotonic() - t1, 1))
-        res.measure("date_scan_pages", len(pages))
-        res.check(f"date scan pages to its end and returns the {n} Patients once each",
-                  err is None and len(found) == n and len(set(found)) == n,
-                  f"{len(found)} ids, {len(set(found))} distinct, pages {Counter(pages)}, error {err}")
+        res.measure("date_scan_pages", dict(Counter(pages)))
+        whole = err is None and len(found) == expected and len(set(found)) == expected
+        if limit:
+            # Past the limit the date scan may hit it too (date_index_by_end holds a tombstone per update);
+            # either way the answer must be clean.
+            res.measure("date_scan_ended_in", "200s to its end" if whole else f"{pages[-1:]}")
+            res.check("date scan pages to its end, or ends in a clean 503",
+                      whole or (pages and pages[-1] == 503 and set(pages[:-1]) <= {200}),
+                      f"{len(found)} ids, pages {Counter(pages)}, error {err}")
+        else:
+            res.check(f"date scan pages to its end and returns the {n} Patients once each", whole,
+                      f"{len(found)} ids, {len(set(found))} distinct, pages {Counter(pages)}, error {err}")
         for table in TABLES:
             res.measure(f"tablestats_{table}", ftlib.tablestats(cfg, table))
-        # A read past tombstone_failure_threshold throws TombstoneOverwhelmingException on the replica, which
-        # logs "Scanned over N tombstones ... query aborted" and answers the coordinator READ_TOO_MANY_TOMBSTONES;
-        # hfs logs that reason with the 503 (`errors.rs`). Any of the three counts.
-        log = ftlib.node_logs(cfg, wall_start)
-        lines = log.splitlines()
-        overwhelmed = [l for l in lines if "TombstoneOverwhelmingException" in l
-                       or ("Scanned over" in l and "tombstones" in l) or "READ_TOO_MANY_TOMBSTONES" in l]
+        lines = ftlib.node_logs(cfg, wall_start).splitlines()
+        aborts = [l for l in lines if NODE_ABORT.search(l) or "TombstoneOverwhelmingException" in l]
         warnings = [l for l in lines if "tombstone cells" in l]
         res.measure("node_log_tombstone_warnings", len(warnings))
-        for line in warnings[-2:] + overwhelmed[-2:]:
+        res.measure("node_log_tombstone_aborts", len(aborts))
+        for line in warnings[-2:] + aborts[-2:]:
             res.note(line.strip()[:400])
-        hfs_aborts = sum("READ_TOO_MANY_TOMBSTONES" in l for l in open(hfs.log_path, errors="replace"))
-        res.measure("node_log_tombstone_aborts", len(overwhelmed))
-        res.measure("hfs_log_read_too_many_tombstones", hfs_aborts)
-        res.check("no TombstoneOverwhelmingException (node log, hfs log)", not overwhelmed and hfs_aborts == 0,
-                  f"node {len(overwhelmed)}, hfs {hfs_aborts}")
+        hfs_reasons = [l for l in open(hfs.log_path, errors="replace") if HFS_TOMBSTONE_REASON in l]
+        res.measure("hfs_log_read_too_many_tombstones", len(hfs_reasons))
+        if limit:
+            fails = [p for p in res.measures.get("limit_counts", []) if p["status"] == 503]
+            count_reasons = [l for l in hfs_reasons if 'operation="count"' in l]
+            res.check("hfs logged the tombstone threshold (READ_TOO_MANY_TOMBSTONES) for every 503 count",
+                      fails and len(count_reasons) >= len(fails), f"{len(count_reasons)} for {len(fails)} 503s")
+            # An aborted read logs the warning too, with 100,001: a read that succeeded scanned at most 100,000.
+            scanned = [int(m.group(2)) for l in warnings for m in [NODE_WARN.search(l)] if m and m.group(3) == tenant]
+            res.measure("limit_tombstones_most_in_a_successful_resources_by_type_read",
+                        max((t for t in scanned if t <= TOMBSTONE_FAILURE_THRESHOLD), default=None))
+            thresholds = sorted({int(m.group(1)) for l in aborts for m in [NODE_ABORT.search(l)] if m})
+            res.measure("node_log_abort_scanned_tombstones", thresholds)
+            res.check("the node log has the tombstone abort ('Scanned over N tombstones during query')",
+                      bool(thresholds), f"{len(aborts)} aborts")
+        else:
+            res.check("no read aborted for tombstones (node log, hfs log)", not aborts and not hfs_reasons,
+                      f"node {len(aborts)}, hfs {len(hfs_reasons)}")
     finally:
         hfs.stop()
-    # Not a row 15 check: the post-suite check scans every partition of resources_by_type, so it reads this
-    # row's tombstones too. Recorded, so the log says whether the check can still run on this node.
-    ftlib.consistency_check(cfg, res, "after", as_check=False)
+    if limit:
+        # The post-suite check scans every partition of resources_by_type, so past the limit it fails on
+        # this row's tombstones by construction (row15 records it); not run here.
+        res.note("post-suite check not run: this tenant is past tombstone_failure_threshold on purpose")
+    else:
+        # Not a row 15 check: the post-suite check scans every partition of resources_by_type and the
+        # index tables, so it reads this row's tombstones too. Recorded, so the log says whether the check
+        # can still run on this node.
+        ftlib.consistency_check(cfg, res, "after", as_check=False)
     return res.finish()
+
+
+def after_limit(res, cfg, base, tenant, probes, failed, timed_count, bound):
+    """row15limit, once `count` failed (or the load ran its whole duration): the limit's measures, and
+    whether the failure is clean and the server keeps answering. The load is still running. Returns
+    the number of Patients it created (1, or 0 if the create failed)."""
+    res.check("count reached the tombstone limit under the load and answered 503",
+              failed is not None and failed.status == 503,
+              "no failure within FT_DURATION" if failed is None else f"{failed.status} {failed.body[:200]}")
+    counts = [dict(p) for p in probes]
+    # Two more counts: the failure stays, and stays clean.
+    for _ in range(2):
+        r, secs = timed_count()
+        counts.append({"status": r.status, "seconds": secs})
+    res.measure("limit_counts", [{"status": c["status"], "seconds": c["seconds"]} for c in counts])
+    ok_before = [p for p in probes if p["status"] == 200]
+    if failed is not None:
+        res.measure("limit_updates_last_200", ok_before[-1]["updates"] if ok_before else 0)
+        res.measure("limit_updates_first_503", probes[-1]["updates"])
+        res.measure("limit_seconds_first_503", probes[-1]["t"])
+        res.measure("limit_rbt_max_tombstones_per_slice_last_200",
+                    ok_before[-1]["rbt_max_tombstones_per_slice"] if ok_before else None)
+    res.check("every count answered 200 or 503, never a 500 or no answer",
+              all(c["status"] in (200, 503) for c in counts), f"{Counter(c['status'] for c in counts)}")
+    res.check(f"every count answered within {bound:.0f} s", all(c["seconds"] <= bound for c in counts),
+              f"max {max(c['seconds'] for c in counts)} s")
+    res.check("after the limit, count keeps answering 503", [c["status"] for c in counts[-2:]] == [503, 503],
+              f"{[c['status'] for c in counts[-2:]]}")
+    body = (failed.json() or {}) if failed is not None else {}
+    issue = (body.get("issue") or [{}])[0]
+    retry_after = failed.headers.get("Retry-After") or failed.headers.get("retry-after") if failed else None
+    res.measure("limit_503_issue", {"code": issue.get("code"), "diagnostics": issue.get("diagnostics"),
+                                    "details": issue.get("details"), "retry_after": retry_after})
+    res.measure("limit_503_body", failed.body[:400] if failed is not None else None)
+    res.check("the 503 is an OperationOutcome (issue code transient) with Retry-After",
+              body.get("resourceType") == "OperationOutcome" and issue.get("code") == "transient" and retry_after,
+              f"{(failed.body[:300] if failed is not None else '')} Retry-After {retry_after}")
+    res.record("the 503's OperationOutcome names the tombstone limit",
+               "tombstone" in (failed.body.lower() if failed is not None else ""),
+               f"{(failed.body[:300] if failed is not None else '')!r}")
+    # The server keeps answering everything that does not read this type's resources_by_type partition.
+    probe_id = "probe-after-limit"
+    answers = {
+        "metadata": ftlib.request(base, "GET", "/metadata", tenant).status,
+        "read": ftlib.request(base, "GET", "/Patient/t00000", tenant).status,
+        "create": ftlib.request(base, "PUT", f"/Patient/{probe_id}", tenant, ftlib.patient(probe_id, "v1")).status,
+    }
+    ids, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{probe_id}-v1")
+    answers["search by identifier"] = "found" if ids == [probe_id] else f"{ids} {err}"
+    other, other_status = ftlib.count(base, tenant.replace("row15limit", "row15limit-other"))
+    answers["another tenant's count"] = other_status
+    res.measure("limit_other_requests", answers)
+    res.check("hfs keeps answering other requests: metadata, a read, a create, a search, another tenant's count",
+              answers == {"metadata": 200, "read": 200, "create": 201, "search by identifier": "found",
+                          "another tenant's count": 200}, f"{answers}")
+    return 1 if answers["create"] in (200, 201) else 0
 
 
 if __name__ == "__main__":

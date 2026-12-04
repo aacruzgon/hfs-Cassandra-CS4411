@@ -41,6 +41,8 @@ def one_kill(cfg, res, rand, n):
             pid = f"w{k}-{i:05d}"
             steps = [("create", 1), ("update", 2), ("update", 3)] + ([("delete", 4)] if i % 4 == 3 else [])
             for kind, v in steps:
+                if stop.is_set():
+                    return  # between requests: no write is sent once the kill has come
                 op = ftlib.Op(k, len(ops_by_writer[k]), kind, pid, v)
                 ops_by_writer[k].append(op)
                 op.sent = time.monotonic()
@@ -64,6 +66,11 @@ def one_kill(cfg, res, rand, n):
     stop.set()
     for t in threads:
         t.join(60)
+    # A writer still waiting for an answer could send its next write to the restarted hfs, which would
+    # count as written before the kill: no restart until every writer has stopped.
+    alive = sum(t.is_alive() for t in threads)
+    if not res.check(f"kill{n}: every writer stopped before hfs restarted", not alive, f"{alive} still running"):
+        return
     ops = [op for w in ops_by_writer for op in w]
     acked = [op for op in ops if op.acked is not None]
     inflight = [op for op in ops if op.acked is None]

@@ -80,6 +80,8 @@ def main():
         while not stop.is_set():
             pid = f"w{k}-{i:05d}"
             for v in (1, 2, 3):
+                if stop.is_set():
+                    return  # between requests: no write is sent once the kill has come
                 op = ftlib.Op(k, len(ops_by_writer[k]), "create" if v == 1 else "update", pid, v)
                 body = ftlib.patient(pid, f"v{v}", birth=f"19{50 + v}-01-01", gender=["male", "female", "other"][v - 1])
                 op.sent = clock()
@@ -117,6 +119,13 @@ def main():
     stop.set()
     for t in threads:
         t.join(60)
+    # A writer still waiting for an answer could send its next write to the restarted node, which would
+    # count as written before the kill: no restart until every writer has stopped.
+    alive = sum(t.is_alive() for t in threads)
+    if not res.check("every writer stopped before the node restarted", not alive, f"{alive} still running"):
+        ftlib.docker("start", cfg.container)
+        hfs.stop()
+        return res.finish()
     ftlib.docker("start", cfg.container)
     res.measure("cql_back_seconds", ftlib.wait_cql(cfg))
     replayed = ftlib.replayed_mutations(ftlib.node_logs(cfg, wall_kill))

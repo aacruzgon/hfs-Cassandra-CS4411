@@ -13,6 +13,7 @@
 # The sweep's LOCAL_SERIAL read can finish a CAS whose Paxos accept survived the kill: the checks after
 # the sweep re-read every resource.
 check: the node runs the commit-log mode this variant asks for ... PASS
+check: every writer stopped before the node restarted ... PASS
 check: hfs serves requests again without a restart ... PASS
 check: load: writes were acknowledged before the kill ... PASS
 check: no acknowledged write was lost ... PASS

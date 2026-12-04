@@ -7,6 +7,7 @@
 # that the sweep did not repair; batch and group lost none and found none in 7 of 7.
 # Only the harness lines below are checks.
 check: the node runs the commit-log mode this variant asks for ... PASS
+check: every writer stopped before the node restarted ... PASS
 check: hfs serves requests again without a restart ... PASS
 check: load: writes were acknowledged before the kill ... PASS
 verdict: PASS

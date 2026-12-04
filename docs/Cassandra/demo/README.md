@@ -122,7 +122,7 @@ print(summary["run_id"])
 fi
 ```
 
-A run leaves 16 rows on PostgreSQL: 15 in tenant `demo-<run id>-a` and 1 in `demo-<run id>-b`, deleted resources included, because HFS keeps their rows. If a section changes what it creates, change the 16 here.
+A run leaves 16 rows on PostgreSQL: 15 in tenant `demo-<run id>-a` and 1 in `demo-<run id>-b`, deleted resources included, because HFS keeps their rows. If a section changes what it creates, change the 16 here, the 15 below, and `want_a` and `want_b` in `.github/scripts/demo-ci/run-demo.sh`, which holds the per-tenant counts for both backends.
 
 A run leaves 15 rows on Cassandra: 14 in tenant `demo-<run id>-a` and 1 in `demo-<run id>-b`, deleted resources included, because the backend never deletes a `resources` row (a delete writes a marker). That is PostgreSQL's 16 less the transaction bundle's entry, which Cassandra refuses with 501 before applying any entry. Row 8.6 set the 15 on 2026-12-04 from seven passing runs on fresh Cassandra 5.0.9 nodes, every one 14 and 1: one through the commands above and six through the CI job's script. A run on 2026-11-09 had left the same 15. The job counts each tenant with `SELECT count(*) FROM helios.resources WHERE tenant_id = 'demo-<run id>-a' ALLOW FILTERING;` and the same for `-b`; `ALLOW FILTERING` scans the table, which is cheap only because the job's node is fresh.
 

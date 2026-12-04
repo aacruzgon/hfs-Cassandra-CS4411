@@ -111,17 +111,27 @@ def main():
                   f"{len(found)} ids, {len(set(found))} distinct, pages {Counter(pages)}, error {err}")
         for table in TABLES:
             res.measure(f"tablestats_{table}", ftlib.tablestats(cfg, table))
+        # A read past tombstone_failure_threshold throws TombstoneOverwhelmingException on the replica, which
+        # logs "Scanned over N tombstones ... query aborted" and answers the coordinator READ_TOO_MANY_TOMBSTONES;
+        # hfs logs that reason with the 503 (`errors.rs`). Any of the three counts.
         log = ftlib.node_logs(cfg, wall_start)
-        overwhelmed = sum("TombstoneOverwhelmingException" in line for line in log.splitlines())
-        warnings = [line for line in log.splitlines() if "tombstone cells" in line]
+        lines = log.splitlines()
+        overwhelmed = [l for l in lines if "TombstoneOverwhelmingException" in l
+                       or ("Scanned over" in l and "tombstones" in l) or "READ_TOO_MANY_TOMBSTONES" in l]
+        warnings = [l for l in lines if "tombstone cells" in l]
         res.measure("node_log_tombstone_warnings", len(warnings))
-        for line in warnings[-3:]:
+        for line in warnings[-2:] + overwhelmed[-2:]:
             res.note(line.strip()[:400])
-        res.measure("node_log_tombstone_overwhelming", overwhelmed)
-        res.check("no TombstoneOverwhelmingException in the node log", overwhelmed == 0, f"{overwhelmed}")
+        hfs_aborts = sum("READ_TOO_MANY_TOMBSTONES" in l for l in open(hfs.log_path, errors="replace"))
+        res.measure("node_log_tombstone_aborts", len(overwhelmed))
+        res.measure("hfs_log_read_too_many_tombstones", hfs_aborts)
+        res.check("no TombstoneOverwhelmingException (node log, hfs log)", not overwhelmed and hfs_aborts == 0,
+                  f"node {len(overwhelmed)}, hfs {hfs_aborts}")
     finally:
         hfs.stop()
-    ftlib.consistency_check(cfg, res, "after")
+    # Not a row 15 check: the post-suite check scans every partition of resources_by_type, so it reads this
+    # row's tombstones too. Recorded, so the log says whether the check can still run on this node.
+    ftlib.consistency_check(cfg, res, "after", as_check=False)
     return res.finish()
 
 

@@ -346,7 +346,7 @@ def tablestats(cfg, table):
 # ---------------------------------------------------------------- the consistency check
 
 
-def consistency_check(cfg, res, label):
+def consistency_check(cfg, res, label, as_check=True):
     """RV22's post-suite check: one grace-0 sweep of every test- tenant, then the index consistency
     check over them. Run only when no writer is left (hfs stopped or idle)."""
     log_path = os.path.join(cfg.out, f"post-suite-{label}-{cfg.run_id}.log")
@@ -366,11 +366,14 @@ def consistency_check(cfg, res, label):
     res.measure(f"{label}_check_seconds", round(time.time() - started, 1))
     for line in sweep[:3]:
         res.note(f"{label}: {line[:400]}")
-    return res.check(
-        f"{label}: grace-0 sweep and consistency check pass",
-        p.returncode == 0 and ran_once and verdict and "pass=true" in verdict[-1],
-        f"exit {p.returncode}; {verdict[-1] if verdict else 'no verdict line'}; log {log_path}",
-    )
+    ok = bool(p.returncode == 0 and ran_once and verdict and "pass=true" in verdict[-1])
+    detail = f"exit {p.returncode}; {verdict[-1] if verdict else 'no verdict line'}; log {log_path}"
+    if not as_check:
+        res.measure(f"{label}_consistency_check_pass", ok)
+        if not ok:
+            res.note(f"{label}: {detail[:600]}")
+        return ok
+    return res.check(f"{label}: grace-0 sweep and consistency check pass", ok, detail)
 
 
 # ---------------------------------------------------------------- load

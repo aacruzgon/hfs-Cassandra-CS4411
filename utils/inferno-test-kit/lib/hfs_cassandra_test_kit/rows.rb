@@ -1,0 +1,51 @@
+module HfsCassandraTestKit
+  # Kept in its own file so its quotes stay whole: .rubocop.yml exempts it
+  # from Layout/LineLength.
+  # Each test's row of the rejection table, quoted: the matrix row, then its
+  # Cassandra cell and, after the colon, words from its "Our plan" cell.
+  ROWS = {
+    ct_01_metadata: 'none of its own: every other test in this group reads this statement',
+    ct_02_search_type_everywhere: 'Token search (○: "In scope, including `_id`"); Date search (○: "In scope, including `_lastUpdated`"); URI search (○: "In scope. Patient and Observation have no URI parameter of their own in R4, so in our tests URI search means the Resource-level `_profile` and `_source`…")',
+    ct_03_only_token_date_uri: 'String, reference, number, quantity, composite search (✗: "Rejected with 400")',
+    ct_04_no_text_or_content: '`_text`, `_content`, `_filter`, chaining, `_has`, `_include`, `_revinclude` (✗: "`_text` and `_content` are 501 by name in our `search()` (C10).")',
+    ct_05_list_everywhere: 'no row of its own; the note under the table: "chain, `_list` and include resolution are rewritten into `_id` filters before the backend is called"',
+    ct_06_in_from_r5: 'no row of its own; the note under the table: "chain, `_list` and include resolution are rewritten into `_id` filters before the backend is called"',
+    ct_07_no_includes: '`_text`, `_content`, `_filter`, chaining, `_has`, `_include`, `_revinclude` (✗: "Rejected (see the rejection section for how each actually fails).")',
+    ct_08_no_modifier_extension: '`:contains`, `:text`, `:not`, `:missing`, `:of-type`, `:text-advanced`, and `:above`/`:below` on a URI parameter (✗: "Rejected with 400"); `:exact` modifier (○: "Not implementable: FHIR defines it for string only, and string search is ✗. The REST layer already returns 400 for `:exact` on any other type; we repeat the check.")',
+    ct_09_batch_not_transaction: 'Batch bundles (○: "In scope (REST layer, needs `ResourceStorage` only)"); Transaction bundles, conditional operations, conditional patch (✗: "Not implemented")',
+    ct_10_no_history: 'Instance, type and system history; delete history (✗: "Not implemented")',
+    ct_11_vread_versioned: 'Versioning (vread) (○: "In scope")',
+    ct_12_patient_crud: 'CRUD (○: "In scope"); Versioning (vread) (○: "In scope"); Optimistic locking (○: "In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap")',
+    ct_13_no_conditional: 'Transaction bundles, conditional operations, conditional patch (✗: "Not implemented")',
+    ct_14_patient_control: 'Token search (○: "In scope, including `_id`"); Date search (○: "In scope, including `_lastUpdated`"); URI search (○: "In scope. Patient and Observation have no URI parameter of their own in R4, so in our tests URI search means the Resource-level `_profile` and `_source`…")',
+    cv_01_create: 'CRUD (○: "In scope")',
+    cv_02_read: 'CRUD (○: "In scope"); Optimistic locking (○: "In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap")',
+    cv_03_update: 'CRUD (○: "In scope"); Optimistic locking (○: "In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap")',
+    cv_04_vread: 'Versioning (vread) (○: "In scope")',
+    cv_05_if_match_412: 'Optimistic locking (○: "In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap")',
+    cv_06_delete_then_410: 'CRUD (○: "In scope")',
+    cv_07_unknown_404: 'CRUD (○: "In scope")',
+    cv_08_vread_deleted_410: 'Versioning (vread) (○: "In scope")',
+    cv_09_revive: 'CRUD (○: "In scope")',
+    cv_10_batch: 'Batch bundles (○: "In scope (REST layer, needs `ResourceStorage` only)")',
+    ss_01_id: 'Token search (○: "In scope, including `_id`")',
+    ss_02_identifier: 'Token search (○: "In scope, including `_id`")',
+    ss_03_date_prefixes: 'Date search (○: "In scope, including `_lastUpdated`")',
+    ss_04_last_updated: 'Date search (○: "In scope, including `_lastUpdated`")',
+    ss_05_uri: 'URI search (○: "In scope. Patient and Observation have no URI parameter of their own in R4, so in our tests URI search means the Resource-level `_profile` and `_source`…")',
+    ss_06_native_sort: 'Offset pagination; single- and multi-field sorting (✗: "Not supported. Each search has one native order: `(last_updated DESC, id DESC)` … `_sort` is accepted only when it equals the native order: absent, or `-_lastUpdated` where that is native (C9, ADR-aacruzgon-0027)")',
+    ss_07_paging: 'Cursor (keyset) pagination (○: "In scope")',
+    dr_01_string: 'String, reference, number, quantity, composite search (✗: "Rejected with 400")',
+    dr_02_reference: 'String, reference, number, quantity, composite search (✗: "Rejected with 400")',
+    dr_03_exact: '`:exact` modifier (○: "Not implementable: FHIR defines it for string only, and string search is ✗. The REST layer already returns 400 for `:exact` on any other type; we repeat the check.")',
+    dr_04_sort: 'Offset pagination; single- and multi-field sorting (✗: "Not supported. Each search has one native order: `(last_updated DESC, id DESC)` … `_sort` is accepted only when it equals the native order: absent, or `-_lastUpdated` where that is native (C9, ADR-aacruzgon-0027)")',
+    dr_05_offset: 'Offset pagination; single- and multi-field sorting (✗: "Not supported. Each search has one native order: `(last_updated DESC, id DESC)` … `_sort` is accepted only when it equals the native order: absent, or `-_lastUpdated` where that is native (C9, ADR-aacruzgon-0027)")',
+    dr_06_chain: '`_text`, `_content`, `_filter`, chaining, `_has`, `_include`, `_revinclude` (✗: "Rejected (see the rejection section for how each actually fails).")',
+    dr_07_has_unserved: '`_text`, `_content`, `_filter`, chaining, `_has`, `_include`, `_revinclude` (✗; `_has` ◐: "through the shared resolver, when its terminal parameter is token, date or URI"; "one whose terminal we do not serve is 400")',
+    dr_08_include: '`_text`, `_content`, `_filter`, chaining, `_has`, `_include`, `_revinclude` (✗: "Rejected (see the rejection section for how each actually fails).")',
+    dr_09_revinclude: '`_text`, `_content`, `_filter`, chaining, `_has`, `_include`, `_revinclude` (✗: "Rejected (see the rejection section for how each actually fails).")',
+    dr_10_text: '`_text`, `_content`, `_filter`, chaining, `_has`, `_include`, `_revinclude` (✗: "`_text` and `_content` are 501 by name in our `search()` (C10).")',
+    dr_11_content: '`_text`, `_content`, `_filter`, chaining, `_has`, `_include`, `_revinclude` (✗: "`_text` and `_content` are 501 by name in our `search()` (C10).")',
+    dr_12_transaction: 'Transaction bundles, conditional operations, conditional patch (✗: "Not implemented")'
+  }.freeze
+end

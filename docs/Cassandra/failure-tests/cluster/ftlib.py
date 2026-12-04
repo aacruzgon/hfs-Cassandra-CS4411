@@ -28,6 +28,7 @@ result.md. A row exits 0 when every check passed, 1 when one failed, and 2
 when it could not run (the cluster or hfs not ready).
 """
 
+import datetime
 import json
 import os
 import random
@@ -71,7 +72,7 @@ class Report:
         os.makedirs(out, exist_ok=True)
         self.t0 = now()
         self.checks, self.measures, self.notes, self.events = [], {}, [], []
-        self.writes_504 = []  # {tenant, id, t0, t1} (epoch s) of writes that answered 504
+        self.writes = []  # {tenant, id, t0, t1 (epoch s), status} of every PUT and DELETE, for the known gap
         self._lock = threading.Lock()
         self._timeline = open(os.path.join(out, "timeline.log"), "a", encoding="utf-8")
         self._requests = open(os.path.join(out, "requests.jsonl"), "a", encoding="utf-8")
@@ -102,9 +103,9 @@ class Report:
             rec["error"] = resp.error
         with self._lock:
             self._requests.write(json.dumps(rec) + "\n")
-            if resp.status == 504 and resp.method in ("PUT", "DELETE"):
-                self.writes_504.append({"tenant": resp.tenant, "id": fields.get("id") or resp.path.rsplit("/", 1)[-1],
-                                        "t0": resp.t0, "t1": resp.t1})
+            if resp.method in ("PUT", "DELETE"):
+                self.writes.append({"tenant": resp.tenant, "id": fields.get("id") or resp.path.rsplit("/", 1)[-1],
+                                    "t0": resp.t0, "t1": resp.t1, "status": resp.status})
         return rec
 
     def check(self, name, ok, detail="", level="check"):
@@ -779,35 +780,125 @@ def statuses_by_phase(records, bounds, ops=None):
 # running sweeper reads each time slice once, at LOCAL_QUORUM, and moves its
 # mark past it whether or not rows came back, so such an intent, copied to the
 # other replicas later by hints or repair, stays until its 24 h TTL or the next
-# hfs restart's startup scan. Nothing a client reads depends on it. A leftover
-# intent is that case only when (a) no stored version of its resource carries
-# its write_id, so its write never applied, and (b) one of this row's own
-# requests for that resource answered 504 while the intent was enqueued.
-KNOWN_GAP_SLACK_S = 2.0
+# hfs restart's startup scan. Nothing a client reads depends on it.
+#
+# Only that case is excused. An intent whose I1 was acknowledged is on a
+# quorum, and the sweeper must clear it whatever its CAS did; a leftover of
+# that kind is a sweeper defect and fails the row. The REST answer does not say
+# which step timed out (REST never sends a 504's message), so the step comes
+# from hfs's own log, which names it: map_driver_error logs "Cassandra timed
+# out operation=\"intent row\"" when I1 fails (write.rs, run_cas), and every
+# CAS whose outcome is unknown logs "compare-and-swap outcome unknown" with the
+# resource's id. A leftover intent is the known gap only when all of these hold:
+#   (a) it has a write_id, and no stored version of its resource carries it
+#       (its write never applied);
+#   (b) its own request is known: exactly one of this row's writes of that
+#       resource was in flight when the intent was stamped (enqueued_at, hfs's
+#       clock; t0 and t1, the harness's; KNOWN_GAP_SKEW_S between them), and
+#       it answered 504 (each resource has one writer, UpdateLoad, so its
+#       writes never overlap);
+#   (c) hfs logged an I1 timeout that ended that request: at most
+#       KNOWN_GAP_ANSWER_S before its answer, after the stamp, and, when it is
+#       hfs's own deadline ("request deadline of N ms"), N ms after the stamp
+#       within KNOWN_GAP_SKEW_S (I1 is sent right after the stamp: no await
+#       between them, write.rs);
+#   (d) hfs logged no unknown CAS outcome for that resource during that request.
+# A row with no readable hfs log excuses nothing (read_hfs_log).
+KNOWN_GAP_SKEW_S = 0.25
+KNOWN_GAP_ANSWER_S = 0.5
+_HFS_LOG_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z\s")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_I1_TIMEOUT = re.compile(r'Cassandra timed out operation="intent row" error=(.*)$')
+_DEADLINE_MS = re.compile(r"request deadline of (\d+) ms")
+_CAS_UNKNOWN = re.compile(r"compare-and-swap outcome unknown.* id=(\S+)")
+
+
+def read_hfs_log():
+    """(text, where) of hfs's log, or (None, why not): FT_HFS_LOG if set (a
+    file; start-hfs.sh's host mode writes FT_OUT/hfs.log), else docker logs of
+    the container start-hfs.sh starts (<project>-hfs), as the CI job runs it."""
+    path = os.environ.get("FT_HFS_LOG")
+    if path:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return f.read(), path
+        except OSError as e:
+            return None, f"FT_HFS_LOG {path}: {e}"
+    rc, out = run(["docker", "logs", f"{PROJECT}-hfs"], timeout=120)
+    if rc != 0:
+        return None, f"docker logs {PROJECT}-hfs: exit {rc} {out.strip()[:200]}"
+    return out, f"docker logs {PROJECT}-hfs"
+
+
+def parse_hfs_log(text):
+    """([(epoch s, deadline s or None)] of I1 timeouts, [(epoch s, id)] of unknown CAS outcomes)."""
+    i1, cas = [], []
+    for line in (text or "").splitlines():
+        line = _ANSI.sub("", line)
+        m = _HFS_LOG_TIME.match(line)
+        if not m:
+            continue
+        t = (datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)  # noqa: UP017 - Python 3.9
+             .timestamp() + float("0." + (m.group(2) or "0")))
+        e = _I1_TIMEOUT.search(line)
+        if e:
+            d = _DEADLINE_MS.search(e.group(1))
+            i1.append((t, int(d.group(1)) / 1000 if d else None))
+            continue
+        c = _CAS_UNKNOWN.search(line)
+        if c:
+            cas.append((t, c.group(1).strip('"')))
+    return i1, cas
 
 
 def classify_leftover_intents(report, cluster, ten, rows):
     """(known gap, other) of leftover intent rows; see the note above."""
     known, other, wids = [], [], {}
+    text, where = read_hfs_log()
+    i1, cas = parse_hfs_log(text)
     for row in rows:
         key = (row.get("resource_type"), row.get("id"))
         if key not in wids:
             wids[key] = cluster.version_write_ids(ten, *key)
         applied = row.get("write_id") is not None and row["write_id"] in wids[key].values()
         enq = (row.get("enqueued_ms") or 0) / 1000
-        answered_504 = [w for w in report.writes_504 if w["tenant"] == ten and w["id"] == row.get("id")
-                        and w["t0"] - KNOWN_GAP_SLACK_S <= enq <= w["t1"] + KNOWN_GAP_SLACK_S]
+        owners = [w for w in report.writes if w["tenant"] == ten and w["id"] == row.get("id")
+                  and w["t0"] - KNOWN_GAP_SKEW_S <= enq <= w["t1"] + KNOWN_GAP_SKEW_S]
+        owner = owners[0] if len(owners) == 1 else None
+        i1_end, cas_seen = None, []
+        if owner:
+            for t, deadline in i1:
+                near_answer = enq - KNOWN_GAP_SKEW_S <= t and \
+                    owner["t1"] - KNOWN_GAP_ANSWER_S <= t <= owner["t1"] + KNOWN_GAP_SKEW_S
+                on_deadline = deadline is None or abs(t - enq - deadline) <= KNOWN_GAP_SKEW_S
+                if near_answer and on_deadline:
+                    i1_end = t
+            cas_seen = [t for t, rid in cas if rid == row.get("id")
+                        and owner["t0"] - KNOWN_GAP_SKEW_S <= t <= owner["t1"] + KNOWN_GAP_SKEW_S]
+        why = ("hfs's log not read: " + where if text is None
+               else "its write applied" if applied
+               else "no write_id" if not row.get("write_id")
+               else f"{len(owners)} of this row's writes in flight at its stamp, not one" if owner is None
+               else f"its request answered {owner['status']}, not 504" if owner["status"] != 504
+               else "an unknown CAS outcome for it in hfs's log during its request" if cas_seen
+               else "no I1 timeout in hfs's log that ended its request" if i1_end is None
+               else None)
         entry = {"id": row.get("id"), "version_id": row.get("version_id"), "write_id": row.get("write_id"),
                  "enqueued_ms": row.get("enqueued_ms"), "write_applied": applied,
-                 "answered_504": [(report.rel(w["t0"]), report.rel(w["t1"])) for w in answered_504]}
-        (known if (not applied and answered_504 and row.get("write_id")) else other).append(entry)
+                 "request": ([report.rel(owner["t0"]), report.rel(owner["t1"]), owner["status"]] if owner
+                             else [[report.rel(w["t0"]), report.rel(w["t1"]), w["status"]] for w in owners]),
+                 "i1_timeout_logged": report.rel(i1_end) if i1_end is not None else None}
+        if why:
+            entry["not_the_known_gap"] = why
+        (other if why else known).append(entry)
     return known, other
 
 
 def check_no_intents(report, cluster, ten, known_gap=False):
     """After the sweeper's wait, no intent row is left for the tenant. With
     known_gap, an intent of the known gap above is recorded, not failed (one
-    INFO line naming ADR-aacruzgon-0119 and #194); any other leftover fails."""
+    INFO line naming ADR-aacruzgon-0119 and #194); any other leftover fails,
+    with the reason it is not the known gap."""
     took, rows = cluster.wait_no_intents(ten, SWEEPER_WAIT_S + 60)
     known, other = [], rows
     if took is None and known_gap and rows:
@@ -821,8 +912,8 @@ def check_no_intents(report, cluster, ten, known_gap=False):
     report.check("no intent row left for the tenant (sweeper finished)", took is not None or (rows and not other),
                  detail)
     if known_gap:
-        report.check("known gap (ADR-aacruzgon-0119, #194): no intent left for a write that answered 504 and "
-                     "never applied", not known,
+        report.check("known gap (ADR-aacruzgon-0119, #194): no intent left by a write whose intent INSERT timed "
+                     "out (504, hfs's log) and never applied", not known,
                      f"{len(known)} left until the TTL or an hfs restart: {known}" if known else "none",
                      level="info")
     return known, other

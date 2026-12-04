@@ -22,15 +22,16 @@ sent, no acknowledged write is lost, resources at ALL equal REST, and, after
 the sweeper's wait, search and count are right.
 
 No intent row may be left for the tenant, with one exception, the known gap
-of ADR-aacruzgon-0119 (issue #194): a write whose intent INSERT timed out at
-the partition's start answers 504 and never sends its compare-and-swap, but
-its intent can land on node 1 alone; after the heal the running sweeper's one
-quorum read of that time slice can miss it, and only an hfs restart's
+of ADR-aacruzgon-0119 (issue #194): a write whose intent INSERT (I1) timed out
+at the partition's start answers 504 and never sends its compare-and-swap,
+but its intent can land on node 1 alone; after the heal the running sweeper's
+one quorum read of that time slice can miss it, and only an hfs restart's
 startup scan (or the 24 h TTL) clears it. Such an intent is recorded on its
-own INFO line, not failed, only when no stored version of the resource
-carries its write_id (its write never applied) and one of this row's own
-requests for that resource answered 504 while it was enqueued
-(ftlib.check_no_intents). Any other leftover intent fails the row.
+own INFO line, not failed, only when its write never applied, its own request
+(the one write of that resource in flight at its stamp) answered 504, and
+hfs's log shows that request ended on an I1 timeout with no unknown CAS
+outcome for the resource (ftlib.classify_leftover_intents). An intent whose
+I1 was acknowledged is on a quorum, and any other leftover fails the row.
 
 Part B, section 7's trigger "count off from the live resource count after a
 sub-quorum write". No fault outside the process can land between hfs's

@@ -17,9 +17,12 @@ on:
     branches: [main]
     paths:
       - utils/inferno-test-kit/**
-      - crates/persistence/**
-      - crates/rest/**
-      - crates/hfs/**
+      # Everything the hfs binary is built from or reads at start: every crate
+      # (hfs links most of them), the search-parameter bundles in data/ that
+      # decide what /metadata lists, and the workspace manifests.
+      - crates/**
+      - data/**
+      - Cargo.toml
       - docs/Cassandra/schema/**
       - docker/cassandra/**
       - Cargo.lock

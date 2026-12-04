@@ -4,7 +4,8 @@
 #   ./run.sh                          the Inferno UI on http://localhost:${INFERNO_UI_PORT:-4580}
 #   ./run.sh execute URL [OUT.json]   headless: every group against the HFS at URL,
 #                                     results JSON to OUT.json (default results.json)
-#   ./run.sh execute URL OUT.json -g 1 -g 2 ...   only those groups
+#   ./run.sh execute URL OUT.json -g 1 4      only those groups: one -g with every
+#                                     short id after it (a repeated -g keeps only the last)
 #
 # Headless runs `inferno execute` in one container on the host's network,
 # so URL is the address HFS answers on from this machine, for example

@@ -31,7 +31,8 @@ searches (modifiers, repeated keys), `If-Match`, and a create whose body carries
 | --- | --- |
 | Template | [`inferno-framework/inferno-template`](https://github.com/inferno-framework/inferno-template) at `cfbb19dd799d0e74c9307b016e9d7ef3fa869daf` (2026-09-08, "Update to Inferno Core v1.4.4 (#44)"). The template's only release, v0.0.3 (2022), predates Inferno Core 1.x, so the kit pins the commit. |
 | Inferno Core | `inferno_core` 1.4.4 (`Gemfile.lock`, sha256 `3c0af47e…b35d`) |
-| Ruby | 3.3.6, in the `ruby:3.3.6` image the `Dockerfile` builds from |
+| Ruby | 3.3.6, in the `ruby:3.3.6` image the `Dockerfile` builds from, pinned by digest (`sha256:347edd0c…13c5`); bundler 4.0.7, the version `Gemfile.lock` was written with, and `bundle install` frozen to the lock |
+| UI images | `nginx:1.29.3` (`sha256:2f4e1019…1b51`) and `redis:8.2.3` (`sha256:0908d9af…9619`), pinned by digest in `docker-compose.yml` |
 
 Changed from the template: the example suite is replaced by this kit's suite; the validator
 (`hl7_validator_service`) and FHIRPath services are removed from `docker-compose.yml`, since no test calls
@@ -65,7 +66,8 @@ uploads the results JSON and the `hfs` log):
 
 This runs `inferno execute --suite hfs_cassandra --outputter json` in one container (768 MiB limit) on the
 host's network and writes the results JSON. The exit status is `inferno execute`'s: 0 when every test passed,
-3 when one failed. Add `-g 1` (or `-g 1 -g 2`) to run only some groups. HFS's `HFS_BASE_URL` must equal the URL
+3 when one failed. Add `-g 1` (or `-g 1 4`, one `-g` followed by every group's short id; `inferno execute --help` gives
+`-g, [--groups=one two three]`, and a repeated `-g` keeps only the last) to run only some groups. HFS's `HFS_BASE_URL` must equal the URL
 given, because the paging test follows the `next` links HFS builds from it. The kit makes its own resources,
 with fresh ids and a fresh `_tag` on each run, so it can run against a server that already holds data; it never
 deletes anything but its own resources.

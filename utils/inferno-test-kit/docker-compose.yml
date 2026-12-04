@@ -3,7 +3,8 @@
 # no hl7_validator_service and no fhirpath service, since no test calls
 # profile validation or FHIRPath (roadmap Step 8, "Inferno test kit");
 # memory limits on every service; nginx on 127.0.0.1 only, on
-# INFERNO_UI_PORT (default 4580) instead of port 80; Redis not published.
+# INFERNO_UI_PORT (default 4580) instead of port 80; Redis not published;
+# host.docker.internal mapped for Linux Docker Engine.
 # The headless run (`./run.sh execute`) needs none of these: it runs
 # `inferno execute` in one container from the same image (README.md).
 name: hfs-inferno-kit
@@ -17,6 +18,10 @@ services:
       INFERNO_HOST: http://localhost:${INFERNO_UI_PORT:-4580}
     volumes:
       - ./data:/opt/inferno/data
+    # HFS on the host. Docker Desktop and OrbStack resolve the name
+    # themselves; Linux Docker Engine adds it only with this mapping.
+    extra_hosts:
+      - host.docker.internal:host-gateway
     mem_limit: 768m
     memswap_limit: 768m
   worker:
@@ -24,6 +29,8 @@ services:
     volumes:
       - ./data:/opt/inferno/data
     command: bundle exec sidekiq -r ./worker.rb
+    extra_hosts:
+      - host.docker.internal:host-gateway
     depends_on:
       - redis
     mem_limit: 768m

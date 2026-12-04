@@ -75,6 +75,9 @@ deletes anything but its own resources.
 The UI: `./run.sh`, then open `http://localhost:4580`. The UI's containers (Inferno, its worker, Redis and nginx)
 are limited to 1.7 GiB together. From inside them, HFS on the host is `http://host.docker.internal:58080`, so
 start HFS with `HFS_BASE_URL=http://host.docker.internal:58080` for the paging test to follow its links.
+Docker Desktop and OrbStack resolve that name themselves. On Linux Docker Engine, `docker-compose.yml` maps it
+to the host's bridge gateway (`host-gateway`, usually `172.17.0.1`), and HFS, which listens on `127.0.0.1` by
+default, must also listen there: start it with `HFS_SERVER_HOST=0.0.0.0` (or the gateway's address).
 
 Starting HFS on Cassandra or PostgreSQL is described in `docs/Cassandra/demo/README.md`; this kit uses the same
 port, 58080.

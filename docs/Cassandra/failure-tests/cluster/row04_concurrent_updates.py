@@ -104,6 +104,14 @@ def main():
         problems, progress, false_412, no_winner, settled = [], [], [], [], []
         gave_up = False  # a round's vread still 404 after the sweeper's wait
         answered = {}  # every value sent so far -> its status, for a 504 that applies late
+        first_at = {"row4-r0": 1}  # each stored content -> the first version that held it, across all rounds
+
+        def first_store(v, value, where):
+            """A client's content is stored at one version only, whatever round reads it."""
+            at = first_at.setdefault(value, v)
+            if at != v:
+                problems.append(f"{where}: {value!r} at v{v} too, first at v{at}")
+
         n = 0
         for if_match, rounds in ((True, a.if_match_rounds), (False, a.unconditional_rounds)):
             for _ in range(rounds):
@@ -133,6 +141,8 @@ def main():
                         settled.append((n, v, vr.status, waited))
                     added[v] = ftlib.Hfs.ident(vr.json) if vr.status == 200 else f"vread {vr.status}"
                     version_of[v] = added[v]
+                    if vr.status == 200:
+                        first_store(v, added[v], f"round {n}")
                 bad = [s for s in st if s not in (allowed_cond if if_match else allowed_uncond)]
                 if bad:
                     problems.append(f"round {n}: statuses outside the accepted set: {ftlib.histogram(bad)}")

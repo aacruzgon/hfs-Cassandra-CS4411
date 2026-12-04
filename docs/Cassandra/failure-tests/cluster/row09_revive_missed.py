@@ -196,10 +196,11 @@ def main():
             time.sleep(5)
         time.sleep(15)  # one more dispatch period (10 s) for anything else queued
         deliveries = {n: c.hint_deliveries(n, marks[n]) for n in (1, 2)}
+        reached = {n: c.hint_deliveries(n, marks[n], include_partial=True) for n in (1, 2)}
         r.measure("hint_deliveries_since_node3_stopped", deliveries)
         r.check("control: the probe's hint is delivered to node 3 once it is back (node 1's log)",
                 any(ip == c.ip(3) and ts < t_off for (ts, ip, _) in deliveries[1]), f"{deliveries[1]}")
-        late = [(n, ts, ip) for n in (1, 2) for (ts, ip, _) in deliveries[n] if ip == c.ip(3) and ts >= t_off]
+        late = [(n, ts, ip) for n in (1, 2) for (ts, ip, _) in reached[n] if ip == c.ip(3) and ts >= t_off]
         r.check("no hint file opened after handoff was turned off was delivered to node 3 (nodes 1 and 2's logs)",
                 not late, f"handoff off at {t_off} ms; late deliveries {late}")
         own_probe, local_probe = own(3, ctl, probe_id, "probe")

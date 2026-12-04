@@ -525,13 +525,18 @@ class Cluster:
 
     _DELIVERY = re.compile(r"hinted handoff of file [0-9a-f-]{36}-(\d+)-\d+\.hints to endpoint /([0-9.]+)")
 
-    def hint_deliveries(self, n, mark):
+    def hint_deliveries(self, n, mark, include_partial=False):
         """[(file created, epoch ms; target address; log line)] of the hint files
-        node n delivered since mark ("Finished hinted handoff of file ...")."""
+        node n delivered since mark ("Finished hinted handoff of file ...").
+        Cassandra logs a dispatch that stopped part way with the same words
+        and ", partially" at the end (HintsDispatchExecutor, 5.0.9): that is
+        not a delivery, and the file is dispatched again later. With
+        include_partial, those count too: for "nothing was delivered", any
+        hint that reached the target counts."""
         found = []
         for line in self.log_since(n, mark, "hinted handoff of file"):
             m = self._DELIVERY.search(line)
-            if m:
+            if m and (include_partial or not line.rstrip().endswith(", partially")):
                 found.append((int(m.group(1)), m.group(2), line[:300]))
         return found
 

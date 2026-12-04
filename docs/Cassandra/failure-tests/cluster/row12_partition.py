@@ -314,7 +314,7 @@ def main():
             for n in ftlib.NODES:
                 after_views[n], after_local[n] = c.own_live(n, held_q,
                                                             save_to=f"{a.out}/{label}-node{n}-own-copy-after.txt")
-            late = [(ts, ip) for (ts, ip, _) in c.hint_deliveries(1, mark)
+            late = [(ts, ip) for (ts, ip, _) in c.hint_deliveries(1, mark, include_partial=True)
                     if ip in (c.ip(2), c.ip(3)) and ts >= t_off]
             r.check(f"[{label}] setup: no hint file opened after handoff went off was delivered to nodes 2 and 3 "
                     f"(node 1's log)", not late, f"handoff off at {t_off} ms; late deliveries {late}")

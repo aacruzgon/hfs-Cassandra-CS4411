@@ -17,7 +17,9 @@ count.
 Expected: "Reads and writes continue at LOCAL_QUORUM; LWTs continue;
 restart and repair at once, within 3 h of the stop; no data loss."
 Checked: every request answered as it should, in each phase (the first 30 s
-after the fault reported apart); after repair, resources at ALL equal what
+after the fault reported apart); a write that answered 504 retires its id and
+must have settled, applied or not, after the sweeper's wait; every
+acknowledged delete left its marker in the history; after repair, resources at ALL equal what
 REST reads, and every acknowledged version reads back by vread; after the
 sweeper's wait, no intent left, search finds every live resource by its
 current identifier and nothing by an old one, and count equals the live
@@ -48,23 +50,26 @@ class Worker:
         self.live = {}  # id -> (version, value) last acknowledged
         self.gone = {}  # id -> last value, deleted
         self.acked = []  # (id, version, value) of every 2xx write
-        self.deleted = []  # (id, version of its delete marker) of every 2xx delete: a delete is a version
+        self.deleted = []  # (id, last version the worker saw) of every 2xx delete: a delete is a version
         self.bad = []  # requests that did not answer as expected
         # A write that answered 504 may or may not have applied (issue #77,
-        # ADR-aacruzgon-0072 decision 4): it is recorded here, not as bad,
-        # its resource is read again before anything else touches it, and the
-        # invariants below judge it (read-back, resources at ALL, vread of
-        # every acknowledged write, intents, search, count).
-        self.unknown = []  # {t, op, id, value, applied}
-        self.uncertain = set()  # ids whose state a read has not yet settled
+        # ADR-aacruzgon-0072 decision 4), and it may still apply later: an
+        # accepted Paxos proposal is committed by the next round on the
+        # partition, the sweeper's LOCAL_SERIAL read of its intent included,
+        # and a plain read does not see it before then. So its id is retired:
+        # nothing more is written to it, it is settled once the load has
+        # stopped and the sweeper has had its time, and the invariants below
+        # judge it (read-back, resources at ALL, vread of every acknowledged
+        # write, intents, search, count).
+        self.unknown = []  # {t, t_abs, op, id, value, before: (version, value) or None, applied}
         self.lwt_ok = 0
         self.n = 0
 
     def expect(self, resp, want, op, rid=None, value=None):
         if resp.status not in want:
             if resp.status == 504 and rid is not None:
-                self.unknown.append({"t": self.r.rel(resp.t0), "op": op, "id": rid, "value": value, "applied": None})
-                self.uncertain.add(rid)
+                self.unknown.append({"t": self.r.rel(resp.t0), "t_abs": resp.t1, "op": op, "id": rid, "value": value,
+                                     "before": self.live.pop(rid, None), "applied": None})
                 return False
             self.bad.append({"t": self.r.rel(resp.t0), "op": op, "status": resp.status, "error": resp.error,
                              "path": resp.path})
@@ -77,23 +82,32 @@ class Worker:
             self.live[rid] = (g.version, ftlib.Hfs.ident(g.json))
         elif g.status == 410:
             self.gone[rid] = self.live.pop(rid, (None, None))[1]
-        elif g.status == 404 and rid not in self.live:
-            pass  # a create that never applied
+
+    def settle(self, u):
+        """The state of a retired id once the sweeper has had its time: the
+        504'd write applied, or did not; anything else is wrong. Returns why
+        not, or None."""
+        g = self.h.get(self.ten, u["id"], worker=self.k, phase="settle")
+        before, now = u["before"], (g.version, ftlib.Hfs.ident(g.json)) if g.status == 200 else None
+        if u["op"] == "create":
+            ok_not, ok_yes = g.status == 404, g.status == 200 and now == (1, u["value"])
+        elif u["op"] == "delete":
+            ok_not, ok_yes = g.status == 200 and now == before, g.status == 410
         else:
-            return False  # still unknown: read again before using it
-        self.uncertain.discard(rid)
-        for u in self.unknown:
-            if u["id"] == rid and u["applied"] is None:
-                u["applied"] = (rid in self.gone) if u["op"] == "delete" else self.live.get(rid, (None, None))[1] == u["value"]
-        return True
+            ok_not = g.status == 200 and now == before
+            ok_yes = g.status == 200 and now == (before[0] + 1, u["value"])
+        if not (ok_not or ok_yes):
+            return f"{u['op']} of {u['id']} answered 504; it now reads {g.status} {now}, before it {before}"
+        u["applied"] = ok_yes
+        if g.status == 200:
+            self.live[u["id"]] = now
+        elif g.status == 410:
+            self.gone[u["id"]] = (before or (None, None))[1]
+        return None
 
     def step(self):
         self.n += 1
         value = f"w{self.k}-n{self.n}"
-        if self.uncertain:
-            # A write whose outcome is unknown is settled first.
-            self.resync(min(self.uncertain))
-            return
         op = self.rng.choices(["create", "read", "update", "delete", "search", "count"], [1, 4, 6, 1, 3, 1])[0]
         if op == "create" or len(self.live) < 3:
             # A client-chosen id (PUT, update as create), so a create whose
@@ -103,7 +117,7 @@ class Worker:
             if self.expect(resp, (201,), "create", rid, value):
                 self.live[rid] = (resp.version, value)
                 self.acked.append((rid, resp.version, value))
-            else:
+            elif resp.status != 504:
                 self.resync(rid)
             return
         rid = self.rng.choice(sorted(self.live))
@@ -119,16 +133,16 @@ class Worker:
                 self.live[rid] = (resp.version, value)
                 self.acked.append((rid, resp.version, value))
                 self.lwt_ok += 1
-            else:
+            elif resp.status != 504:
                 self.resync(rid)
         elif op == "delete":
             resp = self.h.delete(self.ten, rid, worker=self.k)
             if self.expect(resp, (200, 204), "delete", rid):
-                self.deleted.append((rid, version + 1))
+                self.deleted.append((rid, version))
                 self.gone[rid] = self.live.pop(rid)[1]
                 g = self.h.get(self.ten, rid, worker=self.k)
                 self.expect(g, (410,), "read after delete")
-            else:
+            elif resp.status != 504:
                 self.resync(rid)
         elif op == "search":
             resp, hits = self.h.search_ident(self.ten, cur, worker=self.k)
@@ -235,23 +249,21 @@ def main():
                 "LWTs continue: If-Match updates answered 200 while the node was down", lwt_down > 0,
                 f"{lwt_down} after the first {SETTLE_S} s and before the restart")
 
-        # Writes whose outcome was unknown: each resource read until it settles.
-        unsettled = []
-        for w in workers:
-            for rid in sorted(w.uncertain):
-                for _ in range(5):
-                    if w.resync(rid):
-                        break
-                    time.sleep(2)
-                else:
-                    unsettled.append(rid)
+        # Writes whose outcome was unknown, their ids retired: settled once
+        # the sweeper has had its time after the last of them (its grace and
+        # poll, FT_SWEEPER_WAIT_S, and a margin).
         unknown = [u for w in workers for u in w.unknown]
+        if unknown:
+            wait = max(u["t_abs"] for u in unknown) + ftlib.SWEEPER_WAIT_S + 15 - ftlib.now()
+            r.log(f"{len(unknown)} writes answered 504; settling them in {max(0, wait):.0f} s")
+            time.sleep(max(0, wait))
+        unsettled = [why for w in workers for u in w.unknown for why in [w.settle(u)] if why]
         r.measure("writes_with_unknown_outcome", {"answered_504": len(unknown),
                                                   "applied": sum(1 for u in unknown if u["applied"]),
                                                   "by_phase": ftlib.histogram(ftlib.phase_of(u["t"], bounds)
                                                                               for u in unknown)})
-        r.check("every write that answered 504 settled: a read shows whether it applied", not unsettled,
-                f"{len(unknown)} answered 504; unsettled: {unsettled[:5]}")
+        r.check("every write that answered 504 settled, after the sweeper's wait, as applied or not applied",
+                not unsettled, f"{len(unknown)} answered 504, their ids then left alone; wrong: {unsettled[:5]}")
 
         # No data loss.
         live = {rid: v for w in workers for rid, v in w.live.items()}
@@ -276,14 +288,19 @@ def main():
                 lost.append((rid, v, value, vr.status))
         r.check("every acknowledged write reads back by vread with its content", not lost,
                 f"{len(acked)} acknowledged; lost: {lost[:5]}")
+        # The marker's version comes from the resource's history (the DELETE
+        # entry after the last version the worker saw), not from that version + 1.
         deleted = [x for w in workers for x in w.deleted]
         no_marker = []
-        for rid, v in deleted:
-            vr = h.vread(ten, rid, v, phase="final")
-            if vr.status != 410:
-                no_marker.append((rid, v, vr.status))
-        r.check("every acknowledged delete left its marker: vread of the version after it answers 410", not no_marker,
-                f"{len(deleted)} acknowledged deletes; without a marker: {no_marker[:5]}")
+        for rid, seen in deleted:
+            hr, hist = h.history(ten, rid, phase="final")
+            marker = min((v for v, m in hist if m == "DELETE" and v > seen), default=None)
+            vr = h.vread(ten, rid, marker, phase="final") if marker else None
+            if vr is None or vr.status != 410:
+                no_marker.append((rid, seen, marker, hr.status, vr.status if vr else None))
+        r.check("every acknowledged delete left its marker: a DELETE in its history, and vread of it answers 410",
+                not no_marker, f"{len(deleted)} acknowledged deletes; without a marker (id, last seen, marker, "
+                               f"history, vread): {no_marker[:5]}")
         olds = {}
         for rid, _v, value in acked:
             if rid in live and value != live[rid][1]:

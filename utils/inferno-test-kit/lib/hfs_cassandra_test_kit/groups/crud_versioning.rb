@@ -36,7 +36,9 @@ module HfsCassandraTestKit
         assert_response_status(201)
         assert_resource_type(:patient)
         assert resource.id, 'create answered a Patient with no id'
-        [resource.id, resource.meta&.versionId]
+        vid = resource.meta&.versionId
+        assert vid.to_s != '', 'create answered a Patient with no meta.versionId'
+        [resource.id, vid]
       end
 
       def put_patient(id, family, if_match: nil)
@@ -90,7 +92,9 @@ module HfsCassandraTestKit
       assert_resource_type(:patient)
       assert resource.id == id, "read returned id #{resource.id.inspect}, expected #{id}"
       assert resource.name.first&.family == 'Read', 'read returned other content than was created'
-      assert etag_version == vid, "ETag #{header('etag').inspect}, expected W/\"#{vid}\""
+      etag = etag_version
+      assert etag, "ETag #{header('etag').inspect} is not a weak version id, W/\"#{vid}\""
+      assert etag == vid, "ETag #{header('etag').inspect}, expected W/\"#{vid}\""
     end
 
     crud_test :cv_03_update, 'Update with a matching If-Match: 200 and a new version',

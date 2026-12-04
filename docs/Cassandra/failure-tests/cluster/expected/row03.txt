@@ -2,7 +2,7 @@
 # PASS: the check must pass. INFO: a measurement that must be present and
 # fails nothing (its value is in the row's result.md). make_log.py compares.
 PASS the CQL batch stream ran: it exited 0, finished, and sent batches before the kill
-INFO the kill hit batches in flight on the coordinator
+INFO the kill hit batches in flight on the coordinator (sent before it, answered after it or never)
 PASS every batch has both rows or neither, at ALL, before any repair
 PASS every acknowledged batch has both rows at ALL
 INFO a surviving node replayed a batch from its batchlog

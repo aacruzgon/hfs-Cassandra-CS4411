@@ -44,3 +44,5 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 | --- | --- | --- | --- |
 | [0001](2026-11-13/0001-race-checks-accept-504-at-rf-2.md) | 2026-11-13 | The race checks accept a 504 at RF 2 or more, read from the keyspace, and check the history instead | accepted |
 | [0002](2026-11-20/0002-step-4-versioning.md) | 2026-11-20 | Step 4's three open questions: 409 on a mismatch, live tests for the conditional suite, and `current_version` overridden | accepted |
+| [0003](2026-11-29/0003-uri-identity-escaping-version-merge.md) | 2026-11-29 | URI search (6c): an identity URI is a canonical resource's own `url`, values are unescaped like token's, `\|[version]` is not detected, and comma values are merged in `uri.rs` | accepted |
+| [0004](2026-12-02/0004-race-checks-exact-after-one-sweep.md) | 2026-12-02 | After one scoped sweep per round, the race checks require the exact history and `count` | accepted |

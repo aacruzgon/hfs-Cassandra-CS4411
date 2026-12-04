@@ -536,21 +536,25 @@ jobs:
       #          index rows and as many tombstones on this job's node, and the
       #          lib tests' scans of whole index tables would pay for them in
       #          every later lib run. After it, only R6's tests and rest
-      #          suites run: they read the token tables only by partition, and
-      #          their one scan, the SELECT DISTINCT over resources_by_type's
-      #          partition keys, meets a single partition of the test's own
-      #          tenant. The step fails R6's lib run if its log lacks the
-      #          test's [piece-bytes line: the test passes as `not run:`
-      #          without the variable, so a lost variable would otherwise
-      #          drop it and stay green
+      #          suites run: they read the token tables only by partition.
+      #          The SELECT DISTINCT over resources_by_type's partition keys
+      #          meets a single partition of the test's own tenant, and tenant
+      #          discovery's grouped COUNT(*) (tenant_discovery.rs) reads every
+      #          tenant's resources_by_type rows, where the large test
+      #          leaves only its own tenant's one partition (its index rows
+      #          and tombstones are in the token tables). The step fails R6's lib run
+      #          if its log lacks the test's [piece-bytes line: the test
+      #          passes as `not run:` without the variable, so a lost
+      #          variable would otherwise drop it and stay green
       #   tests  tests/cassandra_tests.rs and backend_capability_contract.rs;
       #          --no-fail-fast, so a failure in the first binary does not
       #          keep the second from running
-      #   rest   the Milestone A round trip and the Step 3 CRUD test through
-      #          hfs, and the_startup_check_matches_the_whole_version, the
-      #          unit test of the check on hfs's startup line, which no other
-      #          job runs; never readiness_reports_down_while_cassandra_is_stopped,
-      #          which stops a node. It must run exactly its three tests:
+      #   rest   the Milestone A round trip, the Step 3 CRUD test and Step 6's
+      #          three REST tests (rejections, scope rows, tenant discovery)
+      #          through hfs, and the_startup_check_matches_the_whole_version,
+      #          the unit test of the check on hfs's startup line, which no
+      #          other job runs; never readiness_reports_down_while_cassandra_is_stopped,
+      #          which stops a node. It must run exactly its six tests:
       #          --exact on names that match nothing passes with 0 tests, so,
       #          as in the required job's --exact steps, a renamed test fails
       #          the run instead of turning it green
@@ -575,8 +579,8 @@ jobs:
             HFS_TEST_FHIR_VERSION="$version" "$@" 2>&1 | tee -a "$log"
             local status=${PIPESTATUS[0]}
             if [ "$suite" = rest ] && [ "$status" -eq 0 ] \
-              && ! grep -Eq '^test result: ok\. 3 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log"); then
-              echo "::error title=FHIR versions::$version rest did not run exactly its three tests"
+              && ! grep -Eq '^test result: ok\. 6 passed;' <(sed 's/\x1b\[[0-9;]*m//g' "$log"); then
+              echo "::error title=FHIR versions::$version rest did not run exactly its six tests"
               status=1
             fi
             if [ "$version" = R6 ] && [ "$suite" = lib ] && [ "$status" -eq 0 ] \
@@ -623,7 +627,8 @@ jobs:
               cargo test -p helios-hfs --no-default-features --features "$HFS_FEATURES" \
                 --test cassandra_milestone_a -- \
                 --exact milestone_a_create_then_read_through_rest step3_crud_through_rest \
-                the_startup_check_matches_the_whole_version --nocapture
+                the_startup_check_matches_the_whole_version step6_search_rejections_through_rest \
+                step6_scope_rows_through_rest step6_tenant_discovery_through_rest --nocapture
           done
           if [ "${#failed[@]}" -gt 0 ]; then
             for run in "${failed[@]}"; do

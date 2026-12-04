@@ -1,0 +1,299 @@
+name: Cassandra paging 100k (report only)
+
+# The paging half of #129's exit criterion: "paging through all 100,000
+# benchmark resources, with no writes during the run, yields exactly 100,000
+# distinct ids" (development-roadmap.md, 6d). ADR-anastasiabryz-0008 makes it
+# this job. It loads patient-observation-100000.ndjson from the release
+# benchmark-datasets-2026-11-09 into hfs on a single Cassandra node, through
+# REST, then pages Patient and Observation by their next links at _count=1000
+# and _count=37 (.github/scripts/cassandra-paging-100k/paging_100k.py).
+#
+# Report only, and started by hand: workflow_dispatch is its only trigger, it
+# is not a required check, and its name is none of theirs. It goes red when a
+# check of the script fails or the run cannot be done, so a paging regression
+# shows, but nothing waits on it. Pick the branch to test in "Use workflow
+# from".
+#
+# Runs on the team's self-hosted runners with the fork guard
+# (ADR-aacruzgon-0018). Medium (ADR-aacruzgon-0082): the release build's
+# memory peak is not measured yet, and it fitted a 16 GiB laptop
+# (ADR-anastasiabryz-0008), so it fits 20G but is not shown to fit light's
+# 9 GB. The build step reports its peak; under 9 GB, this can move to light.
+# Built before the node starts, as in the required single-node job, so the
+# build's peak and the 3 GiB container never overlap. Its node takes its
+# Compose project and host port from the runner instance's slot
+# (ADR-aacruzgon-0086).
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: hfs build profile. release is what ADR-anastasiabryz-0008 measured; debug builds faster and loads slower.
+        type: choice
+        options: [release, debug]
+        default: release
+
+permissions:
+  contents: read
+
+# One run per ref; a newer dispatch supersedes the run in flight.
+concurrency:
+  group: cassandra-paging-100k-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # As in fmt-clippy-cassandra.yml: the toolchain pinned by environment, and
+  # the PC's CI budget of 4 rustc and linker processes and line-tables-only
+  # debug info (ADR-aacruzgon-0088).
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  paging:
+    name: Cassandra paging through 100,000 resources (report only)
+    # Fork guard (ADR-aacruzgon-0018). This workflow has no pull_request
+    # trigger, so it is always true today; it stays so that adding one later
+    # cannot run a fork's code.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, hfs-cassandra-medium]
+    # Release, as measured on an M2: about 7.5 min of build, 113 s of load and
+    # 25 s of paging. A runner at 4 build jobs is slower, and a debug load is
+    # not measured, so the steps below have their own limits and this one
+    # leaves room for both.
+    timeout-minutes: 90
+    env:
+      COMPOSE_FILE: docker/cassandra/docker-compose.yml
+      # Its own node, on a port nothing else publishes: 29742 to 29832 over
+      # the ten slots, clear of the single-node jobs' 29142, 29242, 29442 and
+      # 29842 and their slots, of the three-node job's 29642 to 29644, and of
+      # the 59xxx ports (docker/cassandra/README.md, "CI host ports"); below
+      # Linux's ephemeral range. hfs listens on the next port up, 29743 to
+      # 29833, which no job uses either. Its own Compose project, so down -v
+      # can only remove this job's container and volume.
+      CASSANDRA_BASE_PORT: 29742
+      COMPOSE_PROJECT_BASE: hfs-cassandra-paging
+      # A fresh target directory under the job's temporary directory, deleted
+      # at the end: the job runs by hand and rarely, so it keeps no
+      # persistent build on the runner.
+      CARGO_INCREMENTAL: 0
+      PROFILE: ${{ inputs.profile }}
+      CI_REPORT_PROFILE: ${{ inputs.profile }} (hfs --no-default-features --features R4,cassandra)
+      CI_REPORT_COMMIT: ${{ github.sha }}
+      DATASET: patient-observation-100000.ndjson
+      DATASET_URL: https://github.com/aacruzgon/hfs-Cassandra-CS4411/releases/download/benchmark-datasets-2026-11-09/patient-observation-100000.ndjson
+    steps:
+      # The slot step of fmt-clippy-cassandra.yml's single-node job, with
+      # hfs's port (the host port + 1, also kept below 32768) and the job's
+      # work directory added. First, so the always() clean-up has the names
+      # however early the job fails.
+      - name: Pick this runner's Compose project and host port
+        run: |
+          slot=${HFS_CI_SLOT:-0}
+          if ! [[ $slot =~ ^[0-9]$ ]]; then
+            echo "::error title=HFS_CI_SLOT::must be one digit (0 to 9) or unset, got $(printf %q "$slot")"
+            exit 1
+          fi
+          project=$COMPOSE_PROJECT_BASE port=$CASSANDRA_BASE_PORT
+          if ! [[ $port =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error title=HFS_CI_SLOT::base port must be a positive whole number with no leading zero, got $(printf %q "$port")"
+            exit 1
+          fi
+          if [ "$slot" != 0 ]; then project=$project-s$slot port=$((port + 10 * slot)); fi
+          if [ "$((port + 1))" -ge 32768 ]; then
+            echo "::error title=HFS_CI_SLOT::host port $port or hfs's $((port + 1)) is inside Linux's ephemeral range (32768-60999)"
+            exit 1
+          fi
+          {
+            echo "COMPOSE_PROJECT=$project"
+            echo "CASSANDRA_HOST_PORT=$port"
+            echo "CASSANDRA_CONTAINER=$project-cassandra-1"
+            echo "HFS_PORT=$((port + 1))"
+            echo "PAGING_DIR=$RUNNER_TEMP/paging-100k"
+          } >> "$GITHUB_ENV"
+          echo "Runner ${RUNNER_NAME:-?}, slot $slot: Compose project $project, host port 127.0.0.1:$port, hfs on 127.0.0.1:$((port + 1))"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-09
+        with:
+          toolchain: stable
+
+      # The hfs of the required job's Milestone A build, in the chosen
+      # profile. Wrapped in ci-report.py build for the wall time and the
+      # memory peak that decides the tier; it exits with cargo's status. nice,
+      # as there: sam-7900x is also Sam's desktop.
+      - name: Build hfs (R4, cassandra) and report the memory peak
+        timeout-minutes: 45
+        run: |
+          export CARGO_TARGET_DIR="$PAGING_DIR/target"
+          release=()
+          [ "$PROFILE" = release ] && release=(--release)
+          python3 .github/scripts/ci-report.py build build-hfs \
+            "Build: hfs (R4, cassandra), $PROFILE" -- \
+            nice -n 10 cargo build -p helios-hfs --no-default-features --features R4,cassandra "${release[@]}"
+          dir=$([ "$PROFILE" = release ] && echo release || echo debug)
+          test -x "$CARGO_TARGET_DIR/$dir/hfs"
+          echo "HFS_BIN=$CARGO_TARGET_DIR/$dir/hfs" >> "$GITHUB_ENV"
+
+      # The release asset, checked against its line in the committed
+      # SHA256SUMS, as fmt-clippy-cassandra.yml checks cargo-audit's. A
+      # missing line fails the step rather than leaving nothing to check.
+      - name: Download the dataset and check its SHA-256
+        timeout-minutes: 10
+        run: |
+          line=$(awk -v file="$DATASET" '$2 == file' docs/Cassandra/datasets/SHA256SUMS)
+          [ -n "$line" ] || { echo "::error title=Dataset::no line for $DATASET in SHA256SUMS"; exit 1; }
+          mkdir -p "$PAGING_DIR/data"
+          curl -sSfL --retry 3 -o "$PAGING_DIR/data/$DATASET" "$DATASET_URL"
+          (cd "$PAGING_DIR/data" && echo "$line" | sha256sum -c -)
+
+      - name: Convert the dataset to batch Bundles
+        run: python3 docs/Cassandra/datasets/ndjson_to_batches.py "$PAGING_DIR/data/$DATASET" "$PAGING_DIR/batches"
+
+      # The node steps of the required single-node job
+      # (fmt-clippy-cassandra.yml: leftovers, compose up --wait, the two
+      # cqlsh applies). A run killed mid-job skips its cleanup.
+      - name: Remove leftovers of an earlier run
+        run: docker compose -p "${COMPOSE_PROJECT:?}" down -v --remove-orphans
+
+      - name: Start Cassandra and wait for its healthcheck
+        run: docker compose -p "${COMPOSE_PROJECT:?}" up -d --wait --wait-timeout 240
+
+      - name: Apply keyspace-single-node.cql, then schema.cql
+        run: |
+          cqlsh --connect-timeout 30 --request-timeout 60 127.0.0.1 "$CASSANDRA_HOST_PORT" \
+            -f docs/Cassandra/schema/keyspace-single-node.cql
+          cqlsh --connect-timeout 30 --request-timeout 60 127.0.0.1 "$CASSANDRA_HOST_PORT" \
+            -k helios -f docs/Cassandra/schema/schema.cql
+
+      # Started from the repository root, as the Milestone A test starts it
+      # (crates/hfs/tests/cassandra_milestone_a.rs, Hfs::start): the cassandra
+      # backend, the sweeper off, a fresh test- tenant as the default. The
+      # sweeper stays off so that nothing but the load writes, and the
+      # script's pending_index_writes checks see what the write path left.
+      # The wait is the test's 180 s to /metadata, and fails if hfs exits.
+      - name: Start hfs and wait for /metadata
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-report/logs"
+          tenant="test-paging100k-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "PAGING_TENANT=$tenant" >> "$GITHUB_ENV"
+          HFS_STORAGE_BACKEND=cassandra \
+          HFS_CASSANDRA_CONTACT_POINTS="127.0.0.1:$CASSANDRA_HOST_PORT" \
+          HFS_CASSANDRA_SWEEPER_ENABLED=false \
+          HFS_DEFAULT_TENANT="$tenant" \
+          HFS_SERVER_HOST=127.0.0.1 \
+          HFS_SERVER_PORT="$HFS_PORT" \
+          HFS_BASE_URL="http://127.0.0.1:$HFS_PORT" \
+          HFS_LOG_LEVEL=info \
+            nohup "${HFS_BIN:?}" > "$RUNNER_TEMP/ci-report/logs/hfs.log" 2>&1 &
+          echo $! > "$PAGING_DIR/hfs.pid"
+          for _ in $(seq 180); do
+            if curl -sf -o /dev/null "http://127.0.0.1:$HFS_PORT/metadata"; then
+              echo "hfs answers /metadata on 127.0.0.1:$HFS_PORT, tenant $tenant"
+              exit 0
+            fi
+            kill -0 "$(cat "$PAGING_DIR/hfs.pid")" 2>/dev/null \
+              || { echo "::error title=hfs::exited before /metadata answered"; tail -50 "$RUNNER_TEMP/ci-report/logs/hfs.log"; exit 1; }
+            sleep 1
+          done
+          echo "::error title=hfs::/metadata did not answer within 180 s"
+          tail -50 "$RUNNER_TEMP/ci-report/logs/hfs.log"
+          exit 1
+
+      # Load, the intent check, paging at 1000 and 37, the intent check
+      # again. Exit 0 when every check passes, 1 when one fails (the report
+      # says which), 2 when the run could not be done.
+      - name: Load and page through the 100,000 resources
+        id: paging
+        timeout-minutes: 40
+        run: |
+          out="$RUNNER_TEMP/ci-report/inputs/paging"
+          mkdir -p "$out"
+          status=0
+          python3 .github/scripts/cassandra-paging-100k/paging_100k.py \
+            --base "http://127.0.0.1:$HFS_PORT" \
+            --dataset "$PAGING_DIR/data/$DATASET" \
+            --batches "$PAGING_DIR/batches" \
+            --tenant "${PAGING_TENANT:?}" \
+            --container "${CASSANDRA_CONTAINER:?}" \
+            --report "$out/report.json" || status=$?
+          case $status in
+            0) ;;
+            1) echo "::error title=Paging 100k::a check failed; report.json's checks say which" ;;
+            *) echo "::error title=Paging 100k::the run could not be done (exit $status)" ;;
+          esac
+          exit "$status"
+
+      # The checks and the headline figures in the run's summary page. Report
+      # only.
+      - name: Report the paging run
+        if: always()
+        continue-on-error: true
+        run: |
+          out="$RUNNER_TEMP/ci-report/inputs/paging"
+          [ -f "$out/report.json" ] || { echo "No report.json: the run did not finish."; exit 0; }
+          python3 - "$out" <<'REPORT'
+          import json
+          import sys
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          report = json.loads((out / "report.json").read_text())
+          lines = [f"**Pass: {report['pass']}** (tenant `{report['tenant']}`, "
+                   f"{report['expected_distinct']} resources)", "",
+                   "| Check | Passed |", "| --- | --- |"]
+          lines += [f"| `{name}` | {'yes' if ok else 'NO'} |" for name, ok in report["checks"].items()]
+          load = report["load"]
+          lines += ["", f"Load: {load['entries']} entries in {load['batches']} batches, "
+                    f"{load['seconds']} s, slowest batch {load['slowest_batch_s']} s.", "",
+                    "| _count | Type | Pages | Distinct | Expected | Duplicates | Missing | Order breaks | Seconds |",
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+          for count, paging in report["paging"].items():
+              for rtype, r in paging["types"].items():
+                  lines.append(f"| {count} | {rtype} | {r['pages']} | {r['distinct']} | {r['expected']} "
+                               f"| {r['duplicates']} | {r['missing']} | {r['order_breaks']} | {r['seconds']} |")
+          (out / "report.md").write_text("\n".join(lines) + "\n")
+          REPORT
+          python3 .github/scripts/ci-report.py context --cassandra-container "${CASSANDRA_CONTAINER:?}"
+          python3 .github/scripts/ci-report.py add paging-100k "Paging through 100,000 resources" \
+            --markdown "$out/report.md" --json "$out/report.json"
+
+      - name: Stop hfs
+        if: always()
+        run: |
+          pid=$(cat "${PAGING_DIR:?}/hfs.pid" 2>/dev/null) || exit 0
+          kill "$pid" 2>/dev/null || exit 0
+          for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 1; done
+          kill -9 "$pid" 2>/dev/null || true
+
+      - name: Cassandra logs
+        if: failure()
+        run: docker compose -p "${COMPOSE_PROJECT:?}" logs --tail 200
+
+      # down -v is safe here only because -p names this job's own project.
+      - name: Stop Cassandra and remove the job's volume
+        if: always()
+        run: docker compose -p "${COMPOSE_PROJECT:?}" down -v --remove-orphans
+
+      # The script's report.json, hfs's log and the build report. Report
+      # only: an upload failure does not fail the job.
+      - name: Upload the CI report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-report-cassandra-paging-100k
+          path: ${{ runner.temp }}/ci-report
+          if-no-files-found: warn
+          overwrite: true
+
+      # The target directory, the dataset and the batches: a few GB.
+      - name: Delete the build and the data
+        if: always()
+        run: if [ -n "${PAGING_DIR:-}" ]; then rm -rf "$PAGING_DIR"; fi

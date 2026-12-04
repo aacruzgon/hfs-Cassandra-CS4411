@@ -73,11 +73,13 @@
 //!   repair's own slot, so a stalled repair holds up no other, and a skip's
 //!   outcome never depends on a repair finishing.
 //! - **One deadline.** The whole repair phase is bounded by one request
-//!   deadline (`request_timeout_ms`), so a search waits at most that long
-//!   for its repairs. A repair unfinished by then is reported
-//!   [`WriteFailure::TriesExhausted`] and counted as failed; a later search's
-//!   repair repeats it, or the sweeper, if the write that left the stale rows
-//!   kept an intent.
+//!   deadline: what the search left of its own, given to
+//!   [`RepairContext::run_by`] and capped at `request_timeout_ms` (or the
+//!   whole `request_timeout_ms`, through the test-only `RepairContext::run`),
+//!   so a search waits at most that long for its repairs. A repair unfinished
+//!   by then is reported [`WriteFailure::TriesExhausted`] and counted as
+//!   failed; a later search's repair repeats it, or the sweeper, if the write
+//!   that left the stale rows kept an intent.
 //!
 //! Repair never writes `resources`, `resource_versions` or an intent row,
 //! and never sends a CAS or a serial read. Its only statements are the
@@ -88,12 +90,12 @@
 //! # Step 6's contract
 //!
 //! - Use one [`RepairContext`] per search request and call
-//!   [`RepairContext::run`] once per response (not per page), on success and
-//!   on `TooManyResults`, inside the request's task, never through
+//!   [`RepairContext::run_by`] once per response (not per page), on success
+//!   and on `TooManyResults`, inside the request's task, never through
 //!   `tokio::spawn`. Its result never fails the search. A filtered
-//!   `search_count` does not queue repairs. The phase's deadline is meant to
-//!   come out of the search's remaining time, capped at `request_timeout_ms`;
-//!   Step 6 adds that entry point.
+//!   `search_count` does not queue repairs. The phase's deadline comes out of
+//!   the search's remaining time, capped at `request_timeout_ms`: the search
+//!   calls [`RepairContext::run_by`] with its own deadline.
 //! - Queue every candidate the tag check hides for its tag: an index row
 //!   whose `version_id` is not R1's, a deleted R1, or no R1. Pass the tag
 //!   check's own R1. That R1 is `SELECT_RESOURCE`, which reads the row's
@@ -106,12 +108,16 @@
 //!   they are, never through `index_text` again. Send a row the search
 //!   cannot decode, or one [`StaleIndexRow::new`] refuses, to
 //!   [`RepairContext::skip_undecodable`].
-//! - Remove both `allow(dead_code)`s when the search calls this module: the
-//!   inner attribute below, and the one on `impl RepairCounters` in
-//!   `stats.rs`.
+//! - The search calls this module, so the `allow(dead_code)` on
+//!   `impl RepairCounters` in `stats.rs` is gone. Remove the inner attribute
+//!   below once `StaleIndexRow::key` and `version_id`, `Admitted.rows`,
+//!   `repair_index` and the test-only `run_is_send` are used.
 
-#![allow(dead_code)] // Step 6's search calls it; until then only its tests do (RV6). Step 6 removes this.
+#![allow(dead_code)] // Until `StaleIndexRow::key` and `version_id`, `Admitted.rows`, `repair_index` and `run_is_send` are used (RV6).
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::time::Duration;
 
@@ -141,6 +147,10 @@ pub(crate) const REPAIR_CONCURRENCY: usize = 4;
 pub(crate) const MAX_FULL_REPAIR_KEYS: usize = 64;
 /// Tries of each batch of a repair (IW17, RV7).
 const REPAIR_TRIES: u32 = 1;
+/// Up to this many rows, a resource's queued rows plus a repeat call's, `queue` scans
+/// for a row already queued: cheaper than a set, which clones and hashes every row.
+/// Past it, the resource keeps a set, so the check stays linear (ADR-sam-michaels-0009).
+const QUEUE_SCAN_ROWS: usize = 16;
 
 /// Versions below R1 whose `last_updated` a full repair reads, to delete the
 /// `resources_by_type` row each may have left (ADR-aacruzgon-0096): a chosen
@@ -162,7 +172,7 @@ const SELECT_OLDER_VERSION_TIMES: &str = "SELECT version_id, last_updated FROM r
 static RESOURCES_BY_TYPE: IndexKey = IndexKey::ResourcesByType;
 
 /// One index row a search found and the tag check hid.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct StaleIndexRow {
     key: IndexKey,
     /// The row's `last_updated` clustering column; `None` in the two date tables (IW7).
@@ -316,13 +326,20 @@ impl RepairPlan {
         row: &'a ResourceRow,
         type_rows_at: &[DateTime<Utc>],
     ) -> IndexDelta<'a> {
+        use std::collections::HashSet;
+
         let mut previous: Vec<IndexRow<'a>> = self
             .previous
             .iter()
             .map(|(key, last_updated)| (key, *last_updated))
             .collect();
+        let mut type_rows: HashSet<DateTime<Utc>> = previous
+            .iter()
+            .filter(|(key, _)| matches!(key, IndexKey::ResourcesByType))
+            .map(|(_, at)| *at)
+            .collect();
         for at in type_rows_at {
-            if !previous.contains(&(&RESOURCES_BY_TYPE, *at)) {
+            if type_rows.insert(*at) {
                 previous.push((&RESOURCES_BY_TYPE, *at));
             }
         }
@@ -395,13 +412,16 @@ fn decode_current(row: &ResourceRow) -> Result<Vec<IndexKey>, SkipReason> {
 }
 
 fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) -> RepairPlan {
+    use std::collections::HashSet;
+
     let full = current.len() <= MAX_FULL_REPAIR_KEYS;
     let next = if full {
         current
     } else {
+        let below_keys: HashSet<&IndexKey> = below.iter().map(|s| &s.key).collect();
         current
             .into_iter()
-            .filter(|key| below.iter().any(|s| s.key == *key))
+            .filter(|key| below_keys.contains(key))
             .collect()
     };
     let mut previous: Vec<(IndexKey, DateTime<Utc>)> = below
@@ -419,10 +439,14 @@ fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) 
     // `index_delta` upserts only (IW7). A partial plan writes no type row it
     // did not find, so it leaves the type rows as they are.
     if full {
+        let mut type_rows: HashSet<DateTime<Utc>> = previous
+            .iter()
+            .filter(|(key, _)| matches!(key, IndexKey::ResourcesByType))
+            .map(|(_, at)| *at)
+            .collect();
         for at in below.iter().filter_map(|s| s.last_updated) {
-            let type_row = (IndexKey::ResourcesByType, at);
-            if !previous.contains(&type_row) {
-                previous.push(type_row);
+            if type_rows.insert(at) {
+                previous.push((IndexKey::ResourcesByType, at));
             }
         }
     }
@@ -436,7 +460,7 @@ fn plan_from(below: &[&StaleIndexRow], current: Vec<IndexKey>, r1_version: i32) 
     // `last_updated` already names its version's type row.
     let (reads_from, type_row_versions) = if full {
         let reads_from = r1_version.saturating_sub(MAX_TYPE_ROW_VERSIONS).max(1);
-        let named: Vec<i32> = below
+        let named: HashSet<i32> = below
             .iter()
             .filter(|s| s.last_updated.is_some())
             .map(|s| s.version_id)
@@ -491,7 +515,7 @@ impl Budget {
 
 /// One search's repairs (RV5, RV6): queued during the page's tag checks, run once at its end.
 ///
-/// One context per search request, and [`RepairContext::run`] called once per
+/// One context per search request, and [`RepairContext::run_by`] called once per
 /// response, not once per page, so the budget of 32 repairs and 512 index
 /// rows is per response. A filtered `search_count` does not queue repairs.
 #[derive(Debug)]
@@ -499,6 +523,8 @@ pub(crate) struct RepairContext {
     tenant_id: String,
     /// One entry per (resource_type, id), in first-queued order.
     queued: Vec<QueuedRepair>,
+    /// Each queued (resource_type, id)'s position in `queued`, so `queue` finds it without a scan.
+    positions: HashMap<(String, String), usize>,
     undecodable_rows: u64,
 }
 
@@ -508,6 +534,8 @@ struct QueuedRepair {
     id: String,
     row: Option<ResourceRow>,
     stale: Vec<StaleIndexRow>,
+    /// Built from `stale` once a repeat call passes [`QUEUE_SCAN_ROWS`], so `queue` skips an already queued row without a scan.
+    seen: Option<HashSet<StaleIndexRow>>,
 }
 
 impl QueuedRepair {
@@ -525,6 +553,7 @@ impl RepairContext {
         Self {
             tenant_id: tenant_id.to_string(),
             queued: Vec::new(),
+            positions: HashMap::new(),
             undecodable_rows: 0,
         }
     }
@@ -538,27 +567,42 @@ impl RepairContext {
         stale: Vec<StaleIndexRow>,
     ) {
         match self
-            .queued
-            .iter_mut()
-            .find(|q| q.resource_type == resource_type && q.id == id)
+            .positions
+            .entry((resource_type.to_string(), id.to_string()))
         {
-            Some(queued) => {
+            Entry::Occupied(at) => {
+                let queued = &mut self.queued[*at.get()];
+                if queued.seen.is_none() && queued.stale.len() + stale.len() <= QUEUE_SCAN_ROWS {
+                    for s in stale {
+                        if !queued.stale.contains(&s) {
+                            queued.stale.push(s);
+                        }
+                    }
+                    return;
+                }
+                let seen = queued
+                    .seen
+                    .get_or_insert_with(|| queued.stale.iter().cloned().collect());
                 for s in stale {
-                    if !queued.stale.contains(&s) {
+                    if seen.insert(s.clone()) {
                         queued.stale.push(s);
                     }
                 }
             }
-            None => self.queued.push(QueuedRepair {
-                resource_type: resource_type.to_string(),
-                id: id.to_string(),
-                row,
-                stale,
-            }),
+            Entry::Vacant(at) => {
+                at.insert(self.queued.len());
+                self.queued.push(QueuedRepair {
+                    resource_type: resource_type.to_string(),
+                    id: id.to_string(),
+                    row,
+                    stale,
+                    seen: None,
+                });
+            }
         }
     }
 
-    /// An index row the search could not decode, or that `StaleIndexRow::new` refused: logs `error` now, counted by `run`.
+    /// An index row the search could not decode, or that `StaleIndexRow::new` refused: logs `error` now, counted by `run_by`.
     /// `error` is logged as is, so it must name no indexed value (a token code or a URI can be an identifier).
     pub(crate) fn skip_undecodable(&mut self, table: &str, error: &str) {
         tracing::error!(
@@ -572,10 +616,9 @@ impl RepairContext {
 
     /// Plans, admits, writes; outcomes in queue order. Never fails.
     ///
-    /// Call it once per response (see [`RepairContext`]). The phase's
-    /// deadline is meant to come out of the search's remaining time, capped
-    /// at `request_timeout_ms`; Step 6 adds that entry point, so today `run`
-    /// always gives the whole `request_timeout_ms`.
+    /// Test-only: searches use [`Self::run_by`], which gives the phase what
+    /// is left of the search's own time. `run` always gives it the whole
+    /// `request_timeout_ms`.
     ///
     /// The whole phase gets one request deadline (`request_timeout_ms`, the
     /// budget a request's index phase gets), so a search waits at most that
@@ -583,12 +626,31 @@ impl RepairContext {
     /// reported [`WriteFailure::TriesExhausted`]: safe, since every repair
     /// write has a fixed timestamp and a later search's repair repeats it,
     /// or the sweeper, if the write that left the stale rows kept an intent.
+    #[cfg(test)]
     pub(crate) async fn run(self, backend: &CassandraBackend) -> Vec<RepairOutcome> {
         let deadline = phase_deadline(backend.config.request_timeout_ms);
         self.run_within(backend, deadline).await
     }
 
-    /// [`Self::run`] with the phase's deadline given, so a test can make it short.
+    /// Plans, admits, writes by `deadline`, the search's own: the phase gets
+    /// what is left until it, capped at `request_timeout_ms` ("Step 6's
+    /// contract"). A deadline already passed cuts every repair at its first
+    /// poll, as a zero deadline does (`drive_within`).
+    pub(crate) async fn run_by(
+        self,
+        backend: &CassandraBackend,
+        deadline: tokio::time::Instant,
+    ) -> Vec<RepairOutcome> {
+        let left = phase_deadline_by(
+            backend.config.request_timeout_ms,
+            deadline,
+            tokio::time::Instant::now(),
+        );
+        self.run_within(backend, left).await
+    }
+
+    /// The phase with its deadline given: [`Self::run_by`] gives what the
+    /// search has left, and a test can make it short.
     async fn run_within(
         self,
         backend: &CassandraBackend,
@@ -682,6 +744,19 @@ fn phase_deadline(request_timeout_ms: u64) -> Duration {
     Duration::from_millis(request_timeout_ms)
 }
 
+/// The repair phase's deadline by a search's `deadline`, at `now`: what is
+/// left until it, never more than [`phase_deadline`], and zero once it has
+/// passed.
+fn phase_deadline_by(
+    request_timeout_ms: u64,
+    deadline: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> Duration {
+    deadline
+        .saturating_duration_since(now)
+        .min(phase_deadline(request_timeout_ms))
+}
+
 /// The outcome of a repair the deadline cut: what it packed if it started
 /// (its batches may have been sent), nothing if it never started.
 fn cut_outcome(packed: Option<IndexWriteStats>) -> RepairOutcome {
@@ -701,7 +776,7 @@ struct Admitted<'a> {
     rows: usize,
 }
 
-/// What a repair leaves for `run` while it runs.
+/// What a repair leaves for `run_by` while it runs.
 #[derive(Debug, Default)]
 struct Slot {
     /// What it packed, set before its first send.
@@ -1374,6 +1449,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_index_row_keeps_its_version() {
+        assert_eq!(s(token("t", "a"), Some(lu(1)), 7).version_id(), 7);
+        assert_eq!(s(token("t", "a"), Some(lu(1)), 3).version_id(), 3);
+    }
+
+    #[test]
+    fn skip_reasons_have_their_log_names() {
+        // No wildcard: a new variant fails to compile here until it is listed.
+        let all = |reason: SkipReason| match reason {
+            SkipReason::TagAhead
+            | SkipReason::NoRow
+            | SkipReason::WriteTsMismatch
+            | SkipReason::UndecodableKeys
+            | SkipReason::NotStale
+            | SkipReason::Budget
+            | SkipReason::NoVersionRow => reason,
+        };
+        assert_eq!(all(SkipReason::TagAhead).as_str(), "tag_ahead");
+        assert_eq!(all(SkipReason::NoRow).as_str(), "no_row");
+        assert_eq!(all(SkipReason::WriteTsMismatch).as_str(), "write_ts");
+        assert_eq!(
+            all(SkipReason::UndecodableKeys).as_str(),
+            "undecodable_keys"
+        );
+        assert_eq!(all(SkipReason::NotStale).as_str(), "not_stale");
+        assert_eq!(all(SkipReason::Budget).as_str(), "budget");
+        assert_eq!(all(SkipReason::NoVersionRow).as_str(), "no_version_row");
+    }
+
+    #[test]
     fn a_stale_row_must_name_a_row() {
         assert!(StaleIndexRow::new(token("t", "a"), None, 1).is_err());
         assert!(StaleIndexRow::new(date("d"), None, 1).is_ok());
@@ -1413,10 +1518,11 @@ mod tests {
         );
     }
 
-    /// Compile-time: `run`'s future is `Send`, as the storage traits' futures must be.
+    /// Compile-time: `run_by`'s future, the one the search awaits, is `Send`,
+    /// as the storage traits' futures must be.
     fn run_is_send(context: RepairContext, backend: &CassandraBackend) {
         fn assert_send<T: Send>(_: T) {}
-        assert_send(context.run(backend));
+        assert_send(context.run_by(backend, tokio::time::Instant::now()));
     }
 
     #[test]
@@ -1442,6 +1548,155 @@ mod tests {
         assert_eq!(context.queued[0].row.as_ref().unwrap().version_id, 2);
         assert_eq!(context.queued[0].stale, vec![s1, s3]);
         assert_eq!(context.undecodable_rows, 1);
+    }
+
+    #[test]
+    fn queue_keeps_a_first_calls_duplicates_and_skips_them_on_a_repeat_call() {
+        let (s1, s2, s3) = (
+            s(token("t", "a"), Some(lu(1)), 1),
+            s(token("t", "b"), Some(lu(1)), 1),
+            s(token("t", "c"), Some(lu(1)), 1),
+        );
+        let mut context = RepairContext::new("test-repair-queue-dups");
+        context.queue(
+            "Patient",
+            "a",
+            None,
+            vec![s1.clone(), s1.clone(), s2.clone()],
+        );
+        assert_eq!(
+            context.queued[0].stale,
+            vec![s1.clone(), s1.clone(), s2.clone()]
+        );
+        context.queue(
+            "Patient",
+            "a",
+            None,
+            vec![s2.clone(), s3.clone(), s1.clone(), s3.clone()],
+        );
+        assert_eq!(
+            context.queued[0].stale,
+            vec![s1.clone(), s1.clone(), s2.clone(), s3.clone()]
+        );
+        // Past QUEUE_SCAN_ROWS the set is built from those four rows, the duplicate included.
+        let mut more = vec![s1.clone(), s3.clone()];
+        more.extend(numbered_rows(0..20));
+        context.queue("Patient", "a", None, more);
+        assert!(context.queued[0].seen.is_some());
+        let mut expected = vec![s1.clone(), s1, s2, s3];
+        expected.extend(numbered_rows(0..20));
+        assert_eq!(context.queued[0].stale, expected);
+    }
+
+    /// Distinct token rows, one per number.
+    fn numbered_rows(numbers: impl Iterator<Item = usize>) -> Vec<StaleIndexRow> {
+        numbers
+            .map(|i| s(token("t", &format!("v{i}")), Some(lu(1)), 1))
+            .collect()
+    }
+
+    #[test]
+    fn queue_dedupes_many_rows_across_repeat_calls_in_order() {
+        let mut context = RepairContext::new("test-repair-queue-many");
+        context.queue(
+            "Patient",
+            "a",
+            Some(r1(2, lu(2), &[])),
+            numbered_rows(0..300),
+        );
+        context.queue(
+            "Patient",
+            "a",
+            Some(r1(3, lu(3), &[])),
+            numbered_rows((150..300).rev().chain(300..450)),
+        );
+        context.queue("Patient", "a", None, numbered_rows(0..450));
+        assert_eq!(context.queued.len(), 1);
+        assert_eq!(context.queued[0].stale.len(), 450);
+        assert_eq!(context.queued[0].stale, numbered_rows(0..450));
+        assert_eq!(context.queued[0].row.as_ref().unwrap().version_id, 2);
+    }
+
+    #[test]
+    fn queue_scans_up_to_queue_scan_rows_then_keeps_a_set_with_the_rows_scanned_in() {
+        let mut context = RepairContext::new("test-repair-queue-threshold");
+        context.queue("Patient", "a", None, numbered_rows(0..6));
+        // 6 queued plus 6 new: within QUEUE_SCAN_ROWS, so a scan appends 6..10.
+        context.queue("Patient", "a", None, numbered_rows(4..10));
+        assert!(context.queued[0].seen.is_none());
+        assert_eq!(context.queued[0].stale, numbered_rows(0..10));
+        // 10 queued plus 12 new: past it, so the set is built from 0..10.
+        context.queue("Patient", "a", None, numbered_rows(8..20));
+        assert!(context.queued[0].seen.is_some());
+        assert_eq!(context.queued[0].stale, numbered_rows(0..20));
+        // Every row again, including those the scan appended: nothing new.
+        context.queue("Patient", "a", None, numbered_rows(0..20));
+        assert_eq!(context.queued[0].stale, numbered_rows(0..20));
+    }
+
+    /// A call of only duplicates builds the set without growing `stale`; a later small call must still use it.
+    #[test]
+    fn queue_keeps_using_the_set_once_built_even_below_queue_scan_rows() {
+        let mut context = RepairContext::new("test-repair-queue-set-kept");
+        context.queue("Patient", "a", None, numbered_rows(0..10));
+        assert!(context.queued[0].seen.is_none());
+        // 10 queued plus 12 duplicates: past QUEUE_SCAN_ROWS, so the set is built and nothing is added.
+        context.queue("Patient", "a", None, numbered_rows((0..10).chain(0..2)));
+        assert!(context.queued[0].seen.is_some());
+        assert_eq!(context.queued[0].stale, numbered_rows(0..10));
+        // 10 queued plus 2 new is within QUEUE_SCAN_ROWS, but the set exists, so it must be the one updated.
+        context.queue("Patient", "a", None, numbered_rows(10..12));
+        context.queue("Patient", "a", None, numbered_rows((10..12).chain(0..10)));
+        assert_eq!(context.queued[0].stale, numbered_rows(0..12));
+    }
+
+    #[test]
+    fn queue_finds_each_resource_again_across_interleaved_calls() {
+        let rbt = IndexKey::ResourcesByType;
+        let (s1, s2, s3, s4) = (
+            s(rbt.clone(), Some(lu(1)), 1),
+            s(token("t", "a"), Some(lu(1)), 1),
+            s(token("t", "b"), Some(lu(1)), 1),
+            s(token("t", "c"), Some(lu(1)), 1),
+        );
+        let mut context = RepairContext::new("test-repair-queue-interleaved");
+        context.queue(
+            "Patient",
+            "a",
+            Some(r1(2, lu(2), &[])),
+            vec![s1.clone(), s2.clone()],
+        );
+        context.queue("Patient", "b", Some(r1(5, lu(5), &[])), vec![s1.clone()]);
+        context.queue("Observation", "a", None, vec![s3.clone()]);
+        context.queue(
+            "Patient",
+            "a",
+            Some(r1(3, lu(3), &[])),
+            vec![s3.clone(), s2.clone(), s4.clone()],
+        );
+        context.queue("Patient", "b", None, vec![s2.clone(), s1.clone()]);
+        context.queue("Patient", "a", None, vec![s1.clone(), s4.clone()]);
+        let entries: Vec<(&str, &str)> = context
+            .queued
+            .iter()
+            .map(|q| (q.resource_type.as_str(), q.id.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            [("Patient", "a"), ("Patient", "b"), ("Observation", "a")]
+        );
+        let versions: Vec<Option<i32>> = context
+            .queued
+            .iter()
+            .map(|q| q.row.as_ref().map(|row| row.version_id))
+            .collect();
+        assert_eq!(versions, [Some(2), Some(5), None]);
+        assert_eq!(
+            context.queued[0].stale,
+            vec![s1.clone(), s2.clone(), s3.clone(), s4]
+        );
+        assert_eq!(context.queued[1].stale, vec![s1, s2]);
+        assert_eq!(context.queued[2].stale, vec![s3]);
     }
 
     const PLANT_X5: &str = "INSERT INTO date_index (tenant_id, resource_type, param, start, id, end, version_id) VALUES (?, ?, ?, ?, ?, ?, ?) USING TIMESTAMP ?";
@@ -2614,12 +2869,39 @@ mod tests {
         assert_eq!(phase_deadline(0), Duration::ZERO);
     }
 
+    /// "Step 6's contract": by a search's deadline, the phase gets what is
+    /// left of it, capped at `request_timeout_ms`, and nothing once it has
+    /// passed.
+    #[test]
+    fn the_phase_deadline_by_a_search_is_what_is_left_capped_at_the_request_deadline() {
+        let then = tokio::time::Instant::now();
+        let now = then + Duration::from_secs(1);
+        let ms = Duration::from_millis;
+        for (deadline, expected) in [
+            (now + Duration::from_secs(3600), ms(1234)),
+            (now + ms(1235), ms(1234)),
+            (now + ms(1234), ms(1234)),
+            (now + ms(500), ms(500)),
+            (now + ms(1), ms(1)),
+            (now, Duration::ZERO),
+            (then, Duration::ZERO),
+        ] {
+            assert_eq!(
+                phase_deadline_by(1234, deadline, now),
+                expected,
+                "{:?} after now",
+                deadline.checked_duration_since(now)
+            );
+        }
+    }
+
     fn queued(id: &str, row: Option<ResourceRow>, stale: Vec<StaleIndexRow>) -> QueuedRepair {
         QueuedRepair {
             resource_type: "Patient".to_string(),
             id: id.to_string(),
             row,
             stale,
+            seen: None,
         }
     }
 
@@ -2867,6 +3149,53 @@ mod tests {
         assert_eq!((stats.queued, stats.failed, stats.repaired), (2, 2, 0));
 
         let outcomes = queue().run(&backend).await;
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o, RepairOutcome::Repaired { full: true, .. })),
+            "{outcomes:?}"
+        );
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// `run_by` with the search's deadline already passed cuts every
+    /// repair at its first poll, as a zero deadline does: `Failed`, counted.
+    /// With one an hour away, capped at `request_timeout_ms`, the same queue
+    /// is repaired ("Step 6's contract").
+    #[tokio::test]
+    async fn run_by_a_passed_deadline_cuts_every_repair() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let t = tenant_id("repair-run-by");
+        let tenant = context(&t);
+        let rows = [
+            ("p", updated(&backend, &tenant, &t, "p").await),
+            ("q", updated(&backend, &tenant, &t, "q").await),
+        ];
+        let queue = || {
+            let mut context = RepairContext::new(&t);
+            for (id, (row, stale)) in &rows {
+                context.queue("Patient", id, Some(row.clone()), stale.clone());
+            }
+            context
+        };
+
+        let before = backend.repair_stats();
+        let outcomes = queue().run_by(&backend, tokio::time::Instant::now()).await;
+        let stats = backend.repair_stats().since(&before);
+        assert_eq!(
+            outcomes,
+            [RepairOutcome::Failed {
+                failure: WriteFailure::TriesExhausted,
+                index: IndexWriteStats::default(),
+            }; 2]
+        );
+        assert_eq!((stats.queued, stats.failed, stats.repaired), (2, 2, 0));
+
+        let hour = tokio::time::Instant::now() + Duration::from_secs(3600);
+        let outcomes = queue().run_by(&backend, hour).await;
         assert!(
             outcomes
                 .iter()

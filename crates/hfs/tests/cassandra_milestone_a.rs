@@ -19,20 +19,55 @@
 //!
 //! `step3_crud_through_rest` (roadmap Step 3, D24 of its plan) runs update,
 //! delete, revive, PATCH, HEAD, `Prefer`, `If-Match`, the id check, one batch,
-//! the batches with `ifMatch`, and `/metadata` through the same `hfs`, each
+//! the batches with `ifMatch`, `/metadata`, Patient `$everything` and one
+//! search of every parameter `/metadata` lists through the same `hfs`, each
 //! check against its HL7 FHIR R4 rule, and prints one
 //! `[spec row=… expected=… got=…]` line per check. A `DELETE` of an unknown
 //! id, and of an already-deleted one, answers 204 and writes no version
 //! (ADR-aacruzgon-0052). A batch `ifMatch` PUT goes through `update` and a
 //! batch `ifMatch` DELETE through `delete_versioned`, pinned to the version
-//! their gate checked (ADR-aacruzgon-0056). It needs every Step 3 method:
-//! roadmap Step 3's write path, `create_or_update` and the versioned reads.
+//! their gate checked (ADR-aacruzgon-0056). Every update path keeps the
+//! current version's tags and security labels, and `$meta-delete` removes
+//! them (`meta_through_rest`, HeliosSoftware/hfs#2562, ADR-aacruzgon-0115).
+//! It needs every Step 3 method: roadmap Step 3's write path,
+//! `create_or_update` and the versioned reads.
+//!
+//! # Step 6's rejections through REST
+//!
+//! `step6_search_rejections_through_rest` (roadmap Step 6, row 6.1; #128,
+//! #145) sends each search Cassandra refuses through the same `hfs`, and
+//! checks its status, its OperationOutcome issue code and a fragment of its
+//! `details.text`. Alongside those, it checks the served controls (200
+//! searchsets), an unknown parameter with and without
+//! `Prefer: handling=strict`, `handling=lenient` (which follows today's REST:
+//! ADR-anastasiabryz-0009), a cursor the backend did not mint, and the 422
+//! over the candidate cap. It prints one `[spec row=… expected=… got=…]`
+//! line per check, as the Step 3 test does, and writes nothing a later test
+//! reads.
+//!
+//! # Step 6's scope rows through REST
+//!
+//! `step6_scope_rows_through_rest` (roadmap Step 6, section 5's scope rows;
+//! #127 rows 4c and 4d; #128, C7) starts `hfs` with auth on, against a JWKS
+//! this test serves on a thread of its own, and signs each token with
+//! `helios-auth`'s test key ([SMART v2 scopes]). With a `user/Patient.rs`
+//! token, a `_has` through Observation is 403 `forbidden` before any search
+//! reaches the backend, while the same token still reads `Patient?_id=p1`; a
+//! request without a token is 401. Under p1's `patient/*.rs` token, a
+//! `_has` through an Observation that names p1 only as its `focus` (so it is
+//! not in p1's compartment, [R4 Patient compartment]) is 200 and empty, the
+//! `system/*.cruds` caller gets p1, and a chain through an identifier p2 has
+//! answers the same as one no Patient has, 200 and empty. It writes `p1`,
+//! `p2`, `o-leak` and `o-perf` under its own tenant, with the system token;
+//! `o-perf` (subject p2, performer p1) is in p1's compartment, so case 4
+//! finds it if the chain's Patient hop isn't pinned to p1.
 //!
 //! # Where the node comes from
 //!
-//! - The round trip and the Step 3 test use `HFS_TEST_CASSANDRA_URL` (one
-//!   `host:port`, the schema already applied; ADR-aacruzgon-0020) when it is
-//!   set, and otherwise a container of its own.
+//! - The round trip, the Step 3 test and the Step 6 tests use
+//!   `HFS_TEST_CASSANDRA_URL` (one `host:port`, the schema already applied;
+//!   ADR-aacruzgon-0020) when it is set, and otherwise a container of its
+//!   own.
 //! - The readiness test stops the node, so it uses a container of its own,
 //!   never the `HFS_TEST_CASSANDRA_URL` node, unless
 //!   `HFS_TEST_CASSANDRA_STOPPABLE_CONTAINER` opts in: that names the container
@@ -83,16 +118,27 @@
 //! and the Step 3 test alone with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --features cassandra --test cassandra_milestone_a -- --exact step3_crud_through_rest --show-output`
 //!
+//! and the Step 6 test alone with:
+//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_search_rejections_through_rest --show-output`
+//!
+//! and the Step 6 scope rows alone with:
+//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_scope_rows_through_rest --show-output`
+//!
+//! and the Row 6.5 tenant discovery test alone with:
+//! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact step6_tenant_discovery_through_rest --show-output`
+//!
 //! and the boot-time report with:
 //! `HFS_TEST_CASSANDRA_URL=127.0.0.1:59042 HFS_TEST_BOOT_REPORT=target/boot-report cargo test -p helios-hfs --features cassandra --test cassandra_milestone_a -- --exact boot_time_report`
 //!
 //! [R4 http.html#create]: https://hl7.org/fhir/R4/http.html#create
 //! [#read]: https://hl7.org/fhir/R4/http.html#read
 //! [#vread]: https://hl7.org/fhir/R4/http.html#vread
+//! [SMART v2 scopes]: https://hl7.org/fhir/smart-app-launch/scopes-and-launch-context.html
+//! [R4 Patient compartment]: https://hl7.org/fhir/R4/compartmentdefinition-patient.html
 
 #![cfg(feature = "cassandra")]
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -511,23 +557,1173 @@ async fn step3_crud_through_rest() {
 
     update_through_rest(&rest, &suffix).await;
     patch_through_rest(&rest, &suffix).await;
+    meta_through_rest(&rest, &suffix).await;
     delete_and_revive_through_rest(&rest, &suffix).await;
     invalid_ids_through_rest(&rest).await;
     batch_through_rest(&rest, &suffix).await;
     batch_if_match_through_rest(&rest, &suffix).await;
     metadata_through_rest(&rest).await;
+    everything_through_rest(&rest, &suffix).await;
+    listed_searches_through_rest(&rest).await;
 }
 
-/// One printed, then asserted, spec check.
+/// Step 6, row 6.1: each search Cassandra refuses answers its documented
+/// status and issue code, as a client sees it through a real `hfs`
+/// (`docs/Cassandra/schema/coverage.md`, section 6; #128). Several of these
+/// are refused by REST before the backend runs: an invalid date and an empty
+/// value (`InvalidParameter`, from the shared gates REST runs first, which
+/// the backend's step 1 repeats when called directly), a composite value
+/// with the wrong number of parts (`S6.1-composite-parts`, REST's composite
+/// gate), `:exact` on a token (REST's `validate_modifier`), `:in` without a
+/// terminology server, `_query` and `Prefer: handling=strict`. The rest are
+/// refused by the backend's validation, in its order. The served
+/// controls show that a query Cassandra can serve answers 200. Past
+/// validation, a cursor the backend did not mint is 400 (#129), and a search
+/// over the candidate cap is 422 (G27). Its last rows start their own `hfs`
+/// with the cap at 5: with `_total`, a count past the cap serves the page
+/// without `Bundle.total` (ADR-aacruzgon-0108). Before them, row 6a's
+/// system-only token rows run on the first `hfs` (ADR-aacruzgon-0091).
+#[tokio::test]
+async fn step6_search_rejections_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+    let mut hfs = Hfs::start(&contact_point, &unique_tenant("step6-rejections"), false);
+    hfs.wait_until_serving().await;
+    let rest = Rest::new(&hfs);
+    search_rejections_through_rest(&rest).await;
+    system_only_tokens_through_rest(&rest).await;
+    drop(rest);
+    drop(hfs);
+    total_past_the_cap_serves_the_page_through_rest(&contact_point).await;
+}
+
+/// The rows of [`step6_search_rejections_through_rest`]: `(row, path,
+/// status, issue, details)`, where an issue of `-` means a body that is not an
+/// OperationOutcome; every 200 is also checked to be a searchset Bundle.
+/// `details` is a fragment `issue[0].details.text` must contain, so a 400
+/// comes from the refusal the row names and not from another one.
+async fn search_rejections_through_rest(rest: &Rest<'_>) {
+    let hfs = rest.hfs;
+    let rows: &[(&str, &str, u16, &str, &str)] = &[
+        // REST's shared gates, before the backend: `InvalidParameter`
+        // (`coverage.md` :203, :204). The backend's step 1 would refuse them
+        // the same way if called directly.
+        (
+            "S6.1-invalid-date",
+            "Patient?birthdate=1970-13",
+            400,
+            "invalid",
+            "'1970-13' is not a valid FHIR date",
+        ),
+        (
+            "S6.1-empty-value",
+            "Patient?gender=male,",
+            400,
+            "invalid",
+            "has an empty alternative",
+        ),
+        // Step 2: refused by name, before the type check.
+        (
+            "S6.1-text",
+            "Patient?_text=fever",
+            501,
+            "not-supported",
+            "full-text search not available",
+        ),
+        (
+            "S6.1-content",
+            "Patient?_content=fever",
+            501,
+            "not-supported",
+            "full-text search not available",
+        ),
+        (
+            "S6.1-filter",
+            "Patient?_filter=name%20eq%20smith",
+            501,
+            "not-supported",
+            "Feature '_filter'",
+        ),
+        // Step 3: a parameter type Cassandra doesn't serve.
+        (
+            "S6.1-string",
+            "Patient?name=smith",
+            400,
+            "invalid",
+            "unsupported search parameter type: string",
+        ),
+        (
+            "S6.1-reference",
+            "Observation?subject=Patient/1",
+            400,
+            "invalid",
+            "unsupported search parameter type: reference",
+        ),
+        (
+            "S6.1-quantity",
+            "Observation?value-quantity=gt5.4",
+            400,
+            "invalid",
+            "unsupported search parameter type: quantity",
+        ),
+        (
+            "S6.1-composite",
+            "Observation?code-value-quantity=8480-6%24gt100",
+            400,
+            "invalid",
+            "unsupported search parameter type: composite",
+        ),
+        // REST's own composite gate, before the backend (C7).
+        (
+            "S6.1-composite-parts",
+            "Observation?code-value-quantity=8480-6",
+            400,
+            "invalid",
+            "invalid composite search parameter",
+        ),
+        (
+            "S6.1-number",
+            "RiskAssessment?probability=gt0.8",
+            400,
+            "invalid",
+            "unsupported search parameter type: number",
+        ),
+        // Step 4: any modifier. `:exact` on a token is refused earlier, by
+        // REST's `validate_modifier` (`coverage.md` :179), and `:in` by REST
+        // when there is no terminology server.
+        (
+            "S6.1-missing",
+            "Patient?gender:missing=true",
+            400,
+            "invalid",
+            "unsupported modifier 'missing'",
+        ),
+        (
+            "S6.1-not",
+            "Patient?gender:not=male",
+            400,
+            "invalid",
+            "unsupported modifier 'not'",
+        ),
+        (
+            "S6.1-id-not",
+            "Patient?_id:not=abc",
+            400,
+            "invalid",
+            "unsupported modifier 'not'",
+        ),
+        (
+            "S6.1-token-text",
+            "Observation?code:text=glucose",
+            400,
+            "invalid",
+            "unsupported modifier 'text'",
+        ),
+        (
+            "S6.1-uri-below",
+            "Patient?_profile:below=http://example.org/p",
+            400,
+            "invalid",
+            "unsupported modifier 'below'",
+        ),
+        (
+            "S6.1-exact-token",
+            "Patient?gender:exact=female",
+            400,
+            "invalid",
+            "search modifier ':exact' is not supported",
+        ),
+        (
+            "S6.1-in-no-terminology",
+            "Observation?code:in=http://example.org/vs",
+            501,
+            "not-supported",
+            "requires a configured terminology server",
+        ),
+        // Step 5: includes.
+        (
+            "S6.1-include",
+            "Observation?_include=Observation:patient",
+            501,
+            "not-supported",
+            "_include not supported",
+        ),
+        (
+            "S6.1-revinclude",
+            "Patient?_revinclude=Provenance:target",
+            501,
+            "not-supported",
+            "_revinclude not supported",
+        ),
+        // Step 6: offsets, and any sort but the native one (C9).
+        (
+            "S6.1-offset",
+            "Patient?_offset=20",
+            400,
+            "invalid",
+            "_offset is not supported",
+        ),
+        (
+            "S6.1-sort",
+            "Patient?_sort=birthdate",
+            400,
+            "invalid",
+            "_sort is not supported",
+        ),
+        (
+            "S6.1-sort-ascending",
+            "Patient?_sort=_lastUpdated",
+            400,
+            "invalid",
+            "_sort is not supported",
+        ),
+        // A `_has` whose terminal Cassandra doesn't serve (C7).
+        (
+            "S6.1-has-unserved",
+            "Patient?_has:Observation:patient:value-quantity=gt5",
+            400,
+            "invalid",
+            "unsupported search parameter type: quantity",
+        ),
+        (
+            "S6.1-query",
+            "Patient?_query=x",
+            400,
+            "invalid",
+            "search parameter '_query' is not supported",
+        ),
+        // Served: the framework answers these.
+        ("S6.1-served-id", "Patient?_id=absent", 200, "-", "-"),
+        (
+            "S6.1-served-last-updated",
+            "Patient?_lastUpdated=gt2000-01-01",
+            200,
+            "-",
+            "-",
+        ),
+        (
+            "S6.1-served-native-sort",
+            "Patient?_sort=-_lastUpdated",
+            200,
+            "-",
+            "-",
+        ),
+        // A cursor the backend did not mint (#129, `InvalidCursor`).
+        (
+            "S6.1-invalid-cursor",
+            "Patient?_cursor=not-a-cursor",
+            400,
+            "invalid",
+            "invalid pagination cursor",
+        ),
+    ];
+    for (row, path, status, issue, details) in rows {
+        let answer = rest.get(path).await;
+        spec(row, status, answer.code(), hfs);
+        spec(&format!("{row}-issue"), issue, answer.issue(), hfs);
+        if *details != "-" {
+            spec(
+                &format!("{row}-details"),
+                details,
+                answer.details_containing(details),
+                hfs,
+            );
+        }
+        if *status == 200 {
+            spec(
+                &format!("{row}-searchset"),
+                "Bundle searchset",
+                searchset(&answer),
+                hfs,
+            );
+        }
+    }
+
+    // An unknown parameter is ignored (search.html#errors), and the self
+    // link reports the search without it but with the parameters applied,
+    // since a client reads that link to learn which were applied ...
+    let ignored = rest.get("Patient?_id=absent&foo=bar").await;
+    spec("S6.1-unknown-ignored", 200, ignored.code(), hfs);
+    spec("S6.1-unknown-ignored-issue", "-", ignored.issue(), hfs);
+    spec(
+        "S6.1-unknown-ignored-searchset",
+        "Bundle searchset",
+        searchset(&ignored),
+        hfs,
+    );
+    let self_link = ignored.body["link"]
+        .as_array()
+        .and_then(|links| links.iter().find(|link| link["relation"] == "self"))
+        .and_then(|link| link["url"].as_str())
+        .unwrap_or("-")
+        .to_owned();
+    spec(
+        "S6.1-unknown-ignored-self-link-keeps-id",
+        true,
+        self_link.contains("_id=absent"),
+        hfs,
+    );
+    spec(
+        "S6.1-unknown-ignored-self-link-has-foo",
+        false,
+        self_link == "-" || self_link.contains("foo"),
+        hfs,
+    );
+    // ... unless the client asks for strict handling.
+    let strict = rest
+        .send(
+            rest.client
+                .get(rest.url("Patient?foo=bar"))
+                .header("Prefer", "handling=strict"),
+        )
+        .await;
+    spec("S6.1-unknown-strict", 400, strict.code(), hfs);
+    spec("S6.1-unknown-strict-issue", "invalid", strict.issue(), hfs);
+    // `Prefer: handling=lenient` still answers 400 for a parameter type
+    // Cassandra doesn't serve. That's today's upstream REST behaviour:
+    // lenient is handled as no header (`crates/rest/src/middleware/prefer.rs:85`
+    // checks only `strict`), and only unknown names are ignored.
+    // search.html#errors says servers SHOULD ignore an unsupported parameter
+    // under lenient, so this departs from a SHOULD (`coverage.md` section 6;
+    // ADR-anastasiabryz-0009). HeliosSoftware/hfs#2594, open, would make this
+    // a 200 that drops `name` from the query and the self link and reports
+    // it, under lenient only (ADR-aacruzgon-0106). This row changes once
+    // #2594 is in: #2594 reads `serves_search_param`, and Cassandra's
+    // override, in since Step 6's last commit (#177), already answers `false`
+    // for a string parameter. REST's search path doesn't ask the hook today.
+    let lenient = rest
+        .send(
+            rest.client
+                .get(rest.url("Patient?name=smith"))
+                .header("Prefer", "handling=lenient"),
+        )
+        .await;
+    spec("S6.1-lenient-string", 400, lenient.code(), hfs);
+    spec("S6.1-lenient-string-issue", "invalid", lenient.issue(), hfs);
+    spec(
+        "S6.1-lenient-string-details",
+        "unsupported search parameter type: string",
+        lenient.details_containing("unsupported search parameter type: string"),
+        hfs,
+    );
+
+    // Over the candidate cap: 422 `TooManyResults`, issue `processing`, never
+    // a partial page (`coverage.md`, "candidate cap exceeded"; G27). The cap is
+    // 100,000 distinct candidates point-read (ADR-anastasiabryz-0002), and
+    // every distinct `_id` value counts against it, so 100,001 absent ids
+    // exceed it. Since #143's `a8272fb49`, an `_id` list over the cap is
+    // refused before any read, so this row pins that early refusal, with the
+    // budget's message. The budget itself is tested at backend level
+    // (`past_the_cap_a_search_or_count_is_too_many_results`, `search.rs`).
+    // They go as a `POST _search` form body (about 0.69 MB), which no URL holds.
+    let over_cap = (0..100_001)
+        .map(|i| format!("x{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let too_many = rest
+        .send(
+            rest.client
+                .post(rest.url("Patient/_search"))
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(format!("_id={over_cap}")),
+        )
+        .await;
+    spec("S6.1-over-the-cap", 422, too_many.code(), hfs);
+    spec(
+        "S6.1-over-the-cap-issue",
+        "processing",
+        too_many.issue(),
+        hfs,
+    );
+    // REST puts the message in `issue[0].details.text`; it names the cap, so
+    // the 422 is the cap's and not another refusal's.
+    spec(
+        "S6.1-over-the-cap-details",
+        "Search returned 100001 results, maximum is 100000",
+        too_many.body["issue"][0]["details"]["text"]
+            .as_str()
+            .unwrap_or("-"),
+        hfs,
+    );
+}
+
+/// Row 6a and ADR-aacruzgon-0091 through a real `hfs`: `[system]|` matches
+/// "any element where the value of [system] matches the system property of
+/// the Identifier or Coding" (search.html#token, the same in R4, R4B and R5),
+/// and `Identifier.value` and `Coding.code` are optional, so an Identifier
+/// with a system and no value, and a Coding with a system and no code, are
+/// found by it. The index keeps a `token_system_index` row with code `''` for
+/// each (ADR-aacruzgon-0091), and REST stores them as sent, since the shared
+/// converter emits them (HeliosSoftware/hfs#3026, in the fork from #136 and
+/// upstream's own code since the sync of 2026-11-30; ADR-aacruzgon-0103,
+/// 0111). `[system]|[code]` and `[code]` are the
+/// controls: they find only the resources that have a value or code. The
+/// backend-level cases are `tests/cassandra/search_token.rs`'s
+/// `cassandra_system_only_tokens_match_system_pipe`; these are the REST-level
+/// test ADR-aacruzgon-0091 asks for once Step 6 serves `system|` (#130, #156).
+async fn system_only_tokens_through_rest(rest: &Rest<'_>) {
+    const MRN: &str = "http://hospital.example/mrn";
+    const OTHER: &str = "http://hospital.example/other";
+    const LOINC: &str = "http://loinc.org";
+    let hfs = rest.hfs;
+    let s = unique_suffix();
+    let id = |name: &str| format!("so-{name}-{s}");
+    let (sys_only, sys_value, other) = (id("a"), id("b"), id("c"));
+    let (coding_sys_only, coding_coded) = (id("d"), id("e"));
+    let seeds = [
+        (
+            format!("Patient/{sys_only}"),
+            json!({"resourceType": "Patient", "id": sys_only,
+                "identifier": [{"system": MRN}]}),
+        ),
+        (
+            format!("Patient/{sys_value}"),
+            json!({"resourceType": "Patient", "id": sys_value,
+                "identifier": [{"system": MRN, "value": "123"}]}),
+        ),
+        (
+            format!("Patient/{other}"),
+            json!({"resourceType": "Patient", "id": other,
+                "identifier": [{"system": OTHER, "value": "123"}]}),
+        ),
+        (
+            format!("Observation/{coding_sys_only}"),
+            json!({"resourceType": "Observation", "id": coding_sys_only, "status": "final",
+                "code": {"coding": [{"system": LOINC}]}}),
+        ),
+        (
+            format!("Observation/{coding_coded}"),
+            json!({"resourceType": "Observation", "id": coding_coded, "status": "final",
+                "code": {"coding": [{"system": LOINC, "code": "1234-5"}]}}),
+        ),
+    ];
+    for ((path, body), name) in seeds.iter().zip(["a", "b", "c", "d", "e"]) {
+        let answer = rest.put(path, body, &[]).await;
+        spec(
+            &format!("S6a-0091-seed-{name}"),
+            true,
+            answer.status.is_success(),
+            hfs,
+        );
+    }
+
+    // REST stored the system-only Identifier and Coding as sent.
+    let stored = rest.get(&format!("Patient/{sys_only}")).await;
+    spec(
+        "S6a-0091-stored-identifier",
+        json!([{"system": MRN}]),
+        &stored.body["identifier"],
+        hfs,
+    );
+    let stored = rest.get(&format!("Observation/{coding_sys_only}")).await;
+    spec(
+        "S6a-0091-stored-coding",
+        json!([{"system": LOINC}]),
+        &stored.body["code"]["coding"],
+        hfs,
+    );
+
+    // `|` is sent as `%7C`, so the request names the separator exactly.
+    let sorted = |ids: &[&String]| {
+        let mut ids: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
+        ids.sort_unstable();
+        ids.join(",")
+    };
+    let rows = [
+        (
+            "S6a-0091-identifier-system-only",
+            format!("Patient?identifier={MRN}%7C"),
+            sorted(&[&sys_only, &sys_value]),
+        ),
+        (
+            "S6a-0091-identifier-system-and-value",
+            format!("Patient?identifier={MRN}%7C123"),
+            sorted(&[&sys_value]),
+        ),
+        (
+            "S6a-0091-identifier-other-system-only",
+            format!("Patient?identifier={OTHER}%7C"),
+            sorted(&[&other]),
+        ),
+        (
+            "S6a-0091-identifier-value-control",
+            "Patient?identifier=123".to_owned(),
+            sorted(&[&sys_value, &other]),
+        ),
+        (
+            "S6a-0091-code-system-only",
+            format!("Observation?code={LOINC}%7C"),
+            sorted(&[&coding_sys_only, &coding_coded]),
+        ),
+        (
+            "S6a-0091-code-system-and-code-control",
+            format!("Observation?code={LOINC}%7C1234-5"),
+            sorted(&[&coding_coded]),
+        ),
+    ];
+    for (row, path, expected) in rows {
+        let answer = rest.get(&path).await;
+        spec(row, 200, answer.code(), hfs);
+        spec(
+            &format!("{row}-searchset"),
+            "Bundle searchset",
+            searchset(&answer),
+            hfs,
+        );
+        spec(&format!("{row}-ids"), expected, entry_ids(&answer), hfs);
+    }
+}
+
+/// ADR-aacruzgon-0108 through a real `hfs`, with the candidate cap set to 5 by
+/// `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` (#152) on a tenant of its own with six
+/// `final` Observations, three for p2 and then three for p1. With
+/// `_total=accurate` or `estimate`, a filtered search whose count passes the
+/// cap gets its page, with `next` and no `Bundle.total`, on every page; so does
+/// p1's compartment, whose page reads only p1's three, the newest, while its
+/// count reads all six. The unfiltered type search keeps `total=6`, since its
+/// count is never capped. `_count=0`, `_summary=count` and a page that itself
+/// passes the cap stay 422 `processing` (ADR-aacruzgon-0112). A second `hfs` on
+/// the same tenant with the cap at 10 gives each total, so the missing ones
+/// come from the cap. The backend tests are in
+/// `crates/persistence/src/backends/cassandra/search.rs`
+/// (`a_total_past_the_cap_serves_the_page_without_it`).
+async fn total_past_the_cap_serves_the_page_through_rest(contact_point: &str) {
+    let tenant = unique_tenant("step6-total-cap");
+    let cap = |max: &str| vec![("HFS_CASSANDRA_SEARCH_MAX_CANDIDATES", max.to_owned())];
+
+    let mut capped = Hfs::start_with(contact_point, &tenant, false, &cap("5"));
+    capped.wait_until_serving().await;
+    let rest = Rest::new(&capped);
+    let hfs = rest.hfs;
+    // p1's ids sort after p2's, so p1's three are the newest even if two
+    // writes share a millisecond (the order is `(last_updated, id)`, newest
+    // first).
+    let mut seeds = vec![
+        (
+            "Patient/p1".to_owned(),
+            json!({"resourceType": "Patient", "id": "p1"}),
+        ),
+        (
+            "Patient/p2".to_owned(),
+            json!({"resourceType": "Patient", "id": "p2"}),
+        ),
+    ];
+    for (patient, prefix) in [("p2", "cap-a"), ("p1", "cap-b")] {
+        for n in 1..=3 {
+            let id = format!("{prefix}{n}");
+            seeds.push((
+                format!("Observation/{id}"),
+                json!({"resourceType": "Observation", "id": id, "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "CAP-1"}]},
+                    "subject": {"reference": format!("Patient/{patient}")}}),
+            ));
+        }
+    }
+    for (path, body) in &seeds {
+        let answer = rest.put(path, body, &[]).await;
+        spec(
+            &format!("S6.1-total-seed-{}", path.replace('/', "-")),
+            true,
+            answer.status.is_success(),
+            hfs,
+        );
+    }
+
+    let total = |answer: &Answer| {
+        answer.body["total"]
+            .as_u64()
+            .map_or_else(|| "-".to_owned(), |total| total.to_string())
+    };
+    let entries = |answer: &Answer| {
+        answer.body["entry"]
+            .as_array()
+            .map_or(0, |entries| entries.len())
+    };
+    let next = |answer: &Answer| {
+        answer.body["link"]
+            .as_array()
+            .and_then(|links| links.iter().find(|link| link["relation"] == "next"))
+            .and_then(|link| link["url"].as_str())
+            .map(str::to_owned)
+    };
+
+    // The filtered search: the page and `next`, with no total, on both pages.
+    for mode in ["accurate", "estimate"] {
+        let row = format!("S6.1-total-{mode}-past-the-cap");
+        let page = rest
+            .get(&format!("Observation?status=final&_total={mode}&_count=2"))
+            .await;
+        spec(&row, 200, page.code(), hfs);
+        spec(
+            &format!("{row}-searchset"),
+            "Bundle searchset",
+            searchset(&page),
+            hfs,
+        );
+        spec(&format!("{row}-entries"), 2, entries(&page), hfs);
+        spec(&format!("{row}-total"), "-", total(&page), hfs);
+        let next_url = next(&page);
+        spec(&format!("{row}-next"), true, next_url.is_some(), hfs);
+        let second = rest
+            .send(rest.client.get(next_url.unwrap_or_default()))
+            .await;
+        spec(&format!("{row}-page-2"), 200, second.code(), hfs);
+        spec(&format!("{row}-page-2-entries"), 2, entries(&second), hfs);
+        spec(&format!("{row}-page-2-total"), "-", total(&second), hfs);
+    }
+    // The unfiltered type search's count is never capped.
+    let unfiltered = rest.get("Observation?_total=accurate&_count=2").await;
+    spec("S6.1-total-unfiltered", 200, unfiltered.code(), hfs);
+    spec("S6.1-total-unfiltered-total", 6, total(&unfiltered), hfs);
+    // p1's compartment: its page, the newest three, fits; its count does not.
+    let compartment = rest
+        .get("Patient/p1/Observation?_total=accurate&_count=2")
+        .await;
+    spec(
+        "S6.1-total-compartment-past-the-cap",
+        200,
+        compartment.code(),
+        hfs,
+    );
+    spec(
+        "S6.1-total-compartment-past-the-cap-ids",
+        "cap-b2,cap-b3",
+        entry_ids(&compartment),
+        hfs,
+    );
+    spec(
+        "S6.1-total-compartment-past-the-cap-total",
+        "-",
+        total(&compartment),
+        hfs,
+    );
+    // Where the count is the answer, or the page itself passes the cap: 422.
+    for (row, path) in [
+        (
+            "S6.1-total-count-zero-past-the-cap",
+            "Observation?status=final&_total=accurate&_count=0",
+        ),
+        (
+            "S6.1-total-summary-count-past-the-cap",
+            "Observation?status=final&_total=accurate&_summary=count",
+        ),
+        (
+            "S6.1-total-page-past-the-cap",
+            "Observation?status=final&_count=6",
+        ),
+    ] {
+        let refused = rest.get(path).await;
+        spec(row, 422, refused.code(), hfs);
+        spec(&format!("{row}-issue"), "processing", refused.issue(), hfs);
+    }
+    drop(rest);
+    drop(capped);
+
+    // The control: the same tenant with the cap at 10.
+    let mut wide = Hfs::start_with(contact_point, &tenant, false, &cap("10"));
+    wide.wait_until_serving().await;
+    let rest = Rest::new(&wide);
+    let hfs = rest.hfs;
+    for (row, path, expected) in [
+        (
+            "S6.1-total-under-the-cap",
+            "Observation?status=final&_total=accurate&_count=2",
+            "6",
+        ),
+        (
+            "S6.1-total-compartment-under-the-cap",
+            "Patient/p1/Observation?_total=accurate&_count=2",
+            "3",
+        ),
+        (
+            "S6.1-total-count-zero-under-the-cap",
+            "Observation?status=final&_total=accurate&_count=0",
+            "6",
+        ),
+        (
+            "S6.1-total-summary-count-under-the-cap",
+            "Observation?status=final&_total=accurate&_summary=count",
+            "6",
+        ),
+    ] {
+        let answer = rest.get(path).await;
+        spec(row, 200, answer.code(), hfs);
+        spec(&format!("{row}-total"), expected, total(&answer), hfs);
+    }
+    let page = rest.get("Observation?status=final&_count=6").await;
+    spec("S6.1-total-page-under-the-cap", 200, page.code(), hfs);
+    spec(
+        "S6.1-total-page-under-the-cap-entries",
+        6,
+        entries(&page),
+        hfs,
+    );
+}
+
+// Step 6's scope rows (C7, HeliosSoftware/hfs#2501; #127 rows 4c and 4d).
+
+/// The test tokens' issuer, audience and key id. The key is `helios-auth`'s
+/// test key, `crates/auth/tests/data/test_rsa_key.pem`; [`JWK_N`] and
+/// [`JWK_E`] are its public half, as `crates/auth/tests/jwks_bearer_e2e.rs:24-25`
+/// has them.
+const SCOPE_ISSUER: &str = "https://hfs-cassandra-scope.invalid";
+const SCOPE_AUDIENCE: &str = "hfs-cassandra-scope";
+const SCOPE_KID: &str = "hfs-cassandra-scope-key";
+const JWK_N: &str = "zbeWVBfqrPsdF1phb2EB5hxjz1EMb5WT4MnhMatFnNFquEZIcgXG1DBAUICEZLQM8gRj9kZ83YA1cFhUtkgUx1qMio8YkKweLV6r8RAqnuxrS5Khm4a25M85qB5MhGoCLZgGtla9lJ79mjVN5XBqD7sPL0ENN1GPcnus1I6WF-E-5Uiih-QWsQVlGeUqMH81vTBLemDxvMQv-TiKZP3LHH_T41G1FfyF-rlbkj7WXGkbqG_WvR4FKeRm1X2_RRVw87h2j1lfK4AiUKs4h_DqwqZju3fgOH_0MHj2RKCu0wo0cTx8mQGbLCNSb-sRoWRnWGpGPphI9xVS8znuPB1JYQ";
+const JWK_E: &str = "AQAB";
+
+/// Serves the JWKS at `http://127.0.0.1:<port>/jwks` on a thread of its own,
+/// for the rest of the test binary's life, and returns that URL. `hfs`
+/// fetches it before it serves (`crates/hfs/src/main.rs:1944`), so it is up
+/// before [`Hfs::start_with`]. Every request gets the key set.
+fn serve_jwks() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the JWKS port");
+    let url = format!(
+        "http://{}/jwks",
+        listener.local_addr().expect("the JWKS address")
+    );
+    let body = json!({"keys": [{"kty": "RSA", "kid": SCOPE_KID, "use": "sig",
+        "alg": "RS256", "n": JWK_N, "e": JWK_E}]})
+    .to_string();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// The variables that turn auth on, for [`Hfs::start_with`]. `hfs` refuses
+/// an enabled config without the JWKS URL or the issuer
+/// (`crates/auth/src/config.rs:284-299`); the audience is optional, and set
+/// so every token is checked against it.
+fn auth_env(jwks_url: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("HFS_AUTH_ENABLED", "true".into()),
+        ("HFS_AUTH_JWKS_URL", jwks_url.into()),
+        ("HFS_AUTH_ISSUER", SCOPE_ISSUER.into()),
+        ("HFS_AUTH_AUDIENCE", SCOPE_AUDIENCE.into()),
+    ]
+}
+
+/// An RS256 token granting `scope`, with `patient` as its launch patient
+/// (`HFS_AUTH_PATIENT_CLAIM`'s default claim). No tenant claim: a claimless
+/// token whose request names no tenant is served from `HFS_DEFAULT_TENANT`
+/// (`crates/rest/src/extractors/tenant.rs:286-330`), the test's own.
+fn token(scope: &str, patient: Option<&str>) -> String {
+    let pem = include_bytes!("../../auth/tests/data/test_rsa_key.pem");
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem).expect("an RSA PEM");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some(SCOPE_KID.to_owned());
+    let mut claims = json!({"sub": format!("scope-test {scope}"), "iss": SCOPE_ISSUER,
+        "aud": SCOPE_AUDIENCE, "exp": jsonwebtoken::get_current_timestamp() + 3600,
+        "scope": scope});
+    if let Some(patient) = patient {
+        claims["patient"] = json!(patient);
+    }
+    jsonwebtoken::encode(&header, &claims, &key).expect("sign the test token")
+}
+
+/// Upstream's three tokens for these rows
+/// (`crates/rest/tests/common/patient_scope.rs:36-51`, `:67-74`).
+struct Tokens {
+    /// `system/*.cruds`: writes the fixtures, and stands for a caller no
+    /// scope confines.
+    system: String,
+    /// `patient/*.rs` with `patient` p1: p1's app.
+    p1_read: String,
+    /// `user/Patient.rs` only: no scope for any other type.
+    patient_only: String,
+}
+
+impl Tokens {
+    fn new() -> Self {
+        Self {
+            system: token("system/*.cruds", None),
+            p1_read: token("patient/*.rs", Some("p1")),
+            patient_only: token("user/Patient.rs", None),
+        }
+    }
+}
+
+/// Serves the JWKS, starts `hfs` with auth on under a fresh tenant, and
+/// waits until it serves. `/metadata` is exempt from auth
+/// (`crates/rest/src/middleware/auth.rs:64`), so the wait is unchanged.
+async fn start_with_auth(contact_point: &str, test: &str) -> Hfs {
+    let jwks = serve_jwks();
+    let mut hfs = Hfs::start_with(contact_point, &unique_tenant(test), false, &auth_env(&jwks));
+    hfs.wait_until_serving().await;
+    hfs
+}
+
+/// Step 6's scope rows (#127 rows 4c and 4d; `coverage.md` C7): a token
+/// with only `user/Patient.rs` is refused a `_has` through Observation with
+/// 403, before any search reaches the backend, and a request without a token
+/// is 401 (case 3); under p1's token, the `focus` `_has` and the chain
+/// through an identifier answer 200 and empty, and the system caller gets p1
+/// (cases 1, 2 and 4). Its `hfs` runs with auth on, against a JWKS this test
+/// serves.
+#[tokio::test]
+async fn step6_scope_rows_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+    let hfs = start_with_auth(&contact_point, "step6-scope").await;
+    let rest = Rest::new(&hfs);
+    let tokens = Tokens::new();
+    seed_scope_fixtures(&rest, &tokens).await;
+    scope_wiring_through_rest(&rest, &tokens).await;
+    scope_has_without_its_scope_through_rest(&rest, &tokens).await;
+    scope_has_through_focus_through_rest(&rest, &tokens).await;
+    scope_chain_through_identifier_through_rest(&rest, &tokens).await;
+}
+
+/// p1 and p2, each with an MRN; `o-leak`, p2's Observation, which names p1
+/// only as its `focus`; and `o-perf`, whose subject is p2 and whose
+/// `performer` is p1. R4's Patient CompartmentDefinition puts an Observation
+/// in a patient's compartment through `subject` and `performer` only, so
+/// `o-leak` is p2's, not p1's, and `o-perf` is in both. `o-perf` is the one
+/// Observation in p1's compartment whose subject is p2, so case 4 finds it
+/// if its Patient hop isn't pinned to p1. Written with the system token as
+/// `PUT`s, as upstream's `seed` and `o-leak` are
+/// (`crates/rest/tests/common/patient_scope.rs:342-380`, `:797-807`); the
+/// MRNs and `o-perf` are new, for case 4.
+async fn seed_scope_fixtures(rest: &Rest<'_>, tokens: &Tokens) {
+    let mrn = |value: &str| json!([{"system": "http://example.org/mrn", "value": value}]);
+    for (path, body) in [
+        (
+            "Patient/p1",
+            json!({"resourceType": "Patient", "id": "p1",
+                "name": [{"family": "One"}], "identifier": mrn("mrn-p1")}),
+        ),
+        (
+            "Patient/p2",
+            json!({"resourceType": "Patient", "id": "p2",
+                "name": [{"family": "Two"}], "identifier": mrn("mrn-p2")}),
+        ),
+        (
+            "Observation/o-leak",
+            json!({"resourceType": "Observation", "id": "o-leak", "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "LEAK-1"}]},
+                "subject": {"reference": "Patient/p2"},
+                "focus": [{"reference": "Patient/p1"}]}),
+        ),
+        (
+            "Observation/o-perf",
+            json!({"resourceType": "Observation", "id": "o-perf", "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "PERF-1"}]},
+                "subject": {"reference": "Patient/p2"},
+                "performer": [{"reference": "Patient/p1"}]}),
+        ),
+    ] {
+        let answer = rest.put_as(&tokens.system, path, &body).await;
+        spec(
+            &format!("S6-scope-seed-{}", path.replace('/', "-")),
+            true,
+            answer.status.is_success(),
+            rest.hfs,
+        );
+    }
+}
+
+/// Auth is on: no token is 401 `login` (`crates/rest/src/middleware/auth.rs:161`),
+/// and p1's token reaches the backend for p1's own `Patient?_id=p1`.
+async fn scope_wiring_through_rest(rest: &Rest<'_>, tokens: &Tokens) {
+    let hfs = rest.hfs;
+    let none = rest.get("Patient?_id=p1").await;
+    spec("S6-scope-no-token", 401, none.code(), hfs);
+    spec("S6-scope-no-token-issue", "login", none.issue(), hfs);
+    spec(
+        "S6-scope-no-token-details",
+        "Missing Authorization header",
+        none.details_containing("Missing Authorization header"),
+        hfs,
+    );
+    let own = rest.get_as(&tokens.p1_read, "Patient?_id=p1").await;
+    spec("S6-scope-p1-own", 200, own.code(), hfs);
+    spec(
+        "S6-scope-p1-own-searchset",
+        "Bundle searchset",
+        searchset(&own),
+        hfs,
+    );
+    spec("S6-scope-p1-own-ids", "p1", entry_ids(&own), hfs);
+}
+
+/// Case 3 (#127 row 4c, C7): a token with no Observation scope can't ask
+/// about Observations through a `_has` either. REST's hop guard refuses it
+/// (`crates/rest/src/chain_access.rs:93-113`), as `Forbidden`
+/// (`crates/rest/src/error.rs:1191`): a search that fails answers 4xx with
+/// an OperationOutcome (R4 search.html#errors). Upstream asserts the same
+/// (`patient_scope.rs:842-852`).
+async fn scope_has_without_its_scope_through_rest(rest: &Rest<'_>, tokens: &Tokens) {
+    let hfs = rest.hfs;
+    let refused = rest
+        .get_as(
+            &tokens.patient_only,
+            "Patient?_has:Observation:subject:code=8867-4",
+        )
+        .await;
+    spec("S6-scope-has-no-scope", 403, refused.code(), hfs);
+    spec(
+        "S6-scope-has-no-scope-outcome",
+        "OperationOutcome",
+        refused.body["resourceType"].as_str().unwrap_or("-"),
+        hfs,
+    );
+    spec(
+        "S6-scope-has-no-scope-issue",
+        "forbidden",
+        refused.issue(),
+        hfs,
+    );
+    spec(
+        "S6-scope-has-no-scope-details",
+        "search through Observation is not permitted",
+        refused.details_containing("search through Observation is not permitted"),
+        hfs,
+    );
+    // The token itself works: only the hop is refused.
+    let direct = rest.get_as(&tokens.patient_only, "Patient?_id=p1").await;
+    spec("S6-scope-has-no-scope-direct", 200, direct.code(), hfs);
+    spec(
+        "S6-scope-has-no-scope-direct-searchset",
+        "Bundle searchset",
+        searchset(&direct),
+        hfs,
+    );
+    spec(
+        "S6-scope-has-no-scope-direct-ids",
+        "p1",
+        entry_ids(&direct),
+        hfs,
+    );
+}
+
+/// Cases 1 and 2 (#127 row 4c, C7): under p1's token, the `focus` `_has` is
+/// confined like the direct search, so it doesn't find `o-leak`, which isn't
+/// in p1's compartment; the system caller, whom no scope confines, gets p1
+/// (`patient_scope.rs:808-819`).
+async fn scope_has_through_focus_through_rest(rest: &Rest<'_>, tokens: &Tokens) {
+    let hfs = rest.hfs;
+    let direct = rest
+        .get_as(&tokens.p1_read, "Observation?code=LEAK-1")
+        .await;
+    spec("S6-scope-focus-direct", 200, direct.code(), hfs);
+    spec(
+        "S6-scope-focus-direct-searchset",
+        "Bundle searchset",
+        searchset(&direct),
+        hfs,
+    );
+    spec("S6-scope-focus-direct-ids", "-", entry_ids(&direct), hfs);
+    let has = "Patient?_has:Observation:focus:code=LEAK-1";
+    let confined = rest.get_as(&tokens.p1_read, has).await;
+    spec("S6-scope-focus-p1", 200, confined.code(), hfs);
+    spec(
+        "S6-scope-focus-p1-searchset",
+        "Bundle searchset",
+        searchset(&confined),
+        hfs,
+    );
+    spec("S6-scope-focus-p1-ids", "-", entry_ids(&confined), hfs);
+    let unconfined = rest.get_as(&tokens.system, has).await;
+    spec("S6-scope-focus-system", 200, unconfined.code(), hfs);
+    spec(
+        "S6-scope-focus-system-searchset",
+        "Bundle searchset",
+        searchset(&unconfined),
+        hfs,
+    );
+    spec(
+        "S6-scope-focus-system-ids",
+        "p1",
+        entry_ids(&unconfined),
+        hfs,
+    );
+}
+
+/// Case 4 (#127 row 4c, C7): under p1's token, a chain through an identifier
+/// p2 has and one no Patient has answer the same, 200 and empty, so the
+/// answer says nothing about p2. Each is checked whole: 501 twice would also
+/// be "the same answer".
+async fn scope_chain_through_identifier_through_rest(rest: &Rest<'_>, tokens: &Tokens) {
+    let hfs = rest.hfs;
+    for (row, mrn) in [("p2", "mrn-p2"), ("none", "mrn-none")] {
+        let path = format!("Observation?subject:Patient.identifier=http://example.org/mrn%7C{mrn}");
+        let answer = rest.get_as(&tokens.p1_read, &path).await;
+        spec(&format!("S6-scope-chain-{row}"), 200, answer.code(), hfs);
+        spec(
+            &format!("S6-scope-chain-{row}-searchset"),
+            "Bundle searchset",
+            searchset(&answer),
+            hfs,
+        );
+        spec(
+            &format!("S6-scope-chain-{row}-ids"),
+            "-",
+            entry_ids(&answer),
+            hfs,
+        );
+    }
+}
+
+/// Roadmap row 6.5: live tenant counts through the console and the admin
+/// endpoint's tenant-registry gate.
+#[tokio::test]
+async fn step6_tenant_discovery_through_rest() {
+    let _lock;
+    let _container;
+    let contact_point = match test_url() {
+        Some(url) => url,
+        None => {
+            _lock = CONTAINER_LOCK.lock().await;
+            let Some(node) = OwnNode::start().await else {
+                return;
+            };
+            let contact_point = node.contact_point();
+            _container = node;
+            contact_point
+        }
+    };
+
+    let base = unique_tenant("step6-tenant-discovery");
+    let [data, b, c, short, long] =
+        ["data", "b", "c", "dat", "data-x"].map(|suffix| format!("{base}-{suffix}"));
+    let mut hfs = Hfs::start(&contact_point, &base, false);
+    hfs.wait_until_serving().await;
+    let rest = Rest::new(&hfs);
+
+    for (tenant, id) in [
+        (&data, "p1"),
+        (&data, "p2"),
+        (&data, "p3"),
+        (&b, "p1"),
+        (&c, "p1"),
+    ] {
+        let created = rest
+            .put(
+                &format!("Patient/{id}"),
+                &patient(id, "Tenant discovery"),
+                &[("X-Tenant-ID", tenant)],
+            )
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{tenant}/{id}: {}",
+            created.body
+        );
+    }
+    let deleted = rest.delete("Patient/p1", &[("X-Tenant-ID", &c)]).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+
+    let console = rest.get("console/metrics/tenants").await;
+    assert_eq!(console.status, StatusCode::OK, "{}", console.body);
+    assert!(console.body.get("resources_evidence").is_none());
+    let rows = console.body["tenants"].as_array().expect("tenant rows");
+    let resources_for = |id: &str| {
+        let mut matching = rows.iter().filter(|row| row["tenant"].as_str() == Some(id));
+        let row = matching.next();
+        assert!(matching.next().is_none(), "duplicate rows for tenant {id}");
+        row.map(|row| row["resources"].as_u64().expect("a live resource count"))
+    };
+    assert_eq!(resources_for(&data), Some(3), "tenant {data}");
+    assert_eq!(resources_for(&b), Some(1), "tenant {b}");
+    assert!(matches!(resources_for(&c), None | Some(0)), "tenant {c}");
+    assert_eq!(resources_for(&short), None, "look-alike tenant {short}");
+    assert_eq!(resources_for(&long), None, "look-alike tenant {long}");
+
+    let admin = rest.get("admin/tenants").await;
+    assert_eq!(admin.status, StatusCode::NOT_IMPLEMENTED, "{}", admin.body);
+    assert_eq!(admin.issue(), "not-supported", "{}", admin.body);
+}
+
+/// The ids of a searchset's entries other than `include` and `outcome`
+/// ones, sorted and comma-joined, or `-` when there are none.
+fn entry_ids(answer: &Answer) -> String {
+    let mut ids: Vec<&str> = answer.body["entry"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["search"]["mode"] != "include" && e["search"]["mode"] != "outcome")
+        .filter_map(|e| e["resource"]["id"].as_str())
+        .collect();
+    ids.sort_unstable();
+    if ids.is_empty() {
+        "-".to_owned()
+    } else {
+        ids.join(",")
+    }
+}
+
+/// A body's `resourceType` and `type`, as `"Bundle searchset"` for a search
+/// result, so a 200 that is not a searchset fails its row.
+fn searchset(answer: &Answer) -> String {
+    format!(
+        "{} {}",
+        answer.body["resourceType"].as_str().unwrap_or("-"),
+        answer.body["type"].as_str().unwrap_or("-")
+    )
+}
+
+/// One printed, then asserted, spec check. The line is read back by
+/// `.github/scripts/ci-report.py`'s `PAIR` regex, which takes a bare value
+/// only up to whitespace, `"` or `]`, so `spec_value` quotes the values that
+/// need it.
 fn spec(row: &str, expected: impl std::fmt::Display, got: impl std::fmt::Display, hfs: &Hfs) {
     let (expected, got) = (expected.to_string(), got.to_string());
-    println!("[spec row={row} expected={expected} got={got}]");
+    println!(
+        "[spec row={row} expected={} got={}]",
+        spec_value(&expected),
+        spec_value(&got)
+    );
     assert_eq!(
         got,
         expected,
         "spec row {row}; hfs output:\n{}",
         hfs.output()
     );
+}
+
+/// A `[spec …]` value as `ci-report.py` reads it whole: JSON-quoted when it
+/// is empty or holds whitespace or `]`, bare otherwise. A bare `"` is left
+/// alone, so a weak ETag stays `W/"1"`, as the parser's own test pins it.
+fn spec_value(value: &str) -> String {
+    if value.is_empty() || value.contains(|c: char| c.is_whitespace() || c == ']') {
+        serde_json::Value::from(value).to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 /// A response's status, headers and body, read once.
@@ -565,6 +1761,19 @@ impl Answer {
             .unwrap_or_else(|| "-".to_owned())
     }
 
+    /// `fragment` when the first issue's `details.text` contains it, and
+    /// otherwise the whole text (or `-`), so a mismatch prints what came back.
+    fn details_containing(&self, fragment: &str) -> String {
+        let text = self.body["issue"][0]["details"]["text"]
+            .as_str()
+            .unwrap_or("-");
+        if text.contains(fragment) {
+            fragment.to_owned()
+        } else {
+            text.to_owned()
+        }
+    }
+
     /// The first issue's `code` of an OperationOutcome body, or `-`.
     fn issue(&self) -> String {
         self.body["issue"][0]["code"]
@@ -598,6 +1807,29 @@ impl<'a> Rest<'a> {
 
     async fn get(&self, path: &str) -> Answer {
         self.send(self.client.get(self.url(path))).await
+    }
+
+    /// `GET` of a whole URL, such as a bundle's `next` link.
+    async fn get_url(&self, url: &str) -> Answer {
+        self.send(self.client.get(url)).await
+    }
+
+    /// [`Rest::get`] with `token` as the bearer.
+    async fn get_as(&self, token: &str, path: &str) -> Answer {
+        self.send(self.client.get(self.url(path)).bearer_auth(token))
+            .await
+    }
+
+    /// `PUT` with `token` as the bearer.
+    async fn put_as(&self, token: &str, path: &str, body: &Value) -> Answer {
+        self.send(
+            self.client
+                .put(self.url(path))
+                .bearer_auth(token)
+                .header(CONTENT_TYPE, "application/fhir+json")
+                .json(body),
+        )
+        .await
     }
 
     async fn head(&self, path: &str) -> Answer {
@@ -940,6 +2172,584 @@ async fn patch_through_rest(rest: &Rest<'_>, suffix: &str) {
     spec("CC-11:patch-deleted-no-revive", 410, after.code(), hfs);
 }
 
+/// The tag and security-label system of [`meta_through_rest`]'s Tasks. Each
+/// case uses its own codes, so a search in it finds only its own Task.
+const MM_TAGS: &str = "http://example.org/cassandra-rest/tags";
+const MM_LABELS: &str = "http://example.org/cassandra-rest/labels";
+const MM_PROFILE_OLD: &str = "http://example.org/cassandra-rest/StructureDefinition/old";
+const MM_PROFILE_NEW: &str = "http://example.org/cassandra-rest/StructureDefinition/new";
+
+fn mm_tag(code: &str) -> Value {
+    json!({"system": MM_TAGS, "code": code})
+}
+
+fn mm_label(code: &str) -> Value {
+    json!({"system": MM_LABELS, "code": code})
+}
+
+/// A Task as upstream's `update_meta_merge.rs` writes one.
+fn mm_task(id: &str, meta: Option<Value>) -> Value {
+    let mut task =
+        json!({"resourceType": "Task", "id": id, "status": "requested", "intent": "order"});
+    if let Some(meta) = meta {
+        task["meta"] = meta;
+    }
+    task
+}
+
+/// The `code`s of a `meta` list, comma-separated, or `-` when absent.
+fn mm_codes(list: &Value) -> String {
+    let codes: Vec<&str> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|coding| coding["code"].as_str().unwrap_or("?"))
+        .collect();
+    if codes.is_empty() {
+        "-".to_owned()
+    } else {
+        codes.join(",")
+    }
+}
+
+/// `meta.profile`, comma-separated, or `-` when absent.
+fn mm_profiles(meta: &Value) -> String {
+    let profiles: Vec<&str> = meta["profile"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if profiles.is_empty() {
+        "-".to_owned()
+    } else {
+        profiles.join(",")
+    }
+}
+
+/// A `$meta-add` or `$meta-delete` body.
+fn mm_parameters(meta: Value) -> Value {
+    json!({"resourceType": "Parameters", "parameter": [{"name": "meta", "valueMeta": meta}]})
+}
+
+/// The `return` Meta of a `$meta-*` answer, or `null`.
+fn mm_returned(answer: &Answer) -> Value {
+    if answer.body["resourceType"] == "Parameters"
+        && answer.body["parameter"][0]["name"] == "return"
+    {
+        answer.body["parameter"][0]["valueMeta"].clone()
+    } else {
+        Value::Null
+    }
+}
+
+/// The Task ids `Task?<param>=<system>|<code>` finds, as [`entry_ids`] gives
+/// them, or the status when the search is not a 200.
+async fn mm_found(rest: &Rest<'_>, param: &str, system: &str, code: &str) -> String {
+    let answer = rest.get(&format!("Task?{param}={system}|{code}")).await;
+    if answer.code() == 200 {
+        entry_ids(&answer)
+    } else {
+        format!("status {}", answer.code())
+    }
+}
+
+/// Tags and security labels across an update, and `$meta-delete`
+/// (HeliosSoftware/hfs#2562, ADR-aacruzgon-0115). The `MM` rows are the
+/// cases of upstream's `crates/rest/tests/update_meta_merge.rs` that reach
+/// Cassandra (its conditional `PUT` and transaction cases answer 501 here),
+/// a JSON Patch that removes the labels, and a revive, which keeps none of
+/// the deleted version's labels (`MM-7`); the `MD` rows are
+/// `meta_operations.rs`'s `$meta-delete` cases, one per kind of entry, then
+/// upstream's own. After each, `_tag` and `_security` search answers from the
+/// stored labels.
+///
+/// The rule: on update, "servers generally follow this pattern: Merge
+/// existing and new tags / Replace existing profile tags with new profile
+/// tags / Merge existing and new security labels"
+/// (https://hl7.org/fhir/R4/resource.html#tag-updates; R4B and R5 the same),
+/// and for `tag` and `security` "the server SHOULD preserve the labels
+/// unless applicable business rules dictate otherwise"
+/// (https://hl7.org/fhir/R4/resource.html#Meta). `$meta-delete` "deletes
+/// the profiles, tags, and security labels found in it from the nominated
+/// resource", and "It is not an error if these tags, profiles, and labels do
+/// not exist" (https://hl7.org/fhir/R4/resource-operation-meta-delete.html;
+/// R4B and R5 the same).
+async fn meta_through_rest(rest: &Rest<'_>, suffix: &str) {
+    let hfs = rest.hfs;
+    let id = |case: &str| format!("mm{case}-{suffix}");
+    let read_meta = |answer: &Answer| answer.body["meta"].clone();
+
+    // update_meta_merge.rs `put_merges_tags_and_security_and_replaces_profiles`.
+    let task = id("1");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("1a")], "security": [mm_label("1R")], "profile": [MM_PROFILE_OLD]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-1:setup", 201, created.code(), hfs);
+    let updated = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("1b")], "profile": [MM_PROFILE_NEW]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-1:put", 200, updated.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-1:tags-merged", "1a,1b", mm_codes(&meta["tag"]), hfs);
+    spec("MM-1:security-kept", "1R", mm_codes(&meta["security"]), hfs);
+    spec(
+        "MM-1:profile-replaced",
+        MM_PROFILE_NEW,
+        mm_profiles(&meta),
+        hfs,
+    );
+    spec("MM-1:versionId", "2", text(&meta["versionId"]), hfs);
+    let v2 = read_meta(&rest.get(&format!("{path}/_history/2")).await);
+    spec("MM-1:vread-2", "1a,1b", mm_codes(&v2["tag"]), hfs);
+    let v1 = read_meta(&rest.get(&format!("{path}/_history/1")).await);
+    spec("MM-1:vread-1-unchanged", "1a", mm_codes(&v1["tag"]), hfs);
+    spec(
+        "MM-1:search-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "1a").await,
+        hfs,
+    );
+    spec(
+        "MM-1:search-new-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "1b").await,
+        hfs,
+    );
+    spec(
+        "MM-1:search-security",
+        &task,
+        mm_found(rest, "_security", MM_LABELS, "1R").await,
+        hfs,
+    );
+
+    // `put_without_meta_keeps_every_label`, as a plain PUT (create_or_update)
+    // and with `If-Match` (update).
+    let task = id("2");
+    let path = format!("Task/{task}");
+    let meta2 = json!({"tag": [mm_tag("2a")], "security": [mm_label("2R")]});
+    let created = rest.put(&path, &mm_task(&task, Some(meta2)), &[]).await;
+    spec("MM-2:setup", 201, created.code(), hfs);
+    let plain = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MM-2:put-no-meta", 200, plain.code(), hfs);
+    spec(
+        "MM-2:put-no-meta-tags",
+        "2a",
+        mm_codes(&read_meta(&plain)["tag"]),
+        hfs,
+    );
+    spec(
+        "MM-2:put-no-meta-security",
+        "2R",
+        mm_codes(&read_meta(&plain)["security"]),
+        hfs,
+    );
+    let matched = rest
+        .put(&path, &mm_task(&task, None), &[("If-Match", "W/\"2\"")])
+        .await;
+    spec("MM-2:if-match-no-meta", 200, matched.code(), hfs);
+    spec("MM-2:if-match-etag", "W/\"3\"", matched.header(ETAG), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-2:if-match-tags", "2a", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MM-2:if-match-security",
+        "2R",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MM-2:search-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "2a").await,
+        hfs,
+    );
+    spec(
+        "MM-2:search-security",
+        &task,
+        mm_found(rest, "_security", MM_LABELS, "2R").await,
+        hfs,
+    );
+
+    // `resending_a_tag_does_not_duplicate_it`.
+    let task = id("3");
+    let path = format!("Task/{task}");
+    let meta3 = json!({"tag": [mm_tag("3a")]});
+    let created = rest
+        .put(&path, &mm_task(&task, Some(meta3.clone())), &[])
+        .await;
+    spec("MM-3:setup", 201, created.code(), hfs);
+    let again = rest.put(&path, &mm_task(&task, Some(meta3)), &[]).await;
+    spec("MM-3:put-same", 200, again.code(), hfs);
+    spec(
+        "MM-3:no-duplicate",
+        "3a",
+        mm_codes(&read_meta(&rest.get(&path).await)["tag"]),
+        hfs,
+    );
+
+    // `merged_tags_are_searchable`, with a security label the update leaves out.
+    let task = id("4");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("4a")], "security": [mm_label("4R")]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-4:setup", 201, created.code(), hfs);
+    let updated = rest
+        .put(
+            &path,
+            &mm_task(&task, Some(json!({"tag": [mm_tag("4b")]}))),
+            &[],
+        )
+        .await;
+    spec("MM-4:put", 200, updated.code(), hfs);
+    for code in ["4a", "4b"] {
+        spec(
+            &format!("MM-4:search-tag-{code}"),
+            &task,
+            mm_found(rest, "_tag", MM_TAGS, code).await,
+            hfs,
+        );
+    }
+    spec(
+        "MM-4:search-security",
+        &task,
+        mm_found(rest, "_security", MM_LABELS, "4R").await,
+        hfs,
+    );
+
+    // `batch_put_merges_tags`, without `ifMatch` (create_or_update) and with
+    // it (update).
+    let task = id("5");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(&task, Some(json!({"tag": [mm_tag("5a")]}))),
+            &[],
+        )
+        .await;
+    spec("MM-5:setup", 201, created.code(), hfs);
+    for (row, code, if_match) in [("plain", "5b", None), ("if-match", "5c", Some("W/\"2\""))] {
+        let mut request = json!({"method": "PUT", "url": format!("Task/{task}")});
+        if let Some(etag) = if_match {
+            request["ifMatch"] = json!(etag);
+        }
+        let bundle = json!({
+            "resourceType": "Bundle",
+            "type": "batch",
+            "entry": [{
+                "resource": mm_task(&task, Some(json!({"tag": [mm_tag(code)]}))),
+                "request": request
+            }]
+        });
+        let answer = rest.post("", &bundle).await;
+        spec(&format!("MM-5:batch-{row}"), 200, answer.code(), hfs);
+        spec(
+            &format!("MM-5:batch-{row}-entry"),
+            "200",
+            answer.body["entry"][0]["response"]["status"]
+                .as_str()
+                .unwrap_or("-")
+                .split_whitespace()
+                .next()
+                .unwrap_or("-"),
+            hfs,
+        );
+    }
+    spec(
+        "MM-5:batch-tags",
+        "5a,5b,5c",
+        mm_codes(&read_meta(&rest.get(&path).await)["tag"]),
+        hfs,
+    );
+    spec(
+        "MM-5:search-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "5a").await,
+        hfs,
+    );
+
+    // A JSON Patch that removes both lists goes through `update`, so the
+    // labels are merged back, as on every other backend.
+    let task = id("6");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("6a")], "security": [mm_label("6R")]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-6:setup", 201, created.code(), hfs);
+    let remove = json!([
+        {"op": "remove", "path": "/meta/tag"},
+        {"op": "remove", "path": "/meta/security"}
+    ]);
+    let patched = rest
+        .patch(&path, "application/json-patch+json", &remove, &[])
+        .await;
+    spec("MM-6:patch-remove", 200, patched.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-6:patch-tags-kept", "6a", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MM-6:patch-security-kept",
+        "6R",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MM-6:search-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "6a").await,
+        hfs,
+    );
+    spec(
+        "MM-6:search-security",
+        &task,
+        mm_found(rest, "_security", MM_LABELS, "6R").await,
+        hfs,
+    );
+
+    // `$meta-delete`, one kind of entry at a time: a tag, a security label,
+    // a profile, then nothing to remove. Each removal is a new version, and
+    // the index forgets what it removed.
+    let task = id("d1");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({
+                    "tag": [mm_tag("d1a"), mm_tag("d1b")],
+                    "security": [mm_label("d1R")],
+                    "profile": [MM_PROFILE_OLD]
+                })),
+            ),
+            &[],
+        )
+        .await;
+    spec("MD-1:setup", 201, created.code(), hfs);
+    let delete = |meta: Value| {
+        let body = mm_parameters(meta);
+        let path = format!("{path}/$meta-delete");
+        async move { rest.post(&path, &body).await }
+    };
+    let answer = delete(json!({"tag": [mm_tag("d1a")]})).await;
+    spec("MD-1:tag", 200, answer.code(), hfs);
+    let meta = mm_returned(&answer);
+    spec("MD-1:tag-return", "d1b", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MD-1:tag-security-untouched",
+        "d1R",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec("MD-1:tag-versionId", "2", text(&meta["versionId"]), hfs);
+    spec(
+        "MD-1:tag-read",
+        "d1b",
+        mm_codes(&read_meta(&rest.get(&path).await)["tag"]),
+        hfs,
+    );
+    spec(
+        "MD-1:search-removed-tag",
+        "-",
+        mm_found(rest, "_tag", MM_TAGS, "d1a").await,
+        hfs,
+    );
+    spec(
+        "MD-1:search-kept-tag",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "d1b").await,
+        hfs,
+    );
+
+    let answer = delete(json!({"security": [mm_label("d1R")]})).await;
+    spec("MD-2:security", 200, answer.code(), hfs);
+    let meta = mm_returned(&answer);
+    spec(
+        "MD-2:security-return",
+        "-",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MD-2:security-versionId",
+        "3",
+        text(&meta["versionId"]),
+        hfs,
+    );
+    spec(
+        "MD-2:search-removed-security",
+        "-",
+        mm_found(rest, "_security", MM_LABELS, "d1R").await,
+        hfs,
+    );
+
+    let answer = delete(json!({"profile": [MM_PROFILE_OLD]})).await;
+    spec("MD-3:profile", 200, answer.code(), hfs);
+    let meta = mm_returned(&answer);
+    spec("MD-3:profile-return", "-", mm_profiles(&meta), hfs);
+    spec("MD-3:profile-versionId", "4", text(&meta["versionId"]), hfs);
+    spec(
+        "MD-3:profile-tags-untouched",
+        "d1b",
+        mm_codes(&meta["tag"]),
+        hfs,
+    );
+
+    let answer = delete(json!({"tag": [mm_tag("d1-absent")]})).await;
+    spec("MD-4:nothing-to-remove", 200, answer.code(), hfs);
+    spec(
+        "MD-4:nothing-written",
+        "4",
+        text(&mm_returned(&answer)["versionId"]),
+        hfs,
+    );
+
+    let put = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MD-5:put-after-delete", 200, put.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec(
+        "MD-5:nothing-merged-back",
+        "d1b",
+        mm_codes(&meta["tag"]),
+        hfs,
+    );
+    spec(
+        "MD-5:security-stays-removed",
+        "-",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+
+    // meta_operations.rs `meta_delete_removes_labels_that_an_update_would_keep`.
+    let task = id("d2");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({
+                    "tag": [mm_tag("d2a"), mm_tag("d2b")],
+                    "security": [mm_label("d2R")],
+                    "profile": [MM_PROFILE_OLD]
+                })),
+            ),
+            &[],
+        )
+        .await;
+    spec("MD-6:setup", 201, created.code(), hfs);
+    let all = mm_parameters(json!({
+        // `display` is ignored when matching.
+        "tag": [{"system": MM_TAGS, "code": "d2a", "display": "Alpha"}, mm_tag("d2-absent")],
+        "security": [mm_label("d2R")],
+        "profile": [MM_PROFILE_OLD]
+    }));
+    let answer = rest.post(&format!("{path}/$meta-delete"), &all).await;
+    spec("MD-6:delete-all", 200, answer.code(), hfs);
+    let meta = mm_returned(&answer);
+    spec("MD-6:tags", "d2b", mm_codes(&meta["tag"]), hfs);
+    spec("MD-6:security", "-", mm_codes(&meta["security"]), hfs);
+    spec("MD-6:profile", "-", mm_profiles(&meta), hfs);
+    spec("MD-6:versionId", "2", text(&meta["versionId"]), hfs);
+    spec(
+        "MD-6:search-removed",
+        "-",
+        mm_found(rest, "_tag", MM_TAGS, "d2a").await,
+        hfs,
+    );
+    spec(
+        "MD-6:search-kept",
+        &task,
+        mm_found(rest, "_tag", MM_TAGS, "d2b").await,
+        hfs,
+    );
+    let put = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MD-6:put-after", 200, put.code(), hfs);
+    spec(
+        "MD-6:put-after-tags",
+        "d2b",
+        mm_codes(&read_meta(&rest.get(&path).await)["tag"]),
+        hfs,
+    );
+    let again = rest
+        .post(
+            &format!("{path}/$meta-delete"),
+            &mm_parameters(json!({"tag": [mm_tag("d2a")]})),
+        )
+        .await;
+    spec("MD-6:delete-again", 200, again.code(), hfs);
+    spec(
+        "MD-6:delete-again-versionId",
+        "3",
+        text(&mm_returned(&again)["versionId"]),
+        hfs,
+    );
+
+    // A revive merges nothing: the deleted version's labels, which its
+    // `resources` row still holds (G29), stay behind, as with every other
+    // backend's `restore_deleted`.
+    let task = id("7");
+    let path = format!("Task/{task}");
+    let created = rest
+        .put(
+            &path,
+            &mm_task(
+                &task,
+                Some(json!({"tag": [mm_tag("7a")], "security": [mm_label("7R")]})),
+            ),
+            &[],
+        )
+        .await;
+    spec("MM-7:setup", 201, created.code(), hfs);
+    let deleted = rest.delete(&path, &[]).await;
+    spec("MM-7:delete", 204, deleted.code(), hfs);
+    let revived = rest.put(&path, &mm_task(&task, None), &[]).await;
+    spec("MM-7:revive", 201, revived.code(), hfs);
+    let meta = read_meta(&rest.get(&path).await);
+    spec("MM-7:revive-tags", "-", mm_codes(&meta["tag"]), hfs);
+    spec(
+        "MM-7:revive-security",
+        "-",
+        mm_codes(&meta["security"]),
+        hfs,
+    );
+    spec(
+        "MM-7:search-tag",
+        "-",
+        mm_found(rest, "_tag", MM_TAGS, "7a").await,
+        hfs,
+    );
+}
+
 /// DELETE, the 410 read, a second DELETE and a DELETE of an unknown id (each
 /// a 204 no-op that writes no version, ADR-aacruzgon-0052), HEAD after the
 /// delete, the revive's 201 at N+2, and vread of the marker (matrix rows
@@ -1273,33 +3083,41 @@ async fn batch_if_match_through_rest(rest: &Rest<'_>, suffix: &str) {
 /// `transaction`. Step 7 (ADR-aacruzgon-0085): no history interaction on any
 /// resource or at system level, since the backend refuses all three, while
 /// `vread`, `readHistory: true` and `versioning: versioned` stay
-/// (ADR-aacruzgon-0025; https://hl7.org/fhir/R4/http.html#capabilities); and
-/// no `search-type`, `searchParam`, `searchInclude` or `searchRevInclude` on
-/// any type.
+/// (ADR-aacruzgon-0025; https://hl7.org/fhir/R4/http.html#capabilities).
 ///
-/// The search rows follow the declaration, not what a search answers.
-/// `supports_search()` is the declared `BasicSearch`, which the backend
-/// declares only in Step 6's last commit, Step 7's phase 4, together with
-/// `DateSearch`, `CursorPagination` and the `serves_search_param` override
-/// (ADR-aacruzgon-0085 and 0104). Declared any earlier, `BasicSearch` would
-/// list `search-type` and every registered parameter, string and reference
-/// ones included, though the statement says what the server supports
-/// (https://hl7.org/fhir/R4/http.html: "Servers SHALL provide a Capability
-/// Statement that specifies which interactions and resources are
-/// supported", the same in R4B and R5). Phase 4 changes the
-/// `CS-4:no-search-*` rows below.
+/// The search rows are Step 7's exit criterion (roadmap row 7.2), since Step
+/// 6's last commit, Step 7's phase 4, declares `BasicSearch`, `DateSearch` and
+/// `CursorPagination` and overrides `serves_search_param` (ADR-aacruzgon-0085
+/// and 0104). `supports_search()` is the declared `BasicSearch`, so every type
+/// lists `search-type`. Each `searchParam` is token, date or uri, besides
+/// `_list` (`special`) and, from R5, `_in` (`reference`): REST resolves both
+/// into an `_id` filter before the backend runs, so `build_search_params`
+/// asks about them as `_id` of type token. `_text` and `_content` are never
+/// listed, though R4 types them `string`, since `search()` refuses them by
+/// name (501). `_filter` is not checked: `/metadata` never lists a registry
+/// code starting with `_` on any backend (`capabilities.rs:664`), and
+/// `_filter` is not one of the common parameters, so a row could not fail. No
+/// type lists `searchInclude` or `searchRevInclude`: each `Type:code` is
+/// dropped when its reference parameter is not served (roadmap Step 7, task
+/// 2), and Cassandra serves no reference parameter. No `searchParam` carries
+/// the modifier extension, since Cassandra keeps the empty
+/// `modifiers_for_param_type` default and refuses every modifier (400). A
+/// statement "SHALL" say what the server supports ("Servers SHALL provide a
+/// Capability Statement that specifies which interactions and resources are
+/// supported", https://hl7.org/fhir/R4/http.html, the same in R4B and R5),
+/// and `searchParam` lists the "Search parameters for implementations to
+/// support and/or make use of"
+/// (https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.searchParam).
+/// Whether R5's `_in` is expected is read from the statement's own
+/// `fhirVersion`, so the rows hold on R4, R4B, R5 and R6 alike.
 ///
-/// Until then a search still reaches `search()`: the REST search handler
-/// does not read `supports_search()`. It answers 501 while `search()`
-/// refuses it; once the framework (#128) serves it, its results, or the
-/// documented 400, 422 or 501 for what Cassandra refuses (roadmap row 6.1;
-/// `cassandra-discussion.md`, "Capabilities and rejection"). REST's own
-/// checks answer 400 before `search()` runs, whatever the backend: a
-/// modifier the parameter's type does not allow, since a server SHALL reject
-/// an unsupported modifier (https://hl7.org/fhir/R4/search.html#modifiers),
-/// and an unknown parameter under `Prefer: handling=strict`, which a server
-/// SHOULD honour (https://hl7.org/fhir/R4/search.html#errors). R4B and R5
-/// give both rules too.
+/// REST's own checks answer 400 before `search()` runs, whatever the
+/// backend: a modifier the parameter's type does not allow, since a server
+/// SHALL reject an unsupported modifier
+/// (https://hl7.org/fhir/R4/search.html#modifiers), and an unknown parameter
+/// under `Prefer: handling=strict`, which a server SHOULD honour
+/// (https://hl7.org/fhir/R4/search.html#errors). R4B and R5 give both rules
+/// too.
 async fn metadata_through_rest(rest: &Rest<'_>) {
     let hfs = rest.hfs;
     let metadata = rest.get("metadata").await;
@@ -1363,30 +3181,7 @@ async fn metadata_through_rest(rest: &Rest<'_>) {
         hfs,
     );
     spec("CS-2:readHistory", true, text(&patient["readHistory"]), hfs);
-    spec(
-        "CS-4:no-search-type",
-        false,
-        interactions.contains(&"search-type"),
-        hfs,
-    );
-    let with_search: Vec<&str> = types
-        .iter()
-        .filter(|t| {
-            t["interaction"]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|i| i["code"] == "search-type"))
-                || ["searchParam", "searchInclude", "searchRevInclude"]
-                    .iter()
-                    .any(|key| t.get(key).is_some())
-        })
-        .filter_map(|t| t["type"].as_str())
-        .collect();
-    spec(
-        "CS-4:no-search-on-any-type",
-        "[]",
-        format!("{with_search:?}"),
-        hfs,
-    );
+    search_statement_rows(&metadata.body, hfs);
     spec(
         "CS-3:updateCreate",
         true,
@@ -1442,6 +3237,502 @@ async fn metadata_through_rest(rest: &Rest<'_>) {
     );
 }
 
+/// Step 7's exit criterion on `statement`'s search lists (roadmap row 7.2),
+/// as [`metadata_through_rest`]'s doc lays out. Each row's `got` is a sorted
+/// list of what breaks it, expected `[]`, so the row count is the same on
+/// every FHIR version and a failure prints what was listed.
+fn search_statement_rows(statement: &Value, hfs: &Hfs) {
+    let types = statement["rest"][0]["resource"]
+        .as_array()
+        .expect("rest.resource");
+    let from_r5 = statement["fhirVersion"]
+        .as_str()
+        .is_some_and(|version| !version.starts_with("4."));
+    let type_name = |t: &Value| t["type"].as_str().unwrap_or("-").to_owned();
+    let params = |t: &Value| -> Vec<(String, String)> {
+        t["searchParam"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| (text(&p["name"]), text(&p["type"])))
+            .collect()
+    };
+    let without_search_type: Vec<String> = types
+        .iter()
+        .filter(|t| {
+            !t["interaction"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|i| i["code"] == "search-type"))
+        })
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:search-type-on-every-type",
+        "[]",
+        format!("{without_search_type:?}"),
+        hfs,
+    );
+    // Every listed parameter's `name:type` that is neither token, date nor
+    // uri, nor `_list`, nor `_in` from R5, once each across the types. On R5
+    // and R6 `_profile` is listed as `uri` because `/metadata` takes the
+    // common parameters' types from REST's own list
+    // (`build_common_search_params`, `capabilities.rs`), not from the
+    // registry. Its search answers because the registry's embedded
+    // `_profile` is `uri` on every version and wins over the R5 and R6 spec
+    // bundles' `reference` (roadmap Step 6, 6c URI). That `uri` departs from
+    // R5's own definition, which types `_profile` `reference` (R5
+    // search.html#_profile), as R6's bundle does: `searchParam.type` "SHALL
+    // be the same as the type in the search parameter definition" (R5
+    // capabilitystatement-definitions.html, the same in R4 and R4B). So on R5
+    // and R6 the control row below, `CS-4:patient-lists-token-date-uri`, pins
+    // upstream's list (HeliosSoftware/hfs#3437), on every backend.
+    let unserved: Vec<String> = types
+        .iter()
+        .flat_map(params)
+        .filter(|(name, param_type)| {
+            !matches!(param_type.as_str(), "token" | "date" | "uri")
+                && name != "_list"
+                && !(from_r5 && name == "_in")
+        })
+        .map(|(name, param_type)| format!("{name}:{param_type}"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:search-params-token-date-uri",
+        "[]",
+        format!("{unserved:?}"),
+        hfs,
+    );
+    let refused_by_name: Vec<String> = types
+        .iter()
+        .flat_map(params)
+        // `_filter` is left out: `/metadata` never lists a `_` registry code
+        // (`capabilities.rs:664`) and it is not a common parameter.
+        .filter(|(name, _)| matches!(name.as_str(), "_text" | "_content"))
+        .map(|(name, _)| name)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:no-text-or-content",
+        "[]",
+        format!("{refused_by_name:?}"),
+        hfs,
+    );
+    let without_list: Vec<String> = types
+        .iter()
+        .filter(|t| !params(t).iter().any(|(name, _)| name == "_list"))
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:_list-on-every-type",
+        "[]",
+        format!("{without_list:?}"),
+        hfs,
+    );
+    // `_in` exists from R5 (https://hl7.org/fhir/R5/search.html#_in); R4 and
+    // R4B have no such parameter.
+    let in_mismatch: Vec<String> = types
+        .iter()
+        .filter(|t| params(t).iter().any(|(name, _)| name == "_in") != from_r5)
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:_in-exactly-from-R5",
+        "[]",
+        format!("{in_mismatch:?}"),
+        hfs,
+    );
+    let with_includes: Vec<String> = types
+        .iter()
+        .filter(|t| t.get("searchInclude").is_some() || t.get("searchRevInclude").is_some())
+        .map(type_name)
+        .collect();
+    spec(
+        "CS-4:no-searchInclude-or-searchRevInclude",
+        "[]",
+        format!("{with_includes:?}"),
+        hfs,
+    );
+    let with_modifiers: Vec<String> = types
+        .iter()
+        .flat_map(|t| t["searchParam"].as_array().into_iter().flatten())
+        .filter(|p| p.get("extension").is_some())
+        .map(|p| text(&p["name"]))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    spec(
+        "CS-4:no-modifier-extension",
+        "[]",
+        format!("{with_modifiers:?}"),
+        hfs,
+    );
+    // The control: the lists are not empty. Patient's id and meta parameters
+    // and a token and a date parameter of its own, each with its type, the
+    // same in R4, R4B, R5 and R6.
+    let patient = types
+        .iter()
+        .find(|t| t["type"] == "Patient")
+        .expect("Patient in /metadata");
+    let mut patient_params: Vec<String> = params(patient)
+        .into_iter()
+        .filter(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "_id" | "_lastUpdated" | "_profile" | "birthdate" | "identifier"
+            )
+        })
+        .map(|(name, param_type)| format!("{name}:{param_type}"))
+        .collect();
+    patient_params.sort_unstable();
+    spec(
+        "CS-4:patient-lists-token-date-uri",
+        "_id:token,_lastUpdated:date,_profile:uri,birthdate:date,identifier:token",
+        patient_params.join(","),
+        hfs,
+    );
+}
+
+/// Patient `$everything`, which `/metadata` lists once the storage searches
+/// (`capabilities.rs`, `build_resource_capability`; roadmap Step 7, "`$everything` is
+/// listed only when the storage searches"). It is composed in REST over a
+/// `read` of the Patient, a per-type `search` with the Patient compartment,
+/// which Cassandra serves as a residual filter (ADR-aacruzgon-0026), and a
+/// `read` of each resource the matches reference outside the compartment.
+///
+/// The rows are those of upstream's `crates/rest/tests/patient_everything.rs`
+/// (`instance_level_returns_patient_members_and_supporting_resources`,
+/// `paging_walks_to_exhaustion_without_gaps_or_duplicates`, over the seed of
+/// `crates/rest/tests/common/everything.rs`), on fresh ids and only with
+/// Patient, Observation, Practitioner and Organization, which R4 to R6 all
+/// define. p1 has a `managingOrganization` and two Observations whose
+/// `performer` is a Practitioner; p2 has one Observation; one Organization is
+/// referenced by nothing. p1's `$everything` is 200, a searchset whose first
+/// `match` is p1, whose matches are p1 and its Observations, and whose
+/// `include` entries are the Practitioner and the referenced Organization;
+/// p2, p2's Observation and the other Organization are absent; `total` is the
+/// number of matches; and `?_count=1`, walked through each `next` link, has
+/// at most one match on each page, so the three matches take at least three
+/// pages, and gives the same matches and includes, each once. An unknown
+/// Patient is 404.
+///
+/// The spec: "The response is a bundle of type "searchset"", "At a minimum,
+/// the patient resource(s) itself is returned, along with any other resources
+/// that the server has that are related to the patient(s), and that are
+/// available for the given user", and "The server SHOULD return at least all
+/// resources that it has that are in the patient compartment for the
+/// identified patient(s), and any resource referenced from those, including
+/// binaries and attachments"
+/// (https://hl7.org/fhir/R4/patient-operation-everything.html, the same in
+/// R4B and R5), and "Paging through the results is done the same as for
+/// Searching, using the _count parameter, and Bundle links". That page says
+/// nothing of `Bundle.total`: its row follows upstream's handler, which
+/// gives the exact match count on an unpaged answer.
+async fn everything_through_rest(rest: &Rest<'_>, suffix: &str) {
+    let hfs = rest.hfs;
+    let metadata = rest.get("metadata").await;
+    let listed = metadata.body["rest"][0]["resource"]
+        .as_array()
+        .and_then(|types| types.iter().find(|t| t["type"] == "Patient"))
+        .and_then(|patient| patient["operation"].as_array())
+        .is_some_and(|operations| operations.iter().any(|o| o["name"] == "everything"));
+    spec("PE-1:everything-listed", true, listed, hfs);
+
+    let (p1, p2) = (format!("pe-a-{suffix}"), format!("pe-b-{suffix}"));
+    let (org, other_org, dr) = (
+        format!("pe-org-{suffix}"),
+        format!("pe-org-x-{suffix}"),
+        format!("pe-dr-{suffix}"),
+    );
+    let observation = |id: &str, patient: &str| {
+        json!({"resourceType": "Observation", "id": id, "status": "final",
+            "code": {"text": "everything"},
+            "subject": {"reference": format!("Patient/{patient}")},
+            "performer": [{"reference": format!("Practitioner/{dr}")}]})
+    };
+    let seeds = [
+        json!({"resourceType": "Organization", "id": org, "name": "Everything"}),
+        json!({"resourceType": "Organization", "id": other_org, "name": "Nobody's"}),
+        json!({"resourceType": "Practitioner", "id": dr, "name": [{"family": "Who"}]}),
+        json!({"resourceType": "Patient", "id": p1,
+            "managingOrganization": {"reference": format!("Organization/{org}")}}),
+        json!({"resourceType": "Patient", "id": p2}),
+        observation(&format!("{p1}-o1"), &p1),
+        observation(&format!("{p1}-o2"), &p1),
+        observation(&format!("{p2}-o1"), &p2),
+    ];
+    let mut not_written = Vec::new();
+    for seed in &seeds {
+        let path = format!("{}/{}", text(&seed["resourceType"]), text(&seed["id"]));
+        let answer = rest.put(&path, seed, &[]).await;
+        if answer.code() != 201 {
+            not_written.push(format!("{path}: {}", answer.code()));
+        }
+    }
+    spec("PE-1:seed", "[]", format!("{not_written:?}"), hfs);
+
+    let path = format!("Patient/{p1}/$everything");
+    let everything = rest.get(&path).await;
+    spec("PE-1:everything", 200, everything.code(), hfs);
+    spec(
+        "PE-1:everything-searchset",
+        "Bundle searchset",
+        searchset(&everything),
+        hfs,
+    );
+    let matches = entries_in_mode(&everything.body, "match");
+    spec(
+        "PE-1:everything-patient-first",
+        format!("Patient/{p1}"),
+        matches.first().map_or("-", String::as_str),
+        hfs,
+    );
+    let sorted = |mut list: Vec<String>| {
+        list.sort_unstable();
+        list.join(",")
+    };
+    let expected_matches = sorted(vec![
+        format!("Observation/{p1}-o1"),
+        format!("Observation/{p1}-o2"),
+        format!("Patient/{p1}"),
+    ]);
+    spec(
+        "PE-1:everything-matches",
+        &expected_matches,
+        sorted(matches.clone()),
+        hfs,
+    );
+    let includes = entries_in_mode(&everything.body, "include");
+    let expected_includes = sorted(vec![
+        format!("Organization/{org}"),
+        format!("Practitioner/{dr}"),
+    ]);
+    spec(
+        "PE-1:everything-includes",
+        &expected_includes,
+        sorted(includes.clone()),
+        hfs,
+    );
+    let strangers: Vec<&String> = matches
+        .iter()
+        .chain(&includes)
+        .filter(|entry| entry.contains(&p2) || entry.ends_with(&other_org))
+        .collect();
+    spec(
+        "PE-1:everything-no-other-patient-or-unreferenced",
+        "[]",
+        format!("{strangers:?}"),
+        hfs,
+    );
+    spec(
+        "PE-1:everything-total",
+        matches.len(),
+        text(&everything.body["total"]),
+        hfs,
+    );
+
+    // `?_count=1`, walked through each `next` link: at most one match on each
+    // page, so the three matches take at least three pages, and together the
+    // pages give the same matches and includes, each match once.
+    let mut url = rest.url(&format!("{path}?_count=1"));
+    let (mut paged_matches, mut paged_includes, mut pages) = (Vec::new(), Vec::new(), 0);
+    let mut over_count: Vec<String> = Vec::new();
+    loop {
+        let page = rest.get_url(&url).await;
+        pages += 1;
+        if page.code() != 200 || pages > 20 {
+            paged_matches.push(format!("page {pages}: {}", page.code()));
+            break;
+        }
+        let on_page = entries_in_mode(&page.body, "match");
+        if on_page.len() > 1 {
+            over_count.push(format!("page {pages}: {} matches", on_page.len()));
+        }
+        paged_matches.extend(on_page);
+        paged_includes.extend(entries_in_mode(&page.body, "include"));
+        match next_link(&page.body) {
+            Some(next) => url = next,
+            None => break,
+        }
+    }
+    println!("everything-paged: {pages} pages at _count=1");
+    spec(
+        "PE-1:everything-paged-one-match-per-page",
+        "[]",
+        format!("{over_count:?}"),
+        hfs,
+    );
+    spec(
+        "PE-1:everything-paged-at-least-3-pages",
+        true,
+        pages >= 3,
+        hfs,
+    );
+    spec(
+        "PE-1:everything-paged-matches",
+        &expected_matches,
+        sorted(paged_matches),
+        hfs,
+    );
+    paged_includes.sort_unstable();
+    paged_includes.dedup();
+    spec(
+        "PE-1:everything-paged-includes",
+        &expected_includes,
+        paged_includes.join(","),
+        hfs,
+    );
+
+    let unknown = rest
+        .get(&format!("Patient/pe-none-{suffix}/$everything"))
+        .await;
+    spec("PE-1:everything-unknown-patient", 404, unknown.code(), hfs);
+}
+
+/// The `Type/id` of each entry of `bundle` whose `search.mode` is `mode`, in
+/// bundle order.
+fn entries_in_mode(bundle: &Value, mode: &str) -> Vec<String> {
+    bundle["entry"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["search"]["mode"] == mode)
+        .map(|entry| {
+            format!(
+                "{}/{}",
+                text(&entry["resource"]["resourceType"]),
+                text(&entry["resource"]["id"])
+            )
+        })
+        .collect()
+}
+
+/// A bundle's `next` link, if it has one.
+fn next_link(bundle: &Value) -> Option<String> {
+    bundle["link"]
+        .as_array()?
+        .iter()
+        .find(|link| link["relation"] == "next")?["url"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The fewest searches [`listed_searches_through_rest`] must have run, so a
+/// statement that lists far fewer parameters than Cassandra serves fails
+/// rather than passing on what little it lists.
+const LISTED_SEARCHES_AT_LEAST: usize = 1000;
+
+/// How many listed searches run at once, as upstream's
+/// `crates/rest/tests/metadata_search_params_served.rs` sends them.
+const LISTED_SEARCHES_AT_ONCE: usize = 8;
+
+/// Every `searchParam` `/metadata` lists is one `search()` serves: each
+/// listed `(type, name)` is searched once, as `GET [type]?[name]=2020&_count=1`,
+/// and must answer 200. This is upstream's
+/// `crates/rest/tests/metadata_search_params_served.rs` check (HeliosSoftware/hfs#2775),
+/// which has no Cassandra case, run through this `hfs`: `serves_search_param`
+/// is compared with what the search modules answer, not with `validate`
+/// alone, so a listed parameter that a module answers 400 or 501 fails here.
+/// `2020` parses as every type Cassandra lists: a code, a year and a relative
+/// URI; `_list=2020` and `_in=2020` name a List that does not exist. Each
+/// search sends `Prefer: handling=strict`, which upstream's check does not:
+/// leniently, REST drops a parameter it does not know and answers 200
+/// (`unknown_search_params`, `crates/rest/src/handlers/search.rs`), so a
+/// listed name REST does not recognise would pass; strictly it is a 400 here.
+/// The strict and lenient answers agree for every listed parameter on R4 to
+/// R6, `_list` and R5's `_in` included, since REST resolves both. The
+/// statement "SHALL" say what the server supports
+/// (https://hl7.org/fhir/R4/http.html, the same in R4B and R5), and a client
+/// is to consult it before relying on a parameter
+/// (https://hl7.org/fhir/R4/search.html#errors).
+///
+/// One row's `got` is the sorted list of searches that did not answer 200,
+/// expected `[]`, so the row count stays fixed on every FHIR version; another
+/// checks that more than [`LISTED_SEARCHES_AT_LEAST`] searches ran. The count
+/// and the wall time are printed as a `listed-searches:` line.
+async fn listed_searches_through_rest(rest: &Rest<'_>) {
+    let hfs = rest.hfs;
+    let metadata = rest.get("metadata").await;
+    let searches: Vec<(String, String)> = metadata.body["rest"][0]["resource"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| {
+            let resource_type = text(&t["type"]);
+            t["searchParam"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |p| (resource_type.clone(), text(&p["name"])))
+        })
+        .collect();
+    let count = searches.len();
+    let started = Instant::now();
+    let permits = Arc::new(tokio::sync::Semaphore::new(LISTED_SEARCHES_AT_ONCE));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (resource_type, name) in searches {
+        let client = rest.client.clone();
+        let url = rest.url(&resource_type);
+        let permits = permits.clone();
+        tasks.spawn(async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .expect("the semaphore stays open");
+            let search = format!("{resource_type}?{name}=2020");
+            match client
+                .get(&url)
+                .header("Prefer", "handling=strict")
+                .query(&[(name.as_str(), "2020"), ("_count", "1")])
+                .send()
+                .await
+            {
+                Ok(response) if response.status() == StatusCode::OK => None,
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let body: Value = response.json().await.unwrap_or(Value::Null);
+                    let details = body["issue"][0]["details"]["text"]
+                        .as_str()
+                        .or_else(|| body["issue"][0]["diagnostics"].as_str())
+                        .unwrap_or("-")
+                        .chars()
+                        .take(120)
+                        .collect::<String>();
+                    Some(format!("{search}: {status} {details}"))
+                }
+                Err(error) => Some(format!("{search}: {error}")),
+            }
+        });
+    }
+    let mut refused = Vec::new();
+    while let Some(answer) = tasks.join_next().await {
+        if let Some(refusal) = answer.expect("a search task") {
+            refused.push(refusal);
+        }
+    }
+    refused.sort_unstable();
+    println!(
+        "listed-searches: {} searches, {} at a time, in {} ms",
+        count,
+        LISTED_SEARCHES_AT_ONCE,
+        started.elapsed().as_millis()
+    );
+    spec(
+        "CS-4:listed-searches-refused",
+        "[]",
+        format!("{refused:?}"),
+        hfs,
+    );
+    spec(
+        &format!("CS-4:listed-searches-more-than-{LISTED_SEARCHES_AT_LEAST}"),
+        true,
+        count > LISTED_SEARCHES_AT_LEAST,
+        hfs,
+    );
+}
+
 /// Whether `output` names `version` as a whole `fhir_version=` value, so
 /// that `R4` is not satisfied by `fhir_version=R4B`.
 fn reports_fhir_version(output: &str, version: &str) -> bool {
@@ -1489,6 +3780,19 @@ struct Hfs {
 
 impl Hfs {
     fn start(contact_point: &str, tenant: &str, seed: bool) -> Self {
+        Self::start_with(contact_point, tenant, seed, &[])
+    }
+
+    /// [`Hfs::start`], then each `(name, value)` of `extra` set on top, such
+    /// as the scope rows' [`auth_env`]. The caller's `HFS_*` are still
+    /// removed first. `extra`'s entries are set after the fixed variables, so
+    /// an entry may also replace one.
+    fn start_with(
+        contact_point: &str,
+        tenant: &str,
+        seed: bool,
+        extra: &[(&'static str, String)],
+    ) -> Self {
         let port = free_port();
         let base = format!("http://127.0.0.1:{port}");
         let mut command = Command::new(env!("CARGO_BIN_EXE_hfs"));
@@ -1515,6 +3819,7 @@ impl Hfs {
             // The tests' FHIR version, in the `R5` form the server's
             // `value_enum` parses; unset, hfs keeps its own default.
             .envs(test_fhir_version().map(|version| ("HFS_DEFAULT_FHIR_VERSION", version.as_str())))
+            .envs(extra.iter().map(|(name, value)| (*name, value.as_str())))
             .current_dir(repo_path(""))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

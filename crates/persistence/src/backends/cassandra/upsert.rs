@@ -20,7 +20,9 @@
 //!       - **a**, no row: C1 ([`CasPlan::create`]) with the request's
 //!         `fhir_version`, permission `Create`;
 //!       - **b**, a live row: C2 through [`CassandraBackend::update_attempt`]
-//!         (V3 from R1, `w(N)` included, D5), permission `Update`;
+//!         (V3 from R1, `w(N)` included, D5), permission `Update`; the body
+//!         keeps the tags and security labels of this turn's R1 (#2562), so
+//!         a later turn merges with the row it read, not an earlier one;
 //!       - **c**, a delete marker (`deleted_at > 0`, G39): C4
 //!         ([`CasPlan::revive`]), which writes `deleted_at = 0` and keeps R1's
 //!         `fhir_version` (G13), with V3 the marker (G40), permission
@@ -49,6 +51,7 @@ use serde_json::Value as Json;
 use super::backend::CassandraBackend;
 use super::errors::BACKEND_NAME;
 use super::read::ResourceRow;
+use super::update::UpdateMeta;
 use super::write::{
     Applied, CasKind, CasMiss, CasOutcome, CasPlan, RowKey, UPSERT_MISS_RETRIES, check_id,
     normalized_body,
@@ -192,7 +195,8 @@ impl CassandraBackend {
                 let body = resource.clone();
                 let (outcome, expected) = match (branch, &row) {
                     (Branch::Update, Some(row)) => (
-                        self.update_attempt(&mut request, row, body).await?,
+                        self.update_attempt(&mut request, row, body, UpdateMeta::Merge)
+                            .await?,
                         row.version_id,
                     ),
                     (Branch::Revive, Some(row)) => {
@@ -1327,6 +1331,87 @@ mod node_tests {
             [1, 2, 3],
             "the body is written once"
         );
+    }
+
+    /// `patient(family)` with `meta.tag` holding a tag per code.
+    fn tagged(family: &str, codes: &[&str]) -> Json {
+        let mut body = patient(family);
+        body["meta"] = serde_json::json!({
+            "tag": codes
+                .iter()
+                .map(|code| serde_json::json!({"system": "urn:test:tags", "code": code}))
+                .collect::<Vec<_>>()
+        });
+        body
+    }
+
+    fn tag_codes(stored: &StoredResource) -> Vec<&str> {
+        stored.content()["meta"]["tag"]
+            .as_array()
+            .map(|tags| tags.iter().filter_map(|t| t["code"].as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The tag merge (#2562) is made against the row each turn read, the one
+    /// its CAS is conditioned on. Another writer adds `t2` between turn 0's
+    /// R1 and its CAS, so turn 0 misses and turn 1 reads version 2: the
+    /// stored version 3 keeps `t1` and `t2` and adds ours. A merge with turn
+    /// 0's row, or none, loses `t2`. In the second case turn 1's attempt
+    /// also applies late, behind a timeout (an unknown outcome), and its
+    /// re-run finds it: the plan the re-run shares holds the same merge.
+    #[tokio::test]
+    async fn merge_follows_the_row_each_turn_read() {
+        let backend = backend_or_skip!();
+
+        for late in [false, true] {
+            let tenant = tenant_context("merge-turns");
+            put(&backend, &tenant, tagged("Smith", &["t1"]))
+                .await
+                .unwrap();
+            let (b, t) = (&backend, &tenant);
+            let step = move |turn: usize| -> BoxFuture<'_, ()> {
+                async move {
+                    match turn {
+                        0 => {
+                            let current = b.read(t, "Patient", "p").await.unwrap().unwrap();
+                            let theirs = b
+                                .update(t, &current, tagged("Theirs", &["t2"]))
+                                .await
+                                .unwrap();
+                            assert_eq!(tag_codes(&theirs), ["t1", "t2"], "their update");
+                        }
+                        1 if late => b.session.inject_fault(
+                            StatementKind::Cas,
+                            C2,
+                            Fault::ApplyLate {
+                                before: StatementKind::Cas,
+                                write_type: TimeoutWriteType::Cas,
+                            },
+                        ),
+                        1 => {}
+                        _ => panic!("a third turn"),
+                    }
+                }
+                .boxed()
+            };
+            let before = backend.cas_stats();
+            let (stored, created) = put_with(&backend, &tenant, tagged("Mine", &["mine"]), &step)
+                .await
+                .unwrap();
+            let stats = backend.cas_stats().since(&before);
+            eprintln!("[cas case=upsert-merge-turns late={late} {stats}]");
+            assert_eq!((stored.version_id(), created), ("3", false));
+            assert_eq!(stats.applied_late, u64::from(late));
+            assert_eq!(family(&stored), "Mine");
+            assert_eq!(tag_codes(&stored), ["t1", "t2", "mine"], "late={late}");
+            let read = backend
+                .read(&tenant, "Patient", "p")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(tag_codes(&read), ["t1", "t2", "mine"], "late={late}: read");
+            assert_eq!(numbers(&version_rows(&backend, &tenant).await), [1, 2, 3]);
+        }
     }
 
     fn search_parameter(url: &str, status: &str, expression: &str) -> Json {

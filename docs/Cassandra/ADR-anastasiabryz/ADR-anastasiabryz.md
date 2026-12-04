@@ -42,4 +42,22 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 
 | ADR | Date | Title | Status |
 | --- | --- | --- | --- |
-| | | | |
+| [0001](2026-11-26/0001-search-module-interface.md) | 2026-11-26 | The Cassandra search modules implement one `ParamPlan` trait; the framework plans, intersects and counts, and only `paging.rs` touches cursors | accepted |
+| [0002](2026-11-26/0002-candidate-cap-value-and-setting.md) | 2026-11-26 | The candidate cap is `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES`, default 100,000 distinct R1 reads per page or count | accepted; Consequences narrowed by ADR-aacruzgon-0108 |
+| [0003](2026-11-26/0003-declare-date-and-cursor-with-basic-search.md) | 2026-11-26 | `DateSearch` and `CursorPagination` are declared in Step 6's last commit, with `BasicSearch`, not at 6b and 6d | accepted |
+| [0004](2026-11-27/0004-cursor-decode-accepts-only-minted-cursors.md) | 2026-11-27 | `paging::decode` accepts only the positions `mint` writes: forward, with a `null` bucket slot and the instant written exactly as `mint` writes it | accepted |
+| [0005](2026-11-27/0005-reads-in-flight-per-search.md) | 2026-11-27 | A search keeps up to 32 reads in flight, for its R1 reads and for its AND checks, fed from one stream across batches and slices; amends 0002 | accepted |
+| [0006](2026-11-28/0006-cursor-is-a-keyset-not-the-paging-state.md) | 2026-11-28 | A search cursor is a keyset, the last resource's order key and id, never the driver's paging state | accepted |
+| [0007](2026-11-28/0007-readctx-batch-size-and-undecodable-rows.md) | 2026-11-28 | `ReadCtx` gives every plan one batch size and a place for undecodable index rows; a date plan beside another parameter is a residual only | accepted |
+| [0008](2026-11-28/0008-paging-run-is-a-dispatch-only-ci-job.md) | 2026-11-28 | The 100,000-resource paging run is a report-only CI job started by hand, not a step of a required check; corrects 0001's test count | accepted; partly superseded by ADR-anastasiabryz-0012 |
+| [0009](2026-11-28/0009-lenient-handling-follows-todays-rest.md) | 2026-11-28 | Under `Prefer: handling=lenient`, Cassandra search still refuses a parameter type it doesn't serve, as today's REST does, until HeliosSoftware/hfs#2594 | accepted; Consequences narrowed by ADR-aacruzgon-0106 |
+| [0010](2026-11-28/0010-schema-sign-off.md) | 2026-11-28 | Sign-off on `schema.cql` as merged at `67f9e0532` | accepted |
+| [0011](2026-11-28/0011-contained-refused-in-the-backend.md) | 2026-11-28 | The Cassandra backend refuses `_contained=true` and `both` with REST's 501, and doesn't refuse `_containedType` alone | accepted |
+| [0012](2026-11-28/0012-paging-job-is-our-own-workflow-file.md) | 2026-11-28 | I write the 100,000-resource paging job myself, as a new workflow file for Sam to review; partly supersedes 0008 | accepted |
+| [0013](2026-11-29/0013-token-value-split-per-hl7-escaping.md) | 2026-11-29 | A token value is split on its first unescaped `\|`, and `\\|` and `\$` are unescaped, per HL7 escaping | accepted |
+| [0014](2026-11-29/0014-mixed-token-list-ranks-as-its-weakest-form.md) | 2026-11-29 | A token comma list that mixes forms ranks as its weakest form, and reads each partition once | accepted |
+| [0015](2026-11-29/0015-repair-deadline-from-search-start.md) | 2026-11-29 | A search's repair phase ends `request_timeout_ms` after the search began, through `RepairContext::run_by`; the candidate cap reads `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` | accepted |
+| [0016](2026-11-29/0016-id-and-last-updated-gated-by-our-node-tests.md) | 2026-11-29 | Step 6's gate for `_id` and `_lastUpdated` is #143's node tests, not `meta_params_suite`; the suite moves to 6a and 6c | accepted |
+| [0017](2026-11-29/0017-full-token-batch-finishes-its-last-resource.md) | 2026-11-29 | A full batch on `token_code_index` or `token_system_index` finishes its last resource before the read resumes past it | accepted |
+| [0018](2026-11-30/0018-searchset-links-no-last-or-previous.md) | 2026-11-30 | Cassandra's searchset bundles carry `self`, `next` and the shared builder's `first`, and never `last` or `previous` | accepted |
+| [0019](2026-11-30/0019-serves-search-param-refuses-by-name.md) | 2026-11-30 | `serves_search_param` also leaves out `_text`, `_content` and `_filter` by name, as `validate` refuses them | accepted |

@@ -810,7 +810,9 @@ impl CasKind {
 pub(crate) struct PreviousVersion {
     /// `N`, the version the CAS is conditioned on.
     pub(crate) version_id: i32,
-    /// `N`'s content; `None` for a delete marker.
+    /// `N`'s content, the `resources` row's `data`. A delete marker's row
+    /// still holds the deleted version's body there (G29); a marker's V3
+    /// leaves it out ([`version_row`]).
     pub(crate) data: Option<Arc<str>>,
     /// `lu(N)`.
     pub(crate) last_updated: DateTime<Utc>,
@@ -1787,15 +1789,41 @@ impl CasRequest<'_> {
         self.after_unknown(PreviousVersion::from_row(row))
     }
 
+    /// `N`'s stored content, parsed: what `update_attempt` merges the
+    /// labels from (#2562). `None` only when the row has no `data`; a delete
+    /// marker's `resources` row still holds the deleted version's body (G29),
+    /// but no caller passes a marker: `update_attempt` runs only on a live
+    /// row. A body that does not parse is a server fault, answered through
+    /// [`after_unknown`](Self::after_unknown) as
+    /// [`previous_version`](Self::previous_version) is.
+    pub(crate) fn previous_content(
+        &self,
+        previous: &PreviousVersion,
+    ) -> StorageResult<Option<Json>> {
+        self.after_unknown(
+            previous
+                .data
+                .as_deref()
+                .map(|data| {
+                    serde_json::from_str(data).map_err(|error| {
+                        internal(format!("{}: stored JSON: {error}", self.operation))
+                    })
+                })
+                .transpose(),
+        )
+    }
+
     /// The result of a step the backend runs itself between its turns:
     /// decoding a later turn's R1 row ([`pre_read_row`](Self::pre_read_row))
     /// and that row into the next plan
-    /// ([`previous_version`](Self::previous_version)). Unchanged until an
-    /// attempt's outcome was unknown; from then on a backend error answers
-    /// as R2's does (ADR-aacruzgon-0067). The 503 then replaces the error's
-    /// message, and nothing else has logged it, so it is logged here, once
-    /// (#84). A statement's driver error never comes here: this is private,
-    /// and its only callers are those two, whose errors the backend built;
+    /// ([`previous_version`](Self::previous_version), and the content an
+    /// update merges from, [`previous_content`](Self::previous_content)).
+    /// Unchanged until an attempt's outcome was unknown; from then on a
+    /// backend error answers as R2's does (ADR-aacruzgon-0067). The 503 then
+    /// replaces the error's message, and nothing else has logged it, so it is
+    /// logged here, once (#84). A statement's driver error never comes here:
+    /// this is private, and its only callers are those three, whose errors
+    /// the backend built;
     /// [`statement_error`](Self::statement_error) maps a statement's error,
     /// and [`map_driver_error`] has logged it. Its other errors (a
     /// permission, a validation) are the request's own, so they are kept.
@@ -3855,6 +3883,13 @@ mod tests {
         }
     }
 
+    /// ADR-aacruzgon-0053's value. The boundary test below computes its sizes from the
+    /// constant, so it moves with a changed constant and cannot catch one.
+    #[test]
+    fn max_cas_payload_bytes_is_8_mib() {
+        assert_eq!(MAX_CAS_PAYLOAD_BYTES, 8 * 1024 * 1024);
+    }
+
     /// D14: what a CAS carries is bounded before anything is written.
     #[test]
     fn what_a_cas_carries_is_bounded_at_8_mib() {
@@ -4255,6 +4290,41 @@ mod tests {
             statements[0].values()[8],
             Value::from(ts),
             "USING TIMESTAMP"
+        );
+    }
+
+    /// Roadmap 5.1: every index statement of an update, insert or delete, carries
+    /// a fixed `USING TIMESTAMP`, and it is `ts(N+1)`, the new version's
+    /// `write_ts_of(last_updated)` (the module doc, step 5; the same `ts` the
+    /// write path passes `write_index_delta`). A delete is not at the old row's
+    /// timestamp: it is at the new version's, so it wins over the old insert.
+    #[test]
+    fn every_index_statement_of_an_update_carries_the_new_versions_write_ts() {
+        let lu1 = at("2026-11-16T10:00:00.000Z");
+        let lu2 = at("2026-11-16T10:00:00.007Z");
+        let ts = write_ts_of(lu2);
+        assert_ne!(ts, write_ts_of(lu1));
+        let old = [IndexKey::ResourcesByType, gender("male"), gender("other")];
+        let new = [IndexKey::ResourcesByType, gender("female"), gender("other")];
+        let previous: Vec<IndexRow<'_>> = old.iter().map(|k| (k, lu1)).collect();
+        let delta = index_delta(&previous, version_keys(&new, lu2));
+        let packed = index_batches(&key(), &delta, ts);
+        let statements: Vec<&IndexStatement> = packed.batches.iter().flatten().collect();
+        let (mut inserts, mut deletes) = (0, 0);
+        for statement in statements {
+            let (cql, values) = (statement.cql(), statement.values());
+            assert!(cql.contains("USING TIMESTAMP ?"), "{cql}");
+            if cql.starts_with("INSERT") {
+                inserts += 1;
+                assert_eq!(values.last(), Some(&Value::from(ts)), "{cql}");
+            } else {
+                deletes += 1;
+                assert_eq!(values.first(), Some(&Value::from(ts)), "{cql}");
+            }
+        }
+        assert!(
+            inserts >= 3 && deletes >= 2,
+            "{inserts} inserts, {deletes} deletes"
         );
     }
 

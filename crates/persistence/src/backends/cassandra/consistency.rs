@@ -13,7 +13,7 @@
 //! in response; the check itself never writes.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -314,6 +314,7 @@ impl IndexScan {
             failed: None,
             taken_at: Utc::now().timestamp_millis() * 1000,
         };
+        let only: Option<HashSet<(&str, &str)>> = only.map(|only| only.iter().copied().collect());
         for (table, cql) in SCANS {
             let seen = Cell::new(0usize);
             let accepts = &scan.keep;
@@ -333,14 +334,12 @@ impl IndexScan {
                         };
                         // An unreadable id is kept too.
                         tenant_kept
-                            && only.is_none_or(|only| {
+                            && only.as_ref().is_none_or(|only| {
                                 match (
                                     column::<String>(row, "resource_type"),
                                     column::<String>(row, "id"),
                                 ) {
-                                    (Ok(t), Ok(i)) => {
-                                        only.iter().any(|(ot, oi)| *ot == t && *oi == i)
-                                    }
+                                    (Ok(t), Ok(i)) => only.contains(&(t.as_str(), i.as_str())),
                                     _ => true,
                                 }
                             })
@@ -718,6 +717,15 @@ struct VersionRow {
     blob: Option<Vec<u8>>,
 }
 
+/// `versions` by `version_id`. The first of a repeated `version_id` wins, as a scan from the front would.
+fn versions_by_id(versions: &[VersionRow]) -> HashMap<i32, &VersionRow> {
+    let mut by_id = HashMap::with_capacity(versions.len());
+    for version in versions {
+        by_id.entry(version.version_id).or_insert(version);
+    }
+    by_id
+}
+
 fn decode_version_row(row: &Row) -> Result<VersionRow, String> {
     let data: Option<String> = row
         .get_by_name("data")
@@ -997,16 +1005,25 @@ async fn run(
         .iter()
         .map(|s| (s.resource_type.as_str(), s.id.as_str()))
         .collect();
+    let absent_ids: HashSet<(&str, &str)> = absent
+        .iter()
+        .map(|(t, i)| (t.as_str(), i.as_str()))
+        .collect();
+    let skipped_ids: HashSet<(&str, &str)> = skipped
+        .iter()
+        .map(|(t, i)| (t.as_str(), i.as_str()))
+        .collect();
     let known = |t: &str, i: &str| {
-        let pair = (t.to_string(), i.to_string());
-        absent.contains(&pair) || skipped.contains(&pair) || subject_ids.contains(&(t, i))
+        absent_ids.contains(&(t, i))
+            || skipped_ids.contains(&(t, i))
+            || subject_ids.contains(&(t, i))
     };
     let mut strays: Vec<&ScannedRow> = Vec::new();
     for (&(t, i), rows) in &by_resource {
-        if skipped.contains(&(t.to_string(), i.to_string())) {
+        if skipped_ids.contains(&(t, i)) {
             continue;
         }
-        if absent.contains(&(t.to_string(), i.to_string())) {
+        if absent_ids.contains(&(t, i)) {
             // Rule 2: no `resources` row, so no row anywhere.
             report.rows_checked += rows.len();
             strays.extend(rows);
@@ -1128,6 +1145,7 @@ fn check_subject(
             .map(|key| key.row_at(subject.row.last_updated))
             .collect();
         let mut found: BTreeSet<RowId<'_>> = BTreeSet::new();
+        let by_version = versions_by_id(&subject.versions);
         for row in rows {
             let row_id = row.row_id();
             if expected.contains(&row_id) {
@@ -1144,10 +1162,7 @@ fn check_subject(
                 });
             }
             // Rule 6.
-            let tagged = subject
-                .versions
-                .iter()
-                .find(|v| v.version_id == row.version_id);
+            let tagged = by_version.get(&row.version_id).copied();
             let version_ts = tagged.and_then(|v| v.write_ts);
             // When neither `write_ts` is set, the writer's own derivation from
             // `last_updated` (`write_ts_of`); with no `last_updated` either,
@@ -1494,6 +1509,23 @@ mod tests {
     use crate::backends::cassandra::session::Fault;
     use crate::backends::cassandra::test_support::test_fhir_version;
     use crate::core::ResourceStorage;
+
+    #[test]
+    fn versions_by_id_keeps_the_first_of_a_repeated_version() {
+        let version = |version_id, write_ts| VersionRow {
+            version_id,
+            data: None,
+            marker: false,
+            write_ts: Some(write_ts),
+            last_updated: None,
+            blob: None,
+        };
+        let versions = [version(1, 10), version(2, 20), version(1, 30)];
+        let by_id = versions_by_id(&versions);
+        assert_eq!(by_id.len(), 2);
+        assert_eq!(by_id[&1].write_ts, Some(10));
+        assert_eq!(by_id[&2].write_ts, Some(20));
+    }
 
     /// RI1: a failed scan names the row.
     #[test]
@@ -2842,6 +2874,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An id listed in `Scope::Resources` that has no `resources` row but
+    /// does have an index row counts as absent, not skipped, and its row is
+    /// reported as a stray (rule 2) and counted in `rows_checked`. The
+    /// negative case lists the seeded `Patient/p`, live and clean in the
+    /// same tenant, which is not absent and has no defect. The second
+    /// positive checks the same tenant in `Scope::Tenant`, where the row
+    /// reaches the same defect through the unknown-id branch instead. The
+    /// tenant is `test-planted-`, so the post-suite check skips the planted
+    /// row.
+    #[tokio::test]
+    async fn an_absent_listed_id_with_rows_is_reported_as_a_stray() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let t = tenant_id("planted-consistency-absent-stray");
+        let (_, lu1, ts1, _) = seeded(&backend, &t).await;
+        plant_x1(&backend, &t, lu1, "ghost", 1, ts1).await;
+        let report = index_consistency(
+            &backend,
+            &t,
+            Scope::Resources(&[("Patient", "ghost")]),
+            ScanMode::Full,
+            Registry::Fixed,
+        )
+        .await;
+        assert_eq!(report.absent, 1, "{report}");
+        // The one row planted for `ghost`.
+        assert_eq!(report.rows_checked, 1, "{report}");
+        assert_eq!(report.kinds(), vec!["stray_row"], "{report}");
+        let clean = index_consistency(
+            &backend,
+            &t,
+            Scope::Resources(&[("Patient", "p")]),
+            ScanMode::Full,
+            Registry::Fixed,
+        )
+        .await;
+        assert_eq!(
+            (clean.live, clean.absent, clean.kinds()),
+            (1, 0, Vec::<&str>::new()),
+            "{clean}"
+        );
+        let whole = check(&backend, &t).await;
+        assert_eq!(whole.kinds(), vec!["stray_row"], "{whole}");
+    }
+
+    /// Rule 6 compares a row's write time with the `write_ts` of the version
+    /// its tag names, not only the current version's: a type row tagged with
+    /// version 1 of a resource now at version 2, written at the wrong time,
+    /// is reported as `wrong_write_time` against version 1's `write_ts`.
+    /// The tenant is `test-planted-`, so the post-suite check skips it.
+    #[tokio::test]
+    async fn an_older_tagged_row_at_the_wrong_write_time_is_reported() {
+        let Some(backend) = backend().await else {
+            eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
+            return;
+        };
+        let t = tenant_id("planted-consistency-old-tag-write-time");
+        let (stored, lu1, ts1, _) = seeded(&backend, &t).await;
+        backend
+            .update(&context(&t), &stored, changed())
+            .await
+            .expect("update p");
+        let ts2 = backend
+            .read_resource_row(&t, "Patient", "p")
+            .await
+            .unwrap()
+            .unwrap()
+            .write_ts
+            .expect("write_ts");
+        assert!(ts2 > ts1);
+        // Version 1's type row, deleted by the update at `ts2`, planted back
+        // with tag 1 above that tombstone, so it is written at `ts2 + 5`, not
+        // at version 1's `ts1`.
+        plant_x1(&backend, &t, lu1, "p", 1, ts2 + 5).await;
+        let report = check(&backend, &t).await;
+        assert_eq!(
+            report.kinds(),
+            vec!["stray_row", "wrong_write_time"],
+            "{report}"
+        );
+        let wrong = report
+            .defects
+            .iter()
+            .find_map(|defect| match defect {
+                Defect::WrongWriteTime { row, expected } => Some((row, *expected)),
+                _ => None,
+            })
+            .expect("a wrong_write_time defect");
+        assert_eq!(
+            (wrong.0.version_id, wrong.0.written, wrong.1),
+            (1, ts2 + 5, ts1)
+        );
     }
 
     /// A `Full` scan scoped to some ids drops the other ids' rows before

@@ -56,6 +56,68 @@ mod backend_skeleton;
 #[path = "cassandra/create_read.rs"]
 mod create_read;
 
+/// Step 6b parity fixtures. They run once the search dispatcher is available.
+#[path = "cassandra/search_date.rs"]
+mod search_date;
+
+/// 6d (#129): upstream's `tests/search/pagination_tests.rs` as an adapted
+/// copy, and its parity test.
+#[path = "cassandra/search_paging.rs"]
+mod search_paging;
+
+/// Step 6, section 5's `search_suite.rs` row: the in-scope tests of
+/// upstream's `date_tests.rs`, `token_tests.rs` and `meta_params_tests.rs`
+/// as adapted copies, and their parity test.
+#[path = "cassandra/search_basic.rs"]
+mod search_basic;
+
+/// Section 5's `fhir_version_filter_suite.rs` row: the suite without its
+/// offset and `_contained` sections and its backward cursor walk, which
+/// needs the `R4` and `R5` features (the FHIR versions job), and its parity
+/// test, which runs in every build.
+#[path = "cassandra/search_fhir_version.rs"]
+mod search_fhir_version;
+
+/// Step 6 (#128): `total_mode_suite.rs`, the shared suite, and its wrapper
+/// in `search_suites.rs` (the exit criterion). The suite calls
+/// `FhirVersion::default()`, which needs R4.
+#[cfg(feature = "R4")]
+#[path = "search/total_mode_suite.rs"]
+mod total_mode_suite;
+
+#[path = "cassandra/search_suites.rs"]
+mod search_suites;
+
+/// Step 6 (#128): the token and URI cases of `empty_value_suite.rs` as a
+/// copy, with date cases of our own, and its parity test.
+#[path = "cassandra/search_empty_values.rs"]
+mod search_empty_values;
+
+/// Step 6, row 6.4 (#128): `large_id_set_suite.rs` up to its `:not` block,
+/// as a copy, and its parity test.
+#[path = "cassandra/search_large_id_set.rs"]
+mod search_large_id_set;
+
+/// Step 6 (#128): `coverage.md` section 5's rows C2, C7 and C11.
+#[path = "cassandra/search_coverage_rows.rs"]
+mod search_coverage_rows;
+
+/// 6a (#130): copies of `token_code_system_suite.rs`, `token_system_only_suite.rs`
+/// and the token half of `meta_params_suite.rs`, the roadmap's own token
+/// cases, and their parity test.
+#[path = "cassandra/search_token.rs"]
+mod search_token;
+
+/// 6c (#131): `coverage.md` section 4's URI rows, the URI half of
+/// `meta_params_suite.rs`, `_profile` as a `uri` on every version, and their
+/// parity test.
+#[path = "cassandra/search_uri.rs"]
+mod search_uri;
+
+/// Roadmap row 6.5: grouped tenant counts and live-resource discovery.
+#[path = "cassandra/tenant_discovery.rs"]
+mod tenant_discovery;
+
 /// Step 2: stored SearchParameters reloaded after a restart (item 2.2).
 #[path = "cassandra/stored_search_parameters.rs"]
 mod stored_search_parameters;
@@ -109,6 +171,12 @@ mod crud;
 /// test (row 4.1).
 #[path = "cassandra/versioning.rs"]
 mod versioning;
+
+/// Step 3: an update keeps the current version's tags and security labels,
+/// and `update_verbatim` removes them (HeliosSoftware/hfs#2562,
+/// ADR-aacruzgon-0115).
+#[path = "cassandra/update_meta.rs"]
+mod update_meta;
 
 /// Step 3: the backend-agnostic race suite for version-aware writes (#1404,
 /// #1405, #2111), the compare-and-swap contract (row 3.3). Wrappers in
@@ -700,7 +768,7 @@ mod step3_suites {
 
     use crate::cassandra_node::{self, CassandraNode, TEST_TENANT_PREFIX, URL_VAR};
     use crate::cassandra_testable::CassandraTestBackend;
-    use crate::versioned_write_race_suite::{PendingWrites, RacePolicy};
+    use crate::versioned_write_race_suite::{PendingWrites, RacePolicy, SettleRounds};
     use crate::{tenant_existence_suite, tenant_id_fidelity_suite, versioned_write_race_suite};
     use helios_persistence::tenant::TenantContext;
 
@@ -779,27 +847,159 @@ mod step3_suites {
         }
     }
 
-    /// The race checks' policy on this node: a 504 is an accepted outcome at
-    /// RF 2 or more, where a superseded `LOCAL_SERIAL` read answers it by
-    /// design (issue #77, ADR-aacruzgon-0072 decision 4), and fails the test
-    /// at RF 1, where it is always a bug (ADR-sara-lahourpour-0001). Prints
-    /// `[race policy case=race:<test> rf=<n> accept_504=<bool>]` beside the
-    /// `[cas …]` line, so a log shows which check ran.
-    pub(crate) async fn race_policy(node: &CassandraNode, test: &str) -> RacePolicy {
+    /// Settles each race round with one scoped sweep at grace 0
+    /// ([`cassandra_node::settle_race`], issue #89), on the race's own
+    /// backend, so `CasStats` counts only that race's attempts.
+    struct SweepEachRound {
+        backend: Arc<CassandraTestBackend>,
+        session: cassandra_node::TestSession,
+        test: String,
+        round: std::sync::Mutex<RoundStart>,
+    }
+
+    /// Taken before a round's first write, its seed included.
+    struct RoundStart {
+        since: chrono::DateTime<chrono::Utc>,
+        before: CasStats,
+    }
+
+    impl SweepEachRound {
+        async fn new(
+            node: &CassandraNode,
+            test: &str,
+            backend: &Arc<CassandraTestBackend>,
+        ) -> Self {
+            SweepEachRound {
+                backend: Arc::clone(backend),
+                session: node.session().await,
+                test: test.to_string(),
+                round: std::sync::Mutex::new(RoundStart {
+                    since: chrono::Utc::now(),
+                    before: backend.inner().cas_stats(),
+                }),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SettleRounds for SweepEachRound {
+        fn round_starts(&self) {
+            *self.round.lock().unwrap() = RoundStart {
+                since: chrono::Utc::now(),
+                before: self.backend.inner().cas_stats(),
+            };
+        }
+
+        async fn settle(
+            &self,
+            tenant: &TenantContext,
+            _id: &str,
+            round: usize,
+        ) -> Result<(), String> {
+            let (since, before) = {
+                let start = self.round.lock().unwrap();
+                (start.since, start.before)
+            };
+            cassandra_node::settle_race(
+                self.backend.inner(),
+                &self.session,
+                tenant,
+                since,
+                &before,
+                &format!("race:{} round={round}", self.test),
+            )
+            .await
+            .map(|_| ())
+        }
+    }
+
+    /// The race checks' policy on this node, without the sweep: a 504 is an
+    /// accepted outcome at RF 2 or more, where a superseded `LOCAL_SERIAL`
+    /// read answers it by design (issue #77, ADR-aacruzgon-0072 decision 4),
+    /// and fails the test at RF 1, where it is always a bug
+    /// (ADR-sara-lahourpour-0001). Returns the RF as well.
+    async fn policy_for_rf(node: &CassandraNode) -> (RacePolicy, u32) {
         let session = node.session().await;
         let rf = cassandra_node::replication_factor(&session)
             .await
             .unwrap_or_else(|error| panic!("replication factor: {error}"));
-        let policy = if cassandra_node::accepts_504_at(rf) {
-            RacePolicy::AcceptTimeouts(Arc::new(IntentProbe(session)))
+        if cassandra_node::accepts_504_at(rf) {
+            (
+                RacePolicy::accept_timeouts(Arc::new(IntentProbe(session))),
+                rf,
+            )
         } else {
-            RacePolicy::strict()
-        };
+            (RacePolicy::strict(), rf)
+        }
+    }
+
+    /// [`policy_for_rf`], with each round settled by one scoped sweep of
+    /// `backend`'s writes before its checks (issue #89, ADR-sara-lahourpour-0004).
+    /// Prints `[race policy case=race:<test> rf=<n> accept_504=<bool> sweep=true]`
+    /// beside the `[cas …]` line, so a log shows which check ran.
+    pub(crate) async fn race_policy(
+        node: &CassandraNode,
+        test: &str,
+        backend: &Arc<CassandraTestBackend>,
+    ) -> RacePolicy {
+        let (policy, rf) = policy_for_rf(node).await;
+        let policy = policy.settled_by(Arc::new(SweepEachRound::new(node, test, backend).await));
         eprintln!(
-            "[race policy case=race:{test} rf={rf} accept_504={}]",
-            policy.accepts_timeouts()
+            "[race policy case=race:{test} rf={rf} accept_504={} sweep={}]",
+            policy.accepts_timeouts(),
+            policy.settles_rounds()
         );
         policy
+    }
+
+    /// Leaves round `refused` unsettled, as a round that hit HFS's own
+    /// deadline or a dropped connection is, and settles the others.
+    struct LeaveOneRoundUnsettled {
+        sweep: SweepEachRound,
+        refused: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl SettleRounds for LeaveOneRoundUnsettled {
+        fn round_starts(&self) {
+            self.sweep.round_starts();
+        }
+
+        async fn settle(
+            &self,
+            tenant: &TenantContext,
+            id: &str,
+            round: usize,
+        ) -> Result<(), String> {
+            if round == self.refused {
+                return Err("left unsettled by the test".to_string());
+            }
+            self.sweep.settle(tenant, id, round).await
+        }
+    }
+
+    /// D1 of ADR-sara-lahourpour-0004: a round left unsettled is checked as
+    /// with no sweep, `count` is no longer checked after it, and the rounds
+    /// after it are settled as before. Such a round comes only from a
+    /// client-side deadline or a dropped connection, which no race here can
+    /// cause, so the hook refuses round 1 of 3 itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn cassandra_a_round_left_unsettled_is_checked_without_the_sweep() {
+        const TEST: &str = "cassandra_a_round_left_unsettled_is_checked_without_the_sweep";
+        let node = node_or_skip!("cassandra_a_round_left_unsettled_is_checked_without_the_sweep");
+        let backend = race_backend(node, "race-unsettled").await;
+        let (policy, _) = policy_for_rf(node).await;
+        let policy = policy.settled_by(Arc::new(LeaveOneRoundUnsettled {
+            sweep: SweepEachRound::new(node, TEST, &backend).await,
+            refused: 1,
+        }));
+        versioned_write_race_suite::concurrent_update_and_plain_delete_stay_consistent_with(
+            Arc::clone(&backend),
+            &unique_base("unset"),
+            3,
+            &policy,
+        )
+        .await;
     }
 
     /// A probe for [`only_a_504_is_an_unknown_outcome`], which never asks it:
@@ -822,6 +1022,34 @@ mod step3_suites {
         assert!(!cassandra_node::accepts_504_at(1), "RF 1 stays strict");
         assert!(cassandra_node::accepts_504_at(2));
         assert!(cassandra_node::accepts_504_at(3));
+    }
+
+    /// The precondition of each round's grace-0 sweep (issue #89,
+    /// ADR-aacruzgon-0081): an attempt that ended on HFS's own deadline or a
+    /// dropped connection blocks it; an unknown outcome the node answered
+    /// does not. The races reach the blocked case only when a request
+    /// outlasts HFS's deadline or a connection drops, so they cannot be
+    /// counted on to test it.
+    #[test]
+    fn only_a_client_side_unknown_blocks_the_grace_zero_sweep() {
+        let mut deadline = CasStats::default();
+        deadline.unknown_deadline = 1;
+        let mut connection = CasStats::default();
+        connection.unknown_connection = 1;
+        for (name, delta) in [("deadline", deadline), ("connection", connection)] {
+            assert!(
+                cassandra_node::grace_zero_is_safe(&delta).is_err(),
+                "an attempt ended on HFS's own {name}"
+            );
+        }
+        let mut node_answered = CasStats::default();
+        node_answered.unknown_write_timeout_cas = 1;
+        node_answered.unknown_read_timeout = 1;
+        node_answered.unknown_write_failure = 1;
+        node_answered.unknown_server_error = 1;
+        node_answered.undecidable = 1;
+        assert!(cassandra_node::grace_zero_is_safe(&node_answered).is_ok());
+        assert!(cassandra_node::grace_zero_is_safe(&CasStats::default()).is_ok());
     }
 
     /// `RacePolicy::is_unknown`: at RF 2 or more only a 504
@@ -869,7 +1097,7 @@ mod step3_suites {
             ),
         ];
 
-        let cluster = RacePolicy::AcceptTimeouts(Arc::new(NoPendingWrites));
+        let cluster = RacePolicy::accept_timeouts(Arc::new(NoPendingWrites));
         assert!(cluster.is_unknown(&timeout), "a 504 at RF 2 or more");
         for (name, error) in &not_unknown {
             assert!(
@@ -893,6 +1121,7 @@ mod step3_suites {
         let policy = race_policy(
             node,
             "cassandra_concurrent_updates_from_the_same_version_admit_one",
+            &backend,
         )
         .await;
         let before = backend.inner().cas_stats();
@@ -918,6 +1147,7 @@ mod step3_suites {
         let policy = race_policy(
             node,
             "cassandra_concurrent_update_and_versioned_delete_admit_one",
+            &backend,
         )
         .await;
         let before = backend.inner().cas_stats();
@@ -944,6 +1174,7 @@ mod step3_suites {
         let policy = race_policy(
             node,
             "cassandra_concurrent_update_and_plain_delete_stay_consistent",
+            &backend,
         )
         .await;
         let before = backend.inner().cas_stats();
@@ -971,6 +1202,7 @@ mod step3_suites {
         let policy = race_policy(
             node,
             "cassandra_concurrent_puts_onto_a_tombstone_all_succeed",
+            &backend,
         )
         .await;
         let before = backend.inner().cas_stats();
@@ -1051,11 +1283,10 @@ mod step3_suites {
         .await;
     }
 
-    /// #447, #1912: a child tenant's data is not its parent's. The suite's
-    /// discovery half compares `count_by_tenant` with the expected `false`
-    /// for the parent; Cassandra keeps that method's default, an empty list,
-    /// so that half holds trivially here and only `tenant_has_resources` (the
-    /// default, over `count`) is really tested.
+    /// #447, #1912: `tenant_has_resources` reports data for the child and
+    /// none for the parent. The suite also checks for zero parent resources
+    /// in Cassandra's grouped `count_by_tenant` result.
+    ///
     /// `tenant_has_resources_matches_discovery` is not run: it needs
     /// `register_tenant`, `deregister_tenant` and `purge_tenant_data`, which
     /// Cassandra refuses (the trait defaults, `tenant_registry_unsupported`;

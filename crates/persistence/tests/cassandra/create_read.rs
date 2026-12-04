@@ -213,8 +213,11 @@ async fn cassandra_duplicate_create_is_already_exists() {
 
 /// Eight creates of one id make one resource. At RF 2 or more a creator may be
 /// answered 504 (issue #77), the winner included; then the live body names
-/// the 504'd writer that landed, and `count` may still be 0 while that
-/// write's intent is pending (ADR-sara-lahourpour-0001).
+/// the 504'd writer that landed (ADR-sara-lahourpour-0001). Once every creator
+/// has returned, one scoped sweep at grace 0 finishes the pending write, and
+/// `count` is then exactly 1 with no intent left (issue #89). If an attempt
+/// ended on HFS's own deadline or a dropped connection, nothing is swept, and
+/// `count` may still be 0 while that write's intent is pending.
 #[tokio::test]
 async fn cassandra_concurrent_creates_of_one_id_make_exactly_one_resource() {
     let node = node_or_skip!("cassandra_concurrent_creates_of_one_id_make_exactly_one_resource");
@@ -224,10 +227,11 @@ async fn cassandra_concurrent_creates_of_one_id_make_exactly_one_resource() {
     let accept_504 = cassandra_node::accepts_504_at(rf);
     eprintln!(
         "[race policy case=race:cassandra_concurrent_creates_of_one_id_make_exactly_one_resource \
-         rf={rf} accept_504={accept_504}]"
+         rf={rf} accept_504={accept_504} sweep=true]"
     );
     let tenant = unique_tenant("race");
     let version = crate::cassandra_node::test_fhir_version();
+    let (since, before) = (Utc::now(), backend.cas_stats());
     let attempts = (0..8).map(|i| {
         let mut body = patient("race");
         body["gender"] = json!(if i % 2 == 0 { "male" } else { "female" });
@@ -235,6 +239,16 @@ async fn cassandra_concurrent_creates_of_one_id_make_exactly_one_resource() {
         backend.create(&tenant, "Patient", body, version)
     });
     let results = futures::future::join_all(attempts).await;
+    let settled = cassandra_node::settle_race(
+        &backend,
+        &session,
+        &tenant,
+        since,
+        &before,
+        "race:cassandra_concurrent_creates_of_one_id_make_exactly_one_resource",
+    )
+    .await
+    .is_ok();
     let created = results.iter().filter(|r| r.is_ok()).count();
     let refused = results
         .iter()
@@ -266,6 +280,15 @@ async fn cassandra_concurrent_creates_of_one_id_make_exactly_one_resource() {
         created == 1 || (created == 0 && !timed_out.is_empty()),
         "{results:?}"
     );
+    // The pending version before `count`: a sweep finishes a write's index
+    // before it drops the intent, so the write shows in one of the two.
+    let pending = if settled {
+        None
+    } else {
+        cassandra_node::pending_version(&session, &tenant, "Patient", "race")
+            .await
+            .unwrap()
+    };
     let count = backend.count(&tenant, Some("Patient")).await.unwrap();
     let Some(stored) = backend.read(&tenant, "Patient", "race").await.unwrap() else {
         assert_eq!(
@@ -286,13 +309,14 @@ async fn cassandra_concurrent_creates_of_one_id_make_exactly_one_resource() {
             "with no writer told it won, the body is a 504'd writer's: {family} after {results:?}"
         ),
     }
-    let pending = cassandra_node::pending_version(&session, &tenant, "Patient", "race")
-        .await
-        .unwrap();
-    assert!(
-        count == 1 || (count == 0 && pending == Some(1)),
-        "count {count} with pending version {pending:?}"
-    );
+    if settled {
+        assert_eq!(count, 1, "after the sweep, count is exact");
+    } else {
+        assert!(
+            count == 1 || (count == 0 && pending == Some(1)),
+            "count {count} with pending version {pending:?}"
+        );
+    }
 }
 
 #[tokio::test]

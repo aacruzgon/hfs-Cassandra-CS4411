@@ -68,7 +68,7 @@ then stayed healthy for 120 s each.
 | Direct memory | 512M, or 1G with the override | Half the heap. Otherwise `cassandra-env.sh` sizes it from the host's RAM. |
 | GC threads | 4 parallel, 4 concurrent | Otherwise `cassandra-env.sh` uses the host's core count, not the CPU limit |
 | Host port | `127.0.0.1:59042` (`CASSANDRA_HOST_PORT` overrides) | A process already listening on 9042 on the host would answer instead of the container without any error. See ADR-aacruzgon-0007. |
-| CI host ports | `CASSANDRA_HOST_PORT`, one base per job, all below Linux's ephemeral range (32768–60999): 29142 (the required Cassandra job), 29242 (coverage and FHIR versions), 29442 (`Cassandra flaky tests (report only)`), 29842 (`Cassandra mutants (report only)`), and the nightly three-node job's 29642 to 29644, unslotted. They were 59142, 59242, 59442, 59842 and 59642 to 59644 until ADR-aacruzgon-0086. A runner instance's slot `HFS_CI_SLOT` (from its `.env`; unset or 0 on `sam-7900x` and `acruzdebian`, 1 on `acruzdebian-2`) adds 10 × the slot to a single-node job's port: 29152, 29252, 29452 and 29852 on slot 1, up to 29232, 29332, 29532 and 29932 on slot 9, with `-s<slot>` after the job's Compose project | Rootless Docker publishes on the host itself, so no two of these may be the same in any slot, nor the developers' 59042, the three-node cluster file's default 59342 to 59344, or the benchmark harness's 59542 (PR #76). Below 32768, no client socket on the machine is ever given one of these ports, so none can sit on it in TIME-WAIT and refuse the node's bind (ADR-aacruzgon-0082, 0086). Pick a new job's base port below 32768, so that none of its ten slots reaches 32768 or any port above. |
+| CI host ports | `CASSANDRA_HOST_PORT`, one base per job, all below Linux's ephemeral range (32768–60999): 29142 (the required Cassandra job), 29242 (coverage and FHIR versions), 29442 (`Cassandra flaky tests (report only)`), 29842 (`Cassandra mutants (report only)`), 29742 (`Cassandra paging through 100,000 resources (report only)`, Compose project `hfs-cassandra-paging`, with its `hfs` on the port above the node's in every slot; ADR-anastasiabryz-0012), and the nightly three-node job's 29642 to 29644, unslotted. They were 59142, 59242, 59442, 59842 and 59642 to 59644 until ADR-aacruzgon-0086. A runner instance's slot `HFS_CI_SLOT` (from its `.env`; unset or 0 on `sam-7900x` and `acruzdebian`, 1 on `acruzdebian-2`) adds 10 × the slot to a single-node job's port: 29152, 29252, 29452, 29752 and 29852 on slot 1, up to 29232, 29332, 29532, 29832 and 29932 on slot 9, with `-s<slot>` after the job's Compose project | Rootless Docker publishes on the host itself, so no two of these may be the same in any slot, nor the developers' 59042, the three-node cluster file's default 59342 to 59344, or the benchmark harness's 59542 (PR #76). Below 32768, no client socket on the machine is ever given one of these ports, so none can sit on it in TIME-WAIT and refuse the node's bind (ADR-aacruzgon-0082, 0086). Pick a new job's base port below 32768, so that none of its ten slots reaches 32768 or any port above. |
 | CPU limit | 4 | Same in both profiles and for PostgreSQL |
 | Memory limit | 3 GiB, or 5 GiB with the override; swap disabled | Indicative, Apple-silicon 18 GB laptop under OrbStack: idle 1.61 GiB (1G heap) and 2.65 GiB (2G heap); peak under a 32-thread write load 1.91 GiB of 3 GiB and 3.31 GiB of 5 GiB; no OOM kill. With the stock yaml a 1.5 GiB limit was OOM-killed at boot. |
 | Unchanged | `commitlog_sync: periodic` (10000ms), `batch_size_warn_threshold` 5KiB, `batch_size_fail_threshold` 50KiB, tombstone warn 1000 / fail 100000, `num_tokens` 16 | The same in both files. Recorded so that a benchmark report can state them |
@@ -219,15 +219,20 @@ writer that won. On RF 3 this is an accepted answer (issue #77,
 ADR-aacruzgon-0072 decision 4), so these tests read the keyspace's replication
 factor and, at RF 2 or more, accept the 504 and check the invariants instead:
 no history gap, one winner per version, no lost write. Each prints its mode,
-`[race policy case=race:<test> rf=3 accept_504=true]`. A 504'd write that
-applied can leave its version out of the history until the sweeper replays its
-intent (Step 5), so the history may lack its newest version only when the
+`[race policy case=race:<test> rf=3 accept_504=true sweep=true]`. Once every
+writer of a round has returned, the test runs one `sweep_pass` over the round's
+tenant only, at grace 0, from just before the round's first write (a second
+pass only if the first had transient failures), which finishes a 504'd write
+that applied. It then requires that no intent of the round is left for the
+tenant, the exact history with every version readable, and the exact `count`
+(issue #89, ADR-sara-lahourpour-0004). A round in which an attempt ended on
+HFS's own deadline or a dropped connection is not swept, since that attempt's
+compare-and-swap may still be waiting at a coordinator (ADR-aacruzgon-0081):
+at RF 2 or more its history may lack its newest version only when the
 `resources` row's `write_id` matches a kept intent row for it
-(ADR-sara-lahourpour-0001). The race tests check no `count`: a write that
-applied without its index step, followed by a clean write on top, leaves
-`count` off with nothing pending. Only the concurrent-create test checks it,
-since a create has one version. The exact history and `count` wait for Step 5's
-sweep (issue #89). At RF 1 the 504 still fails the test.
+(ADR-sara-lahourpour-0001), and `count` is not checked exactly for the rest of
+that test (the concurrent-create test then allows 0 only while version 1 is
+pending). At RF 1 the 504 still fails the test.
 
 ### Docker Desktop with WSL 2
 

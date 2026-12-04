@@ -401,6 +401,25 @@ test ok_test ... ok
         self.assertEqual(data["accepting_uncounted"], ["cassandra_concurrent_creates_of_one_id_make_exactly_one_resource"])
         self.assertIn("print no `[cas]` line", md.read_text())
 
+    # PR #187 (issue #89): the race tests' policy line ends in sweep=true
+    # (cassandra_tests.rs race_policy, create_read.rs), and the create race is
+    # still named. A strict one with the same suffix is not.
+    def test_accepting_race_with_sweep_key_is_named(self) -> None:
+        self.log("cassandra-tests-r1", "     Running tests/cassandra_tests.rs (/x/cassandra_tests-abc)\n\n"
+                 "running 3 tests\n"
+                 "[race policy case=race:cassandra_concurrent_creates_of_one_id_make_exactly_one_resource rf=3 accept_504=true sweep=true]\n"
+                 "[race policy case=race:cassandra_concurrent_updates_from_the_same_version_admit_one rf=3 accept_504=true sweep=true]\n"
+                 "[race policy case=race:cassandra_strict_create rf=1 accept_504=false sweep=true]\n"
+                 "[cas case=race:cassandra_concurrent_updates_from_the_same_version_admit_one serial_read_failures=2]\n"
+                 "test a ... ok\ntest b ... ok\ntest c ... ok\n\n"
+                 "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s\n",
+                 {"exit_status": 0})
+        md, js = self.out / "f.md", self.out / "f.json"
+        report.cmd_tests(str(self.out), str(md), str(js))
+        data = json.loads(js.read_text())
+        self.assertEqual(data["accepting_uncounted"], ["cassandra_concurrent_creates_of_one_id_make_exactly_one_resource"])
+        self.assertIn("print no `[cas]` line", md.read_text())
+
     # Follow-up 6: the nodes' coordinator meters before and after each run
     # (coordinator-metrics.sh) count the 504s and 503s the cluster answered,
     # also those a passing test accepted.

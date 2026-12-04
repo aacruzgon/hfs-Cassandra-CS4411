@@ -22,6 +22,7 @@
 //! | `HFS_CASSANDRA_SWEEPER_ENABLED` | `true` | Whether hfs runs the index sweeper (one per process). |
 //! | `HFS_CASSANDRA_SWEEPER_POLL_INTERVAL_MS` | `5000` | Pause between two polls of pending_index_writes. |
 //! | `HFS_CASSANDRA_SWEEPER_GRACE_MS` | `30000` | How old an intent must be before the sweeper takes it: at least twice the request timeout, under one hour, and not under the poll interval. |
+//! | `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` | `100000` | Distinct candidates one search page, or one filtered `search_count`, point-reads at most; past it the search fails with 422 `TooManyResults`, never a partial page or count. At least 1. Keep it at 70003 or more: the required `large_id_set_suite` searches 70,003 `_id` values (ADR-anastasiabryz-0002). |
 
 use std::fmt;
 use std::path::PathBuf;
@@ -48,6 +49,8 @@ pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_SWEEPER_POLL_INTERVAL_MS: u64 = 5_000;
 /// Default `HFS_CASSANDRA_SWEEPER_GRACE_MS`.
 pub const DEFAULT_SWEEPER_GRACE_MS: u64 = 30_000;
+/// Default `HFS_CASSANDRA_SEARCH_MAX_CANDIDATES` (ADR-anastasiabryz-0002).
+pub const DEFAULT_SEARCH_MAX_CANDIDATES: usize = 100_000;
 
 /// Longest keyspace name Cassandra accepts.
 const MAX_KEYSPACE_LEN: usize = 48;
@@ -92,6 +95,10 @@ pub struct CassandraConfig {
     pub sweeper_poll_interval_ms: u64,
     /// How old an intent must be before the sweeper takes it, in milliseconds.
     pub sweeper_grace_ms: u64,
+    /// Distinct candidates one search page or one filtered `search_count`
+    /// point-reads at most, past which the search fails with
+    /// `TooManyResults` (G27, ADR-anastasiabryz-0002).
+    pub search_max_candidates: usize,
     /// The server's default FHIR version. It decides which search-parameter
     /// bundle seeds the base registry; every stored resource still carries its
     /// own version.
@@ -115,6 +122,7 @@ impl Default for CassandraConfig {
             sweeper_enabled: true,
             sweeper_poll_interval_ms: DEFAULT_SWEEPER_POLL_INTERVAL_MS,
             sweeper_grace_ms: DEFAULT_SWEEPER_GRACE_MS,
+            search_max_candidates: DEFAULT_SEARCH_MAX_CANDIDATES,
             fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
         }
@@ -135,6 +143,7 @@ impl fmt::Debug for CassandraConfig {
             .field("sweeper_enabled", &self.sweeper_enabled)
             .field("sweeper_poll_interval_ms", &self.sweeper_poll_interval_ms)
             .field("sweeper_grace_ms", &self.sweeper_grace_ms)
+            .field("search_max_candidates", &self.search_max_candidates)
             .field("fhir_version", &self.fhir_version)
             .field("data_dir", &self.data_dir)
             .finish()
@@ -196,6 +205,10 @@ impl CassandraConfig {
         }
         if let Some(raw) = present("HFS_CASSANDRA_SWEEPER_GRACE_MS") {
             config.sweeper_grace_ms = parse_number("HFS_CASSANDRA_SWEEPER_GRACE_MS", &raw)?;
+        }
+        if let Some(raw) = present("HFS_CASSANDRA_SEARCH_MAX_CANDIDATES") {
+            config.search_max_candidates =
+                parse_number("HFS_CASSANDRA_SEARCH_MAX_CANDIDATES", &raw)?;
         }
 
         config.validate()?;
@@ -301,6 +314,14 @@ impl CassandraConfig {
                 self.sweeper_grace_ms, self.sweeper_poll_interval_ms
             )));
         }
+        // ADR-anastasiabryz-0002: 0 would refuse every search that reads a
+        // resource. A cap below 70,003 is allowed; it fails only the
+        // required `large_id_set_suite`.
+        if self.search_max_candidates == 0 {
+            return Err(CassandraConfigError(
+                "HFS_CASSANDRA_SEARCH_MAX_CANDIDATES must be at least 1".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -385,6 +406,53 @@ mod tests {
         assert_eq!(config.connect_timeout_ms, 5_000);
         assert_eq!(config.request_timeout_ms, 10_000);
         assert_eq!(config.fhir_version, FhirVersion::default_enabled());
+    }
+
+    /// ADR-anastasiabryz-0002: the candidate cap defaults to 100,000, parses
+    /// like the other numbers, and refuses 0 and anything not a number.
+    #[test]
+    fn search_max_candidates_defaults_parses_and_validates() {
+        assert_eq!(CassandraConfig::default().search_max_candidates, 100_000);
+        let config = CassandraConfig::from_env_with(env_of(&[])).unwrap();
+        assert_eq!(config.search_max_candidates, 100_000);
+        for (raw, expected) in [("70003", 70_003), (" 3 ", 3), ("1", 1)] {
+            let config = CassandraConfig::from_env_with(env_of(&[(
+                "HFS_CASSANDRA_SEARCH_MAX_CANDIDATES",
+                raw,
+            )]))
+            .unwrap();
+            assert_eq!(config.search_max_candidates, expected, "{raw}");
+        }
+        for (raw, expected) in [
+            (
+                "0",
+                "HFS_CASSANDRA_SEARCH_MAX_CANDIDATES must be at least 1",
+            ),
+            (
+                "many",
+                "HFS_CASSANDRA_SEARCH_MAX_CANDIDATES='many' is not a number",
+            ),
+            (
+                "-1",
+                "HFS_CASSANDRA_SEARCH_MAX_CANDIDATES='-1' is not a number",
+            ),
+            (
+                "1e5",
+                "HFS_CASSANDRA_SEARCH_MAX_CANDIDATES='1e5' is not a number",
+            ),
+        ] {
+            let error = CassandraConfig::from_env_with(env_of(&[(
+                "HFS_CASSANDRA_SEARCH_MAX_CANDIDATES",
+                raw,
+            )]))
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{raw}: {error}");
+        }
+        let zero = CassandraConfig {
+            search_max_candidates: 0,
+            ..CassandraConfig::default()
+        };
+        assert!(zero.validate().is_err());
     }
 
     /// SW4, RW11: the sweeper's three settings default, parse and validate.

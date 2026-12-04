@@ -92,7 +92,7 @@ class Worker:
         value = f"w{self.k}-n{self.n}"
         if self.uncertain:
             # A write whose outcome is unknown is settled first.
-            self.resync(sorted(self.uncertain)[0])
+            self.resync(min(self.uncertain))
             return
         op = self.rng.choices(["create", "read", "update", "delete", "search", "count"], [1, 4, 6, 1, 3, 1])[0]
         if op == "create" or len(self.live) < 3:

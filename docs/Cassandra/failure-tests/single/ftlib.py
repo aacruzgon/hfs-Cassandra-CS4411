@@ -18,6 +18,7 @@ and verdict lines with expected/<row>.txt. A record line is a property the scrip
 observes and reports without failing on it (row 14 under `periodic`).
 """
 
+import atexit
 import json
 import os
 import random
@@ -194,7 +195,14 @@ def request(base, method, path, tenant, body=None, headers=None, timeout=30.0):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return Response(resp.status, dict(resp.headers), resp.read().decode())
     except urllib.error.HTTPError as e:
-        return Response(e.code, dict(e.headers or {}), e.read().decode(errors="replace"))
+        # An error status whose body is cut off is a dropped connection too: status 0, not the status.
+        try:
+            return Response(e.code, dict(e.headers or {}), e.read().decode(errors="replace"))
+        except Exception as cut:  # noqa: BLE001
+            return Response(0, {}, f"{e.code} with its body cut off: {type(cut).__name__}: {cut}")
+        finally:
+            if e.fp is not None:
+                e.close()
     except Exception as e:  # noqa: BLE001 (a dropped connection is a result here)
         return Response(0, {}, f"{type(e).__name__}: {e}")
 
@@ -210,17 +218,24 @@ def patient(pid, version_tag, birth="1980-01-01", gender="unknown"):
     }
 
 
-def search_ids(base, tenant, query, page=100, limit=100000):
-    """Every id a search returns, following `next` links; (ids, statuses, error). A non-200 page, or an
-    OperationOutcome entry in any page, is the error."""
+def search_ids(base, tenant, query, page=100, limit=100000, responses=None):
+    """Every id a search returns, following `next` links; (ids, statuses, error). A non-200 page, a page
+    that is not a Bundle, an OperationOutcome entry in any page, or a `next` link left past `limit` ids
+    is the error. Each page's Response is appended to `responses` when one is given."""
     ids, statuses, outcomes = [], [], []
     path = f"/Patient?{query}&_count={page}" if query else f"/Patient?_count={page}"
-    while path and len(ids) <= limit:
+    while path:
+        if len(ids) > limit:
+            return ids, statuses, f"stopped at {len(ids)} ids (limit {limit}) with a next link left"
         r = request(base, "GET", path, tenant, timeout=120.0)
         statuses.append(r.status)
+        if responses is not None:
+            responses.append(r)
         if r.status != 200:
             return ids, statuses, r.body[:500]
-        bundle = r.json() or {}
+        bundle = r.json()
+        if not isinstance(bundle, dict) or bundle.get("resourceType") != "Bundle":
+            return ids, statuses, f"not a Bundle: {r.body[:300]}"
         for e in bundle.get("entry", []):
             # An OperationOutcome entry (search.mode "outcome") carries the server's warnings, such as
             # "search parameter(s) not supported by this server and ignored": not a match, but the
@@ -249,6 +264,11 @@ def count(base, tenant, query=""):
 
 
 # ---------------------------------------------------------------- hfs
+
+# Every hfs a script started and has not stopped, stopped when the script exits, however it exits (a check
+# that raises, SystemExit): a child left running would hold FT_HFS_PORT, and the next row could not start.
+_RUNNING = set()
+atexit.register(lambda: [h.stop() for h in list(_RUNNING)])
 
 
 class Hfs:
@@ -293,21 +313,26 @@ class Hfs:
         self.proc = subprocess.Popen(
             [self.cfg.hfs_bin], env=child_env, stdout=log, stderr=subprocess.STDOUT, cwd=REPO
         )
+        _RUNNING.add(self)
         self.starts += 1
         deadline = time.time() + wait
         while time.time() < deadline:
             if self.proc.poll() is not None:
+                _RUNNING.discard(self)
                 raise SystemExit(f"hfs exited with {self.proc.returncode}; see {self.log_path}")
             if request(self.base, "GET", "/metadata", "x", timeout=5.0).status == 200:
                 return
             time.sleep(0.5)
+        self.stop()
         raise SystemExit(f"hfs did not answer /metadata within {wait} s; see {self.log_path}")
 
     def kill9(self):
         os.kill(self.proc.pid, signal.SIGKILL)
         self.proc.wait()
+        _RUNNING.discard(self)
 
     def stop(self):
+        _RUNNING.discard(self)
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:

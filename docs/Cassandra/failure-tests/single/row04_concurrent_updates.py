@@ -112,7 +112,7 @@ def main():
         # given in the If-Match header does not match, the server returns a 412 Precondition Failed".
         stale = ftlib.request(base, "PUT", "/Patient/p", tenant, ftlib.patient("p", "stale"), {"If-Match": 'W/"1"'})
         res.measure("stale_if_match_status", stale.status)
-        res.check("if-match control: a stale If-Match with no race answers 409 or 412", stale.status in (409, 412),
+        res.check("if-match control: a stale If-Match with no race answers 412", stale.status == 412,
                   f"{stale.status}")
 
         # ---- unconditional
@@ -137,12 +137,14 @@ def main():
                 m = CONFLICT.search(text)
                 if not (m and current + 3 <= int(m.group(1)) < int(m.group(2)) <= current + len(oks)):
                     early.append((rnd, current, text or resp.body[:200]))
-            got = sorted(v for _, v in oks)
-            if got != list(range(current + 1, current + 1 + len(oks))):
+            # A 200 with no numeric ETag fails this check, rather than the sort.
+            got = sorted(v for _, v in oks if v is not None)
+            if len(got) != len(oks) or got != list(range(current + 1, current + 1 + len(oks))):
                 distinct = False
-                res.note(f"unconditional round {rnd}: versions {got}")
+                res.note(f"unconditional round {rnd}: versions {[v for _, v in oks]}")
             for b, v in oks:
-                sent_values[v] = b["identifier"][0]["value"]
+                if v is not None:
+                    sent_values[v] = b["identifier"][0]["value"]
             current += len(oks)
         res.measure("unconditional_statuses", dict(sorted(ustatuses.items())))
         res.check("unconditional: every answer is 200 or 409 (no 5xx)", accepted_only, f"{dict(ustatuses)}")

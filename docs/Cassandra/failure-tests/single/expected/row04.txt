@@ -11,7 +11,7 @@ check: if-match: every other writer gets 409 or 412 ... PASS
 check: if-match: each winner's ETag is the next version ... PASS
 check: if-match: vread of every version answers 200, the next one 404 (no gap) ... PASS
 check: if-match: each version holds its round's winning body ... PASS
-check: if-match control: a stale If-Match with no race answers 409 or 412 ... PASS
+check: if-match control: a stale If-Match with no race answers 412 ... PASS
 check: unconditional: Patient/q created at version 1 ... PASS
 check: unconditional: every answer is 200 or 409 (no 5xx) ... PASS
 check: unconditional: each 409 expected a version at least 3 past its round's start (four definite misses, the retry budget) ... PASS

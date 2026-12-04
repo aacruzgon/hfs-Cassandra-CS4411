@@ -488,8 +488,11 @@ class Cluster:
         """Rows of a SELECT JSON as node n's own replica holds them: (rows, local).
 
         cqlsh on node n is its own coordinator (it connects only to its host),
-        but at ONE the coordinator may still send the read to another replica
-        (dynamic snitch). The query runs traced, and its answer counts as node
+        but at ONE the coordinator may still use another replica's answer: the
+        traces of rejected attempts show node n executing the read and then
+        sending a READ_REQ to another node about 2 ms later, which looks like
+        speculative retry rather than the dynamic snitch. Either way, the
+        query runs traced, and its answer counts as node
         n's own only when the trace shows no read sent elsewhere and node n
         executing the query itself; otherwise it is retried. Each attempt's
         output, trace included, is appended to save_to.

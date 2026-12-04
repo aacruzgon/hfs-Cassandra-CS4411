@@ -56,9 +56,10 @@ For node 1 in row 9, the delivery lines are blind: its probe's hint file stays o
 - no stored version of the resource carries the intent's `write_id`, so its write never applied;
 - exactly one of the row's own writes of that resource was in flight when the intent was stamped, and it answered 504 (each resource has one writer, so its writes never overlap);
 - `hfs`'s log shows an I1 timeout (`Cassandra timed out operation="intent row"`) that ended that request: within 0.5 s before its answer and, for `hfs`'s own deadline, that many milliseconds after the stamp, within 0.25 s;
-- `hfs`'s log shows no unknown compare-and-swap outcome (`compare-and-swap outcome unknown … id=<id>`) for that resource during that request.
+- `hfs`'s log shows no unknown compare-and-swap outcome (`compare-and-swap outcome unknown … id=<id>`) for that resource during that request;
+- no other leftover could claim the same I1 timeout line. The line names no resource, and a round's writes start together, so one line excuses one leftover at most: two leftovers that could each claim it both fail.
 
-The step comes from `hfs`'s log because REST never sends a 504's message. An intent whose I1 was acknowledged is on a quorum, and the sweeper must clear it whatever its compare-and-swap did: such a leftover is a sweeper defect, and fails the row, as does every leftover when `hfs`'s log cannot be read. The row reads the log with `docker logs <project>-hfs`, the container `start-hfs.sh` starts, or from `FT_HFS_LOG`. The known gap happened in two of five row 12 runs before this rule.
+The step comes from `hfs`'s log because REST never sends a 504's message. An intent whose I1 was acknowledged is on a quorum, and the sweeper must clear it whatever its compare-and-swap did: such a leftover is a sweeper defect, and fails the row, as does every leftover when `hfs`'s log cannot be read. One such leftover can still pass, because the I1 timeout line has no id: a write whose I1 was acknowledged and whose compare-and-swap `hfs`'s deadline cut before it was sent (a 504 with no unknown-outcome line), whose intent a sweeper defect then left, in the same round as another resource's I1 timeout whose own intent the sweeper did clear. That line then matches it by time. Only `hfs` logging the resource on an I1 failure can close it (#194). The row reads the log with `docker logs <project>-hfs`, the container `start-hfs.sh` starts, or from `FT_HFS_LOG`. The known gap happened in two of five row 12 runs before this rule.
 
 ## Rows that are not here
 

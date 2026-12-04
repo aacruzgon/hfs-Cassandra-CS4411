@@ -920,14 +920,15 @@ def classify_leftover_intents(report, cluster, ten, rows):
         owners = [w for w in report.writes if w["tenant"] == ten and w["id"] == row.get("id")
                   and w["t0"] - KNOWN_GAP_SKEW_S <= enq <= w["t1"] + KNOWN_GAP_SKEW_S]
         owner = owners[0] if len(owners) == 1 else None
-        i1_end, cas_seen = None, []
+        i1_end, i1_lines, cas_seen = None, set(), []
         if owner:
-            for t, deadline in i1:
+            for k, (t, deadline) in enumerate(i1):
                 near_answer = enq - KNOWN_GAP_SKEW_S <= t and \
                     owner["t1"] - KNOWN_GAP_ANSWER_S <= t <= owner["t1"] + KNOWN_GAP_SKEW_S
                 on_deadline = deadline is None or abs(t - enq - deadline) <= KNOWN_GAP_SKEW_S
                 if near_answer and on_deadline:
                     i1_end = t
+                    i1_lines.add(k)
             cas_seen = [t for t, rid in cas if rid == row.get("id")
                         and owner["t0"] - KNOWN_GAP_SKEW_S <= t <= owner["t1"] + KNOWN_GAP_SKEW_S]
         why = ("hfs's log not read: " + where if text is None
@@ -945,8 +946,22 @@ def classify_leftover_intents(report, cluster, ten, rows):
                  "i1_timeout_logged": report.rel(i1_end) if i1_end is not None else None}
         if why:
             entry["not_the_known_gap"] = why
-        (other if why else known).append(entry)
-    return known, other
+            other.append(entry)
+        else:
+            known.append((entry, i1_lines))
+    # hfs's I1 timeout line names no resource, and a round's writes start
+    # together: one line may excuse one leftover at most. When two leftovers
+    # could each claim the same line, neither is excused (re-audit 5, F5-1).
+    excused = []
+    for entry, lines in known:
+        rivals = [e["id"] for e, ls in known if e is not entry and ls & lines]
+        if rivals:
+            entry["not_the_known_gap"] = (f"the I1 timeout line it matches could also be claimed by {rivals}: "
+                                          "a line excuses one leftover at most")
+            other.append(entry)
+        else:
+            excused.append(entry)
+    return excused, other
 
 
 def check_no_intents(report, cluster, ten, known_gap=False):

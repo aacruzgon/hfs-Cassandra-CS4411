@@ -94,18 +94,35 @@ def main():
             proc.stdin.close()
             r.event("load started", hfs_writers=a.writers, cql_inflight=a.inflight, cql_coordinator=victim)
             load.start()
-            time.sleep(a.kill_after)
-            t_kill = r.event("kill", node=victim)
-            c.docker("kill", victim)
-            time.sleep(a.down_for)
-            r.event("start", node=victim)
-            up = c.start_and_wait(victim)
-            t_up = r.event("three UN" if up else "node did not come back", node=victim)
-            if not up:
-                raise ftlib.NotReady(f"node {victim} did not come back UN")
-            load.stop()
-            r.event("hfs load stopped", searches=load.searches)
-            proc.wait(timeout=120)
+            stream_rc = None
+            try:
+                time.sleep(a.kill_after)
+                t_kill = r.event("kill", node=victim)
+                # The fault must have happened: a kill that failed leaves the
+                # coordinator up, and the restart below would then see it UN.
+                if not c.docker("kill", victim) or c.running(victim):
+                    raise ftlib.NotReady(f"docker kill did not stop node {victim}: the fault was not made")
+                time.sleep(a.down_for)
+                r.event("start", node=victim)
+                up = c.start_and_wait(victim)
+                t_up = r.event("three UN" if up else "node did not come back", node=victim)
+                if not up:
+                    raise ftlib.NotReady(f"node {victim} did not come back UN")
+            finally:
+                # Whatever ended the fault: hfs's load stops and the CQL stream
+                # is reaped before the row goes on or ends; a cleanup error is
+                # logged and does not hide the row's own reason.
+                try:
+                    load.stop()
+                    r.event("hfs load stopped", searches=load.searches)
+                    try:
+                        stream_rc = proc.wait(timeout=120)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        stream_rc = proc.wait(timeout=30)
+                        r.log("the CQL stream did not end in 120 s; killed")
+                except Exception as e:  # noqa: BLE001 - see above
+                    r.log(f"cleanup after the fault: {type(e).__name__}: {e}")
         r.log(f"waiting {a.replay_wait} s for the batchlog replay")
         time.sleep(a.replay_wait)
         replayed_after = {n: c.batches_replayed(n) for n in survivors}

@@ -35,18 +35,25 @@ requests for that resource answered 504 while it was enqueued
 Part B, section 7's trigger "count off from the live resource count after a
 sub-quorum write". No fault outside the process can land between hfs's
 compare-and-swap and its index batch (that needs a seam in the backend,
-frozen), so the sub-quorum write is made in raw CQL, in the shape a create's
+frozen), so the sub-quorum write is made in raw CQL, in the state a create's
 index batch leaves when it reaches only its coordinator: a resource created
 through hfs has its resources_by_type row removed at ALL (a tombstone on
-every replica), then written again with nodes 2 and 3 paused, so it applies
-on node 1 only (WriteTimeout SIMPLE, pause scenario s2), with hinted handoff
-off on node 1, its coordinator, so no hint for nodes 2 and 3 is kept
-(nodetool truncatehints would not lose a hint just written: ftlib "Hints").
-The setup is shown, not assumed: TotalHints on node 1 stays put through the
-write; right before the count reads, each node's own copy is read on that
-node itself (traced, ftlib.own_copy), and only node 1 holds the row; and
-node 1's log shows no hint file opened after handoff went off delivered to
-node 2 or 3. Handoff goes back on after the reads. count through hfs is then
+every replica), then written again at ONE through node 1 while nodes 2 and 3
+are stopped and node 1 sees them down, so node 1 sends them nothing; hinted
+handoff is off on node 1, so no hint for them is kept either (nodetool
+truncatehints would not lose a hint just written: ftlib "Hints"). Nodes 2
+and 3 are then started again. Pausing them instead does not hold: a paused
+node still receives the mutation into its socket and can apply it on
+unpause rather than drop it as expired. With a 3 s hold that left the row on
+a second node in 2 of 12 paused setups (N4), the copy carrying the INSERT's
+own timestamp; with a 10 s hold, in 0 of 12, for a reason not shown (README,
+"Why the sub-quorum write is not made with paused nodes"). The setup is shown, not assumed: TotalHints on
+node 1 stays put through the write; right before the count reads, each
+node's own read of the row, from the query trace (ftlib.own_live), shows it
+on node 1 only; and node 1's log shows no hint file opened after handoff
+went off delivered to node 2 or 3. A setup that does not hold is redone, up
+to SETUP_ATTEMPTS times, each attempt recorded; the checks are on the last
+one, so a failed setup never passes. Handoff goes back on after the reads. count through hfs is then
 read 40 times. Run with the
 table's read_repair as it is (BLOCKING), then with read_repair = 'NONE', the
 re-run section 7 asks for, and the setting restored.
@@ -78,6 +85,8 @@ import threading
 import time
 
 import ftlib
+
+SETUP_ATTEMPTS = 3  # the sub-quorum setup is redone, each attempt recorded, until it holds
 
 EXPECTED = ("Coordinator isolated from the other two: writes fail rather than silently: WriteTimeout until the failure "
             "detector convicts the peers (about 20 s for a plain write, about 18 s for an LWT), and a write that timed "
@@ -203,6 +212,47 @@ def main():
         live = {rid: cur[1] for rid, cur in current.items()}
         ftlib.check_index_final(r, h, c, ten, live, old_values=load.old_values(live, sample=3), known_gap=True)
 
+    def setup_once(label, k, tc, x, row, key, held_q):
+        """One attempt at the sub-quorum row: tombstone at ALL, then nodes 2
+        and 3 stopped, and the row written at ONE through node 1 once node 1
+        sees them down, so it sends them nothing (handoff is off: no hint
+        either); then nodes 2 and 3 started again. Not paused: a paused node
+        still receives the mutation into its socket and can apply it on
+        unpause instead of dropping it as expired (N4: 2 of 12 paused setups
+        with a 3 s hold, the held copy carrying the INSERT's own timestamp)."""
+        ts = row["w"] + 1 + 2 * k  # each attempt above the last
+        rc, out = c.cql(1, f"CONSISTENCY ALL;\nDELETE FROM resources_by_type USING TIMESTAMP {ts} WHERE {key};\n")
+        r.log(f"[{label}] attempt {k + 1}: tombstone at ALL: exit {rc} {out.strip()[-120:]}")
+        if rc != 0 or "Error" in out:
+            raise RuntimeError(f"[{label}] the tombstone at ALL failed: {out.strip()[-300:]}")
+        h0 = c.total_hints(1)
+        try:
+            for n in (2, 3):
+                c.docker("stop", n)
+            down = {n: c.wait_state(n, "DN", from_n=1, timeout=120) for n in (2, 3)}
+            if None in down.values():
+                raise ftlib.NotReady(f"node 1 does not see nodes 2 and 3 down: {down}")
+            rc, out = c.cql(1, "CONSISTENCY ONE;\nINSERT INTO resources_by_type (tenant_id, resource_type, "
+                               f"last_updated, id, version_id, fhir_version) VALUES ('{tc}', 'Patient', {row['lu']}, "
+                               f"'{x}', {row['version_id']}, '{row['fhir_version']}') USING TIMESTAMP {ts + 1};\n")
+            answer = " ".join(ln for ln in out.splitlines() if "Error" in ln or "Timeout" in ln)[:300] or "success"
+            if rc != 0 or "Error" in out:
+                raise RuntimeError(f"[{label}] the write at ONE failed: {out.strip()[-300:]}")
+        finally:
+            for n in (2, 3):
+                c.docker("start", n)
+            for n in (2, 3):
+                c.wait_healthy(n)
+            c.wait_all_un(views=ftlib.NODES, timeout=300)
+        h1 = c.total_hints(1)
+        held, how = {}, {}
+        for n in ftlib.NODES:
+            held[n], how[n] = c.own_live(n, held_q, save_to=f"{a.out}/{label}-node{n}-own-copy-before.txt")
+        hints_unchanged = None not in (h0, h1) and h0 == h1
+        return {"attempt": k + 1, "write_answer": answer, "seconds_to_down": down, "node_holds_row": held,
+                "how": how, "total_hints_node1": [h0, h1], "hints_unchanged": hints_unchanged,
+                "valid": hints_unchanged and held == {1: True, 2: False, 3: False}}
+
     def subquorum_case(label):
         tc = ftlib.tenant(f"row12-count-{label}")
         live = 0
@@ -219,44 +269,30 @@ def main():
             raise RuntimeError(f"resources_by_type holds {len(rows)} rows for {x}")
         row = rows[0]
         key = f"tenant_id = '{tc}' AND resource_type = 'Patient' AND last_updated = {row['lu']} AND id = '{x}'"
-        # At ALL, not QUORUM: a QUORUM delete answers after two replicas, and the
-        # third may still be applying it when it is paused; with handoff off no
-        # hint would bring it, so that replica keeps the row.
-        rc, out = c.cql(1, f"CONSISTENCY ALL;\nDELETE FROM resources_by_type USING TIMESTAMP {row['w'] + 1} WHERE {key};\n")
-        r.log(f"[{label}] tombstone at ALL: exit {rc} {out.strip()[-120:]}")
-        if rc != 0 or "Error" in out:
-            raise RuntimeError(f"[{label}] the tombstone at ALL failed: {out.strip()[-300:]}")
+        held_q = f"SELECT JSON id FROM resources_by_type WHERE {key};"
         mark = c.log_mark(1)
-        h0 = c.total_hints(1)
         t_off = int(time.time() * 1000)
         restore["handoff_off"] = True
         if not c.handoff(1, False):
             raise ftlib.NotReady("nodetool disablehandoff did not take on node 1")
         try:
-            c.docker("pause", 2)
-            c.docker("pause", 3)
-            rc, out = c.cql(1, "CONSISTENCY LOCAL_QUORUM;\nINSERT INTO resources_by_type (tenant_id, resource_type, "
-                               f"last_updated, id, version_id, fhir_version) VALUES ('{tc}', 'Patient', {row['lu']}, "
-                               f"'{x}', {row['version_id']}, '{row['fhir_version']}') USING TIMESTAMP {row['w'] + 2};\n")
-            answer = " ".join(ln for ln in out.splitlines() if "Error" in ln or "Timeout" in ln)[:300] or "success"
-            time.sleep(3)
-            c.docker("unpause", 2)
-            c.docker("unpause", 3)
-            c.wait_all_un(views=(1,), timeout=120)
-            h1 = c.total_hints(1)
+            attempts = []
+            for k in range(SETUP_ATTEMPTS):
+                att = setup_once(label, k, tc, x, row, key, held_q)
+                attempts.append(att)
+                if att["valid"]:
+                    break
+            att = attempts[-1]
+            r.measure(f"subquorum_{label}", {"attempts": attempts})
             r.check(f"[{label}] setup: no hint written for the sub-quorum write (handoff off on node 1; "
-                    f"TotalHints unchanged)", None not in (h0, h1) and h0 == h1, f"TotalHints {h0} -> {h1}")
-            views, local = {}, {}
-            for n in ftlib.NODES:
-                rows, local[n] = c.own_copy(n, f"SELECT JSON id FROM resources_by_type WHERE {key};",
-                                            save_to=f"{a.out}/{label}-node{n}-own-copy-before.txt")
-                views[n] = any(rw.get("id") == x for rw in rows)
-            r.measure(f"subquorum_{label}", {"write_answer": answer, "node_holds_row_own_copy": views,
-                                             "served_by_the_node_itself": local, "total_hints_node1": [h0, h1]})
-            valid = views == {1: True, 2: False, 3: False} and all(local.values())
+                    f"TotalHints unchanged)", att["hints_unchanged"],
+                    f"TotalHints {att['total_hints_node1']}; attempt {len(attempts)} of {SETUP_ATTEMPTS}")
             r.check(f"[{label}] setup: the row is on node 1 only, right before the count reads (each node's own "
-                    f"copy, read on that node itself, traced)", valid,
-                    f"own copies {views}; served by the node itself {local}; the write answered: {answer}")
+                    f"read, traced)", att["valid"],
+                    f"own copies {att['node_holds_row']}; how {att['how']}; the write answered: {att['write_answer']}; "
+                    f"attempt {len(attempts)} of {SETUP_ATTEMPTS}"
+                    + (f"; earlier attempts' copies {[p['node_holds_row'] for p in attempts[:-1]]}"
+                       if len(attempts) > 1 else ""))
             counts = []
             t0 = ftlib.now()
             for _ in range(a.count_reads):
@@ -266,9 +302,8 @@ def main():
             off = [k for k, v in enumerate(counts) if v != live]
             after_views, after_local = {}, {}
             for n in ftlib.NODES:
-                rows, after_local[n] = c.own_copy(n, f"SELECT JSON id FROM resources_by_type WHERE {key};",
-                                                  save_to=f"{a.out}/{label}-node{n}-own-copy-after.txt")
-                after_views[n] = any(rw.get("id") == x for rw in rows)
+                after_views[n], after_local[n] = c.own_live(n, held_q,
+                                                            save_to=f"{a.out}/{label}-node{n}-own-copy-after.txt")
             late = [(ts, ip) for (ts, ip, _) in c.hint_deliveries(1, mark)
                     if ip in (c.ip(2), c.ip(3)) and ts >= t_off]
             r.check(f"[{label}] setup: no hint file opened after handoff went off was delivered to nodes 2 and 3 "
@@ -276,17 +311,15 @@ def main():
             if label == "read-repair-none":
                 r.check(f"[{label}] the count reads did no read repair: nodes 2 and 3 still lack the row after them "
                         f"(each node's own copy, traced)",
-                        after_views == {1: True, 2: False, 3: False} and all(after_local.values()),
-                        f"own copies after the reads {after_views}; served by the node itself {after_local}")
+                        after_views == {1: True, 2: False, 3: False},
+                        f"own copies after the reads {after_views}; how {after_local}")
         finally:
-            c.docker("unpause", 2)
-            c.docker("unpause", 3)
             c.handoff(1, True)
             restore["handoff_off"] = False
         r.measure(f"count_after_subquorum_{label}", {
             "live": live, "reads": len(counts), "off": len(off), "values": ftlib.histogram(counts),
             "last_off_read": (off[-1] if off else None), "seconds_of_reads": round(ftlib.now() - t0, 1),
-            "node_holds_row_after_reads": after_views, "served_by_the_node_itself": after_local})
+            "node_holds_row_after_reads": after_views, "own_read_how": after_local})
         r.check(f"[{label}] count off from the live count after the sub-quorum write (section 7's signal)",
                 not off, f"{len(off)} of {len(counts)} reads off (live {live}); values {ftlib.histogram(counts)}; "
                          f"replicas holding the row afterwards {after_views}", level="info")

@@ -540,6 +540,41 @@ class Cluster:
             time.sleep(1)
         return rows, local
 
+    _LOCAL_READ = re.compile(r"Read (\d+) live rows and (\d+) tombstone cells")
+
+    def own_live(self, n, query, save_to=None, attempts=8):
+        """Whether node n's own replica holds the one row a query names: (held, how), held None if not shown.
+
+        Taken from the query trace's "Read N live rows and M tombstone cells"
+        event that node n logged for its own local read. That event is node
+        n's own copy even when its coordinator also asked another replica:
+        speculative retry (the table's default 99p) fires when a read is slow,
+        as it often is on a node just unpaused, and the other replica's read
+        logs its own event from its own address. Unlike own_copy, this does
+        not need the whole session to stay on node n. An attempt with no such
+        event from node n (the data read went elsewhere) is retried. Each
+        attempt's output, trace included, is appended to save_to."""
+        for k in range(attempts):
+            rc, out = self.cql(n, f"CONSISTENCY ONE;\nTRACING ON;\n{query}\n")
+            if save_to:
+                with open(save_to, "a", encoding="utf-8") as f:
+                    f.write(f"===== node {n}, attempt {k + 1}, exit {rc}\n{out}\n")
+            mine, others = [], set()
+            for line in out.splitlines():
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) < 4 or parts[2].count(".") != 3:
+                    continue
+                m = self._LOCAL_READ.search(parts[0])
+                if m and parts[2] == self.ip(n):
+                    mine.append(int(m.group(1)))
+                elif parts[2] != self.ip(n):
+                    others.add(parts[2])
+            if rc == 0 and len(mine) == 1:
+                how = "node n alone" if not others else f"node n's own read event (also asked {sorted(others)})"
+                return mine[0] > 0, how
+            time.sleep(1)
+        return None, None
+
 
 # --------------------------------------------------------------------------
 # hfs

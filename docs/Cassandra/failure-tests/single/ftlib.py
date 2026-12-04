@@ -337,17 +337,23 @@ def cqlsh(cfg, statement, timeout=120):
 
 
 def wait_cql(cfg, wait=300.0):
-    """Waits until cqlsh in the container answers; returns the seconds it took."""
-    started = time.time()
-    while time.time() - started < wait:
-        p = subprocess.run(
-            ["docker", "exec", cfg.container, "cqlsh", "-e", "SELECT release_version FROM system.local"],
-            capture_output=True,
-            text=True,
-        )
-        if p.returncode == 0:
-            return round(time.time() - started, 1)
-        time.sleep(2)
+    """Waits until cqlsh in the container answers; returns the seconds it took. Each probe has its own
+    timeout, within what is left of `wait`, so a `docker exec` that stalls cannot hold the row past it."""
+    started = time.monotonic()
+    deadline = started + wait
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            p = subprocess.run(
+                ["docker", "exec", cfg.container, "cqlsh", "-e", "SELECT release_version FROM system.local"],
+                capture_output=True,
+                text=True,
+                timeout=min(30.0, left),
+            )
+            if p.returncode == 0:
+                return round(time.monotonic() - started, 1)
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
     raise SystemExit(f"{cfg.container} did not answer CQL within {wait} s")
 
 

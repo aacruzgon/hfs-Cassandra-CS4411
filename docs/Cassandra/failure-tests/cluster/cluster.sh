@@ -26,6 +26,12 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
 export FT_PROJECT=${FT_PROJECT:-hfs-ft-cluster}
+# The CI job's own project (ADR-aacruzgon-0083): "down -v" would remove its
+# cluster and volumes, and "up" would start a second one under its name.
+if [ "$FT_PROJECT" = hfs-cassandra-3n ]; then
+  echo "FT_PROJECT=hfs-cassandra-3n is the three-node CI job's own Compose project; use another (default hfs-ft-cluster)" >&2
+  exit 64
+fi
 export CASSANDRA_CLUSTER_SUBNET_PREFIX=${FT_SUBNET_PREFIX:-10.59.143}
 export CASSANDRA_CLUSTER_HOST_PORT_1=${FT_HOST_PORT_1:-59352}
 export CASSANDRA_CLUSTER_HOST_PORT_2=${FT_HOST_PORT_2:-59353}

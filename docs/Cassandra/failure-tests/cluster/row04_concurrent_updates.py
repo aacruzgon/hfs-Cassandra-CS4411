@@ -105,6 +105,7 @@ def main():
         gave_up = False  # a round's vread still 404 after the sweeper's wait
         answered = {}  # every value sent so far -> its status, for a 504 that applies late
         first_at = {"row4-r0": 1}  # each stored content -> the first version that held it, across all rounds
+        read_to = 1  # every version up to this one has been read and its content attributed
 
         def first_store(v, value, where):
             """A client's content is stored at one version only, whatever round reads it."""
@@ -112,12 +113,35 @@ def main():
             if at != v:
                 problems.append(f"{where}: {value!r} at v{v} too, first at v{at}")
 
+        def between(v0, deadline, where):
+            """Versions that appeared outside any round's snapshots (after one
+            round's last read, before the next round's first, or after the last
+            round): each must hold a value a client sent and that answered 504
+            (its write applied late), stored nowhere else."""
+            nonlocal read_to
+            for v in range(read_to + 1, (v0 or 0) + 1):
+                vr, _ = h.vread_settled(ten, rid, v, deadline, phase=where)
+                if vr.status != 200:
+                    problems.append(f"{where}: v{v} appeared between rounds and vread answers {vr.status}")
+                    continue
+                value = ftlib.Hfs.ident(vr.json)
+                version_of[v] = value
+                if answered.get(value) == 504:
+                    r.note(f"{where}: version {v} holds {value!r}, a 504 that applied late, between rounds")
+                else:
+                    problems.append(f"{where}: v{v} appeared between rounds holding {value!r}, which "
+                                    + ("no client sent" if value not in answered else f"answered {answered[value]}"))
+                first_store(v, value, where)
+                written.append(value)
+            read_to = max(read_to, v0 or 0)
+
         n = 0
         for if_match, rounds in ((True, a.if_match_rounds), (False, a.unconditional_rounds)):
             for _ in range(rounds):
                 n += 1
                 before = h.get(ten, rid, round=n)
                 v0 = before.version
+                between(v0, ftlib.SettleDeadline(0 if gave_up else None), f"before round {n}")
                 res = fire(rid, v0, n, if_match)
                 time.sleep(1)  # an unknown outcome's CAS may still be landing
                 after = h.get(ten, rid, round=n)
@@ -143,6 +167,7 @@ def main():
                     version_of[v] = added[v]
                     if vr.status == 200:
                         first_store(v, added[v], f"round {n}")
+                read_to = max(read_to, v1 or v0)
                 bad = [s for s in st if s not in (allowed_cond if if_match else allowed_uncond)]
                 if bad:
                     problems.append(f"round {n}: statuses outside the accepted set: {ftlib.histogram(bad)}")
@@ -187,6 +212,9 @@ def main():
                                          "504_applied": sum(1 for value in added.values()
                                                             if by_value.get(value, (0, 0))[1] == 504)})
                 written += [added[v] for v in sorted(added)]
+        # Versions after the last round's read, before the final checks.
+        last = h.get(ten, rid, phase="final")
+        between(last.version, ftlib.SettleDeadline(0 if gave_up else None), "after the last round")
         r.measure("statuses_all_rounds", ftlib.histogram(statuses_all))
         r.check("every round kept the invariants (winners, versions, contents)", not problems, "; ".join(problems[:8]))
         r.check("a 412 only when the version moved (no 412 in a round that added no version)", not false_412,

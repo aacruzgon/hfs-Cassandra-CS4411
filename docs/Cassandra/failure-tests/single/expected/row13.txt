@@ -1,0 +1,20 @@
+# Section 6, row "Restart": "Cassandra stopped cleanly (`nodetool drain`, then stop) and started" ->
+# "Every resource and version survives; search unchanged".
+# Defaults: FT_RESOURCES=60.
+check: load: every write answered 2xx ... PASS
+check: before: deleted resources read 410 ... PASS
+check: before: live resources read 200 ... PASS
+check: before: vread of versions 1-3 answers each version's body, of version 4 404 for a live id and 410 for a deleted one ... PASS
+check: before: count is the live resources ... PASS
+check: before: every search answered ... PASS
+check: hfs serves reads again without a restart ... PASS
+check: after: every read is unchanged (body, version, 410s) ... PASS
+check: after: every vread is unchanged (versions 1-4: 404 for a live id's 4, the delete for a deleted id's) ... PASS
+check: after: count is unchanged ... PASS
+check: after: search token is unchanged ... PASS
+check: after: search date is unchanged ... PASS
+check: after: search lastUpdated is unchanged ... PASS
+check: after: search unfiltered is unchanged ... PASS
+check: after: search deleted-identifier is unchanged ... PASS
+check: after: grace-0 sweep and consistency check pass ... PASS
+verdict: PASS

@@ -1,0 +1,25 @@
+# Section 6, row "Tombstone pressure", past the limit. Measured on #193: at about 775 updates/s `count`
+# answers 503 (READ_TOO_MANY_TOMBSTONES) once about 100,000 updates of one type fall within
+# gc_grace_seconds (3 h), as ADR-aacruzgon-0027 G8 predicts. Alan's decision on #193: assert that the
+# failure is clean (503 with an OperationOutcome, within a bounded time, never a hang or a 500, and the
+# server keeps answering other requests), and report the update count and tombstones at which it
+# happened as a measured limit (the limit_* measures). Whether the OperationOutcome names the tombstone
+# limit is a record line, not a check: errors.rs maps every ReadFailure to "Cassandra cannot serve the
+# request right now". The issue code `transient` and `Retry-After: 5` are pinned as today's answer, which
+# misleads for a condition lasting up to gc_grace_seconds (3 h); Alan decided (2026-12-04) to fix it after
+# Step 8 with a distinct issue code and retry time, and this file changes with that fix.
+# Defaults: FT_RESOURCES=1000, FT_CLIENTS=8, FT_RATE=0 (no limit), FT_PROBE=10, FT_DURATION=600 (the
+# most it waits for the limit), FT_COUNT_BOUND=30.
+check: the node runs the shipped commit-log mode (periodic) ... PASS
+check: setup: every create answered 2xx ... PASS
+check: count reached the tombstone limit under the load and answered 503 ... PASS
+check: every count answered 200 or 503, never a 500 or no answer ... PASS
+check: every count answered within 30 s ... PASS
+check: after the limit, count keeps answering 503 ... PASS
+check: every 503 is an OperationOutcome (issue code transient) with Retry-After: 5 ... PASS
+check: hfs keeps answering other requests: metadata, a read, a create, a search, another tenant's count ... PASS
+check: load: every update answered 200, or 409 after the retry budget ... PASS
+check: date scan pages to its end, or ends in a clean 503 ... PASS
+check: hfs logged the tombstone threshold (READ_TOO_MANY_TOMBSTONES) for each 503 count, within its request's time ... PASS
+check: the node log has the tombstone abort for this tenant's resources_by_type ('Scanned over N tombstones during query') ... PASS
+verdict: PASS

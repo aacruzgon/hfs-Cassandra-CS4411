@@ -1,0 +1,3 @@
+require_relative 'hfs_cassandra_test_kit/version'
+require_relative 'hfs_cassandra_test_kit/metadata'
+require_relative 'hfs_cassandra_test_kit/suite'

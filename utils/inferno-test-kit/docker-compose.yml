@@ -1,0 +1,48 @@
+# The kit's Inferno UI: the Inferno web app, its job worker, Redis and nginx.
+# Changed from inferno-template (cfbb19dd799d0e74c9307b016e9d7ef3fa869daf):
+# no hl7_validator_service and no fhirpath service, since no test calls
+# profile validation or FHIRPath (roadmap Step 8, "Inferno test kit");
+# memory limits on every service; nginx on 127.0.0.1 only, on
+# INFERNO_UI_PORT (default 4580) instead of port 80; Redis not published.
+# The headless run (`./run.sh execute`) needs none of these: it runs
+# `inferno execute` in one container from the same image (README.md).
+name: hfs-inferno-kit
+
+services:
+  inferno:
+    image: hfs-inferno-kit:local
+    build:
+      context: ./
+    environment:
+      INFERNO_HOST: http://localhost:${INFERNO_UI_PORT:-4580}
+    volumes:
+      - ./data:/opt/inferno/data
+    mem_limit: 768m
+    memswap_limit: 768m
+  worker:
+    image: hfs-inferno-kit:local
+    volumes:
+      - ./data:/opt/inferno/data
+    command: bundle exec sidekiq -r ./worker.rb
+    depends_on:
+      - redis
+    mem_limit: 768m
+    memswap_limit: 768m
+  nginx:
+    image: nginx:1.29.3
+    volumes:
+      - ./config/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:${INFERNO_UI_PORT:-4580}:80"
+    command: [nginx, '-g', 'daemon off;']
+    depends_on:
+      - inferno
+    mem_limit: 64m
+    memswap_limit: 64m
+  redis:
+    image: redis:8.2.3
+    volumes:
+      - ./data/redis:/data
+    command: redis-server --appendonly yes
+    mem_limit: 128m
+    memswap_limit: 128m

@@ -1,0 +1,63 @@
+# Inferno test kit for the Cassandra backend
+
+This is roadmap row 8.7 (`docs/Cassandra/development-roadmap.md`, Step 8, "Inferno test kit"): an
+[Inferno](https://inferno-framework.github.io/docs/) test kit, a Ruby gem outside the cargo workspace,
+that checks an HFS server on the Cassandra backend against what the design says it serves and refuses.
+Every test is written from one row of the rejection table in `docs/Cassandra/cassandra-discussion.md`
+("Scope: the Cassandra column of the capability matrix") and cites the FHIR R4 sentence it enforces.
+The citation is the test's description and its first message, so it is in the results JSON too.
+
+## Pins
+
+| What | Pin |
+| --- | --- |
+| Template | [`inferno-framework/inferno-template`](https://github.com/inferno-framework/inferno-template) at `cfbb19dd799d0e74c9307b016e9d7ef3fa869daf` (2026-09-08, "Update to Inferno Core v1.4.4 (#44)"). The template's only release, v0.0.3 (2022), predates Inferno Core 1.x, so the kit pins the commit. |
+| Inferno Core | `inferno_core` 1.4.4 (`Gemfile.lock`, sha256 `3c0af47e…b35d`) |
+| Ruby | 3.3.6, in the `ruby:3.3.6` image the `Dockerfile` builds from |
+
+Changed from the template: the example suite is replaced by this kit's suite; the validator
+(`hl7_validator_service`) and FHIRPath services are removed from `docker-compose.yml`, since no test calls
+profile validation or FHIRPath; every UI service has a memory limit; nginx listens on
+`127.0.0.1:${INFERNO_UI_PORT:-4580}` instead of port 80; the template's GitHub workflows, docs folder,
+requirements spreadsheet and example execution script are left out.
+
+## The four groups
+
+| Group | What it checks | Against PostgreSQL |
+| --- | --- | --- |
+| 1. Capability truth (`ct_*`) | `/metadata` lists only token, date and URI parameters, plus `_list` (and `_in` from R5); no `_text` or `_content`; no `searchInclude` or `searchRevInclude`; no modifier extension; `batch` and not `transaction`; no history interaction; `vread`, `readHistory` and `versioning: versioned` on every type; Patient's CRUD interactions and no conditional create, update or delete | fails by design where PostgreSQL's capability set differs |
+| 2. CRUD and versioning (`cv_*`) | create, read, update, vread, `If-Match` mismatch 412, delete then read 410, vread of the deleted version 410, revive, batch | must pass |
+| 3. Supported search (`ss_*`) | `_id`, identifier in its four forms, date prefixes, `_lastUpdated`, `_profile` and `_source`, the native sort, keyset paging through `next` links. Not the terminology modifiers (`coverage.md` C8) | must pass |
+| 4. Declared rejections (`dr_*`) | string and reference 400, `:exact` 400, `_sort` and `_offset` 400, a chain 400, `_has` with an unserved terminal 400, `_include`, `_revinclude`, `_text` and `_content` 501, a transaction Bundle 501; each with an OperationOutcome and a check that `/metadata` does not list it | fails by design: PostgreSQL serves these |
+
+Groups 1 and 4 agree row by row with `metadata_through_rest` and `step6_search_rejections_through_rest` in
+`crates/hfs/tests/cassandra_milestone_a.rs`; a disagreement between the two is a finding.
+
+## Running it
+
+Docker is the only requirement. `./setup.sh` builds the image and prepares the UI's database.
+
+Headless, which is what CI runs:
+
+```bash
+./run.sh execute http://127.0.0.1:58080 results-cassandra.json
+```
+
+This runs `inferno execute --suite hfs_cassandra --outputter json` in one container (768 MiB limit) on the
+host's network and writes the results JSON. The exit status is `inferno execute`'s: 0 when every test passed,
+3 when one failed. Add `-g 1` (or `-g 1 -g 2`) to run only some groups. HFS's `HFS_BASE_URL` must equal the URL
+given, because the paging test follows the `next` links HFS builds from it. The kit makes its own resources,
+with fresh ids and a fresh `_tag` on each run, so it can run against a server that already holds data; it never
+deletes anything but its own resources.
+
+The UI: `./run.sh`, then open `http://localhost:4580`. The UI's containers (Inferno, its worker, Redis and nginx)
+are limited to 1.7 GiB together. From inside them, HFS on the host is `http://host.docker.internal:58080`, so
+start HFS with `HFS_BASE_URL=http://host.docker.internal:58080` for the paging test to follow its links.
+
+Starting HFS on Cassandra or PostgreSQL is described in `docs/Cassandra/demo/README.md`; this kit uses the same
+port, 58080.
+
+## Results
+
+`results/` holds the results JSON of the runs recorded for the report (roadmap section 11): on Cassandra and on
+PostgreSQL, with the HFS commit each ran against.

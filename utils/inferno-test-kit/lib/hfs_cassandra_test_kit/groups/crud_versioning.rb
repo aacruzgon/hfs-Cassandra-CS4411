@@ -18,7 +18,8 @@ module HfsCassandraTestKit
                                        'unknown resource returns 404', "#{HTTP}#read").freeze
     UPDATE_STATUS = Spec.new('SHALL', 'If the interaction is successful, the server SHALL return either a 200 OK HTTP ' \
                                       'status code if the resource was updated, or a 201 Created status code if the ' \
-                                      'resource was created (or brought back to life/re-created)',
+                                      'resource was created (or brought back to life/re-created), with a Last-Modified ' \
+                                      'header, and an ETag header which contains the new versionId of the resource.',
                              "#{HTTP}#update").freeze
     PUT_FOR_IF_MATCH = 'the generic `put` (Inferno HTTP Client API), because `fhir_update` takes no headers and the ' \
                        'test must send `If-Match`.'.freeze
@@ -79,7 +80,10 @@ module HfsCassandraTestKit
               specs: [Spec.new('SHALL', 'The returned resource SHALL have an id element with a value that is the [id].',
                                "#{HTTP}#read"),
                       Spec.new('SHOULD', 'Servers SHOULD return an ETag header with the versionId of the resource (if ' \
-                                         'versioning is supported) and a Last-Modified header.', "#{HTTP}#read")] do
+                                         'versioning is supported) and a Last-Modified header.', "#{HTTP}#read")],
+              design: 'the ETag is a SHOULD in the spec; the kit fails a server without it because the design ' \
+                      'requires it ("Optimistic locking": "The ETag is the weak version id, `W/\"vid\"`", in ' \
+                      '"What the FHIR specification requires"), and If-Match depends on it.' do
       id, vid = create_patient('Read')
       fhir_read(:patient, id)
       assert_response_status(200)
@@ -128,7 +132,11 @@ module HfsCassandraTestKit
                                               'resource.', "#{HTTP}#concurrency"),
                       Spec.new('SHOULD', 'Any of these errors SHOULD be accompanied by an OperationOutcome resource ' \
                                          'providing additional detail concerning the issue.', "#{HTTP}#rejecting-updates")],
-              inferno: PUT_FOR_IF_MATCH do
+              inferno: PUT_FOR_IF_MATCH,
+              design: 'the OperationOutcome is a SHOULD in the spec; the kit requires it as HFS\'s convention ' \
+                      '(the repository\'s CLAUDE.md: "Server returns appropriate HTTP status codes and FHIR ' \
+                      'OperationOutcomes for errors"). The design\'s row says only "An `If-Match` mismatch returns ' \
+                      '412 and changes nothing".' do
       id, vid1 = create_patient('Current')
       fhir_update(patient('Current2', id:), id)
       assert_response_status(200)

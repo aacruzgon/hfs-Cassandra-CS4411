@@ -33,8 +33,6 @@ module HfsCassandraTestKit
                             "#{R4}/http.html#search").freeze
     IGNORE = Spec.new('SHOULD', 'In general, servers SHOULD ignore unknown or unsupported parameters for the following ' \
                                 'reasons:', "#{SEARCH}#errors").freeze
-    HONOR_PREFER = Spec.new('SHOULD', "Servers SHOULD honor the client's request, but are not required to do so.",
-                            "#{SEARCH}#errors").freeze
     NOT_REQUIRED = Spec.new('descriptive', 'Servers are not required to implement any of the standard search parameters ' \
                                            '(except for the _id parameter described above).', "#{SEARCH}#parameters").freeze
     CAN_CHOOSE = Spec.new('descriptive', 'Servers can choose when and where to implement parameter chaining, and when and ' \
@@ -93,7 +91,7 @@ module HfsCassandraTestKit
                     'OperationOutcome. That `gender` has no `:exact` is the spec\'s too (`:exact` is defined for string ' \
                     'parameters, search.html#modifiers); the design adds only that Cassandra serves `:exact` nowhere.' do |cs|
       gender = Array(statement_type(cs, 'Patient')['searchParam']).find { |p| p['name'] == 'gender' }
-      assert gender.nil? || !gender.key?('extension'), '/metadata declares modifiers on Patient gender'
+      assert !declared_modifiers(gender || {}).include?('exact'), '/metadata declares :exact on Patient gender'
     end
 
     rejection :dr_04_sort, '_sort other than the native order: Patient?_sort=birthdate is 400',

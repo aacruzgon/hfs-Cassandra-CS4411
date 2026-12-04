@@ -18,12 +18,18 @@ module HfsCassandraTestKit
 
     id :capability_truth
     title '1. Capability truth'
+    # Its tests read the statement ct_01 fetches (uses_request), so they run
+    # together: "run_as_group makes a group run as a single unit. When true,
+    # users will not be able to run any of the group's children individually"
+    # (Inferno docs, writing-tests/properties.html, "Run as Group").
+    run_as_group
     description <<~DESCRIPTION
       `GET /metadata` lists only token, date and URI search parameters, plus `_list` (and `_in` from R5),
       which REST resolves into `_id`; no string parameters, no reference parameters other than `_in`,
       no `_include` or `_revinclude`, no `transaction` interaction and no history interactions, while
       `vread`, `readHistory` and `versioning: versioned` stay. The first test fetches the statement and
-      the others read that same response (Inferno's `makes_request` / `uses_request`).
+      the others read that same response (Inferno's `makes_request` / `uses_request`), so the group
+      runs as one unit (`run_as_group`).
     DESCRIPTION
 
     DEFS = "#{R4}/capabilitystatement-definitions.html".freeze
@@ -123,18 +129,20 @@ module HfsCassandraTestKit
       assert with.empty?, "types with includes: #{with.first(20).inspect}"
     end
 
-    cited_test :ct_08_no_modifier_extension, 'No search parameter carries a modifier extension',
+    cited_test :ct_08_no_modifier_extension, 'No search parameter declares a modifier (HFS\'s modifier extension)',
                specs: [CAPABILITIES,
                        Spec.new('SHALL', 'Server SHALL reject any search request that contains is suffixed by a modifier ' \
                                          'that the server does not support for that parameter.',
                                 "#{R4}/search.html#modifiers")],
                design: 'the R4 CapabilityStatement has no element for modifiers; HFS declares them in an extension on ' \
-                       '`searchParam`, and Cassandra serves no modifier, so the design expects none declared.',
+                       "`searchParam` (`#{MODIFIER_EXTENSION}`, one per `valueCode`; " \
+                       '`SEARCH_MODIFIER_EXTENSION_URL` in `crates/rest/src/handlers/capabilities.rs`), and Cassandra ' \
+                       'serves no modifier, so the design expects none declared.',
                uses: :capability_statement do
       statement = statement_json
       with = statement_types(statement).flat_map { |t| Array(t['searchParam']) }
-        .select { |p| p.key?('extension') }.map { |p| p['name'] }.uniq
-      assert with.empty?, "parameters with a modifier extension: #{with.first(20).inspect}"
+        .select { |p| declared_modifiers(p).any? }.map { |p| p['name'] }.uniq
+      assert with.empty?, "parameters with #{MODIFIER_EXTENSION}: #{with.first(20).inspect}"
     end
 
     cited_test :ct_09_batch_not_transaction, 'The system interactions list batch and not transaction',
@@ -165,6 +173,10 @@ module HfsCassandraTestKit
                        Spec.new('descriptive', 'A flag for whether the server is able to return past versions as part of ' \
                                                'the vRead operation.',
                                 "#{DEFS}#CapabilityStatement.rest.resource.readHistory")],
+               design: 'the spec makes versioning a server\'s choice (the definition above only describes the flag); that ' \
+                       'every type lists `vread`, `readHistory: true` and `versioning: versioned` is the design\'s ' \
+                       '"Versioning (vread) | ○ | In scope", and ADR-aacruzgon-0025 keeps `readHistory` true without ' \
+                       'history interactions.',
                uses: :capability_statement do
       statement = statement_json
       ok = lambda do |t|
@@ -180,6 +192,9 @@ module HfsCassandraTestKit
                                                'create new identities on the server (that is, the client PUTs to a location ' \
                                                'where there is no existing resource).',
                                 "#{DEFS}#CapabilityStatement.rest.resource.updateCreate")],
+               design: 'the spec requires no interaction of a server beyond the statement itself; that Patient lists ' \
+                       'all six and `updateCreate: true` is the design\'s "CRUD | ○ | In scope" (the definitions above ' \
+                       'only describe the elements).',
                uses: :capability_statement do
       patient = statement_type(statement_json, 'Patient')
       missing = %w[read vread create update patch delete] - interaction_codes(patient)
@@ -195,6 +210,10 @@ module HfsCassandraTestKit
                                 "#{DEFS}#CapabilityStatement.rest.resource.conditionalUpdate"),
                        Spec.new('descriptive', 'A code that indicates how the server supports conditional delete.',
                                 "#{DEFS}#CapabilityStatement.rest.resource.conditionalDelete")],
+               design: "#{LISTS_ONLY_SERVED} The definitions above only describe the flags; that Patient states " \
+                       '`false`/`not-supported` explicitly, rather than leaving the elements out, is what HFS writes ' \
+                       '(`metadata_through_rest`) for the design\'s "Transaction bundles, conditional operations, ' \
+                       'conditional patch | ✗ | Not implemented".',
                uses: :capability_statement do
       patient = statement_type(statement_json, 'Patient')
       assert patient['conditionalCreate'] == false, "conditionalCreate is #{patient['conditionalCreate'].inspect}"
@@ -205,6 +224,11 @@ module HfsCassandraTestKit
     cited_test :ct_14_patient_control, 'Control: Patient lists _id, _lastUpdated, _profile, birthdate, identifier, typed',
                specs: Spec.new('SHALL', 'It SHALL be the same as the type in the search parameter definition.',
                                "#{DEFS}#CapabilityStatement.rest.resource.searchParam.type"),
+               note: 'the kit is R4-only, and on R4 it expects `_profile` as uri, as `search_statement_rows` in ' \
+                     '`crates/hfs/tests/cassandra_milestone_a.rs` does. On R5 ' \
+                     '"The _profile search parameter is defined as a reference type parameter." ' \
+                     '(https://hl7.org/fhir/R5/search.html#_profile), while HFS still lists it as uri ' \
+                     '(HeliosSoftware/hfs#3437), so this control would pass a listing the SHALL above forbids.',
                uses: :capability_statement do
       patient = statement_type(statement_json, 'Patient')
       wanted = %w[_id _lastUpdated _profile birthdate identifier]

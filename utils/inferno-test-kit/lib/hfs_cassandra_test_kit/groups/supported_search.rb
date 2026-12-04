@@ -129,8 +129,19 @@ module HfsCassandraTestKit
                         prefix('ne', 'the range of the search value does not fully contain the range of the target value'),
                         prefix('gt', 'the range above the search value intersects (i.e. overlaps) with the range of the ' \
                                      'target value'),
+                        prefix('lt', 'the range below the search value intersects (i.e. overlaps) with the range of the ' \
+                                     'target value'),
+                        prefix('ge', 'the range above the search value intersects (i.e. overlaps) with the range of the ' \
+                                     'target value, or the range of the search value fully contains the range of the ' \
+                                     'target value'),
+                        prefix('le', 'the range below the search value intersects (i.e. overlaps) with the range of the ' \
+                                     'target value or the range of the search value fully contains the range of the ' \
+                                     'target value'),
                         prefix('sa', 'the range of the search value does not overlap with the range of the target value, ' \
                                      'and the range above the search value contains the range of the target value'),
+                        # The R4 page reads "does overlap not with"; the quote keeps its words.
+                        prefix('eb', 'the range of the search value does overlap not with the range of the target ' \
+                                     'value, and the range below the search value contains the range of the target value'),
                         Spec.new('descriptive', 'If a parameter repeats, such as /Patient?language=FR&language=NL, then this ' \
                                                 'matches a patient who speaks both languages.', "#{SEARCH}#combining")] do
       seed_cohort
@@ -166,7 +177,10 @@ module HfsCassandraTestKit
 
     search_test :ss_06_native_sort, '_sort=-_lastUpdated, the native order, is served newest first',
                 specs: Spec.new('SHOULD', 'Servers can choose how to sort the return results, though they SHOULD honor ' \
-                                          'the _sort parameter.', "#{SEARCH}#conformance") do
+                                          'the _sort parameter.', "#{SEARCH}#conformance"),
+                design: 'the spec lets a server choose its order; that `-_lastUpdated` is honoured newest first is ' \
+                        'the design\'s native order ("Each search has one native order: `(last_updated DESC, id DESC)`"), ' \
+                        'so the kit fails a server that answers it in another order.' do
       seed_cohort
       search("Patient?#{cohort_tag}&_sort=-_lastUpdated")
       assert_status(200)
@@ -178,8 +192,8 @@ module HfsCassandraTestKit
 
     search_test :ss_07_paging, 'Keyset paging: _count=2 through next links gives every id once',
                 specs: [PAGING,
-                        Spec.new('SHALL', 'Servers SHALL NOT return more resources than requested, even if they don\'t ' \
-                                          'support paging, but may return less than the client requested.',
+                        Spec.new('SHALL NOT', 'Servers SHALL NOT return more resources than requested, even if they don\'t ' \
+                                              'support paging, but may return less than the client requested.',
                                  "#{SEARCH}#count")],
                 design: 'the spec gives the paging method (page links) but no sentence that the pages together hold ' \
                         'each match exactly once; no duplicate and no missing id is the roadmap\'s keyset-paging check ' \

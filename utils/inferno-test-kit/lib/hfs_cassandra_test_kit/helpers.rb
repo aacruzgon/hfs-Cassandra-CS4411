@@ -15,6 +15,12 @@ module HfsCassandraTestKit
   # sentence it enforces, quoted from the page it links.
   DESIGN = 'docs/Cassandra/cassandra-discussion.md, "Scope: the Cassandra column of the capability matrix"'.freeze
   R4 = 'https://hl7.org/fhir/R4'.freeze
+  # The extension HFS puts on a CapabilityStatement searchParam, one per
+  # modifier it serves, each with a valueCode: SEARCH_MODIFIER_EXTENSION_URL in
+  # crates/rest/src/handlers/capabilities.rs ("FHIR R4/R5
+  # CapabilityStatement.rest.resource.searchParam has no native `modifier`
+  # element").
+  MODIFIER_EXTENSION = 'http://heliossoftware.com/fhir/StructureDefinition/capabilitystatement-search-modifier'.freeze
 
   # Methods every test of the kit uses. They read the last request Inferno
   # stored, so a failure message shows what the server answered.
@@ -100,6 +106,11 @@ module HfsCassandraTestKit
 
     def search_params(entry)
       Array(entry['searchParam']).map { |p| [p['name'], p['type']] }
+    end
+
+    # The modifiers HFS declares on one searchParam entry.
+    def declared_modifiers(param)
+      Array(param['extension']).select { |e| e['url'] == MODIFIER_EXTENSION }.map { |e| e['valueCode'] }
     end
 
     def r5_or_later?(statement)

@@ -1,20 +1,20 @@
 [
   {
-    "id": "70297fbb-798c-47d7-8f3a-82254b272a97",
-    "created_at": "2026-12-04T04:13:04.643+00:00",
+    "id": "ef45a0dd-f78e-4287-8fe2-df23f8b37062",
+    "created_at": "2026-12-04T04:45:26.369+00:00",
     "inputs": [],
     "optional": false,
     "outputs": [],
     "requests": [],
     "result": "pass",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
     "test_suite_id": "hfs_cassandra",
-    "updated_at": "2026-12-04T04:13:04.643+00:00"
+    "updated_at": "2026-12-04T04:45:26.369+00:00"
   },
   {
-    "id": "e951b77d-d395-4537-a629-7a8c58da2391",
-    "created_at": "2026-12-04T04:13:04.644+00:00",
+    "id": "81647bc2-8497-4cb5-9a5f-f860994c190c",
+    "created_at": "2026-12-04T04:45:26.369+00:00",
     "inputs": [
       {
         "name": "url",
@@ -28,14 +28,14 @@
     "outputs": [],
     "requests": [],
     "result": "pass",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
     "test_suite_id": "hfs_cassandra",
-    "updated_at": "2026-12-04T04:13:04.644+00:00"
+    "updated_at": "2026-12-04T04:45:26.369+00:00"
   },
   {
-    "id": "f9c12cc7-abdd-4c3a-98bf-df9bb56fdec8",
-    "created_at": "2026-12-04T04:13:00.611+00:00",
+    "id": "333f4dda-df88-40e2-ab9d-6c16c2536e80",
+    "created_at": "2026-12-04T04:45:22.580+00:00",
     "inputs": [
       {
         "name": "url",
@@ -50,13 +50,13 @@
     "requests": [],
     "result": "pass",
     "test_group_id": "hfs_cassandra-capability_truth",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.611+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.580+00:00"
   },
   {
-    "id": "488c7024-4052-469e-9fd0-1cd28453286d",
-    "created_at": "2026-12-04T04:13:00.511+00:00",
+    "id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
+    "created_at": "2026-12-04T04:45:22.413+00:00",
     "inputs": [
       {
         "name": "url",
@@ -74,25 +74,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_01_metadata",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.511+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.413+00:00"
   },
   {
-    "id": "4efafea3-543f-435f-9469-8daae4a9fbb7",
-    "created_at": "2026-12-04T04:13:00.525+00:00",
+    "id": "01540c08-84b1-4036-b42a-ed7eef0268da",
+    "created_at": "2026-12-04T04:45:22.427+00:00",
     "inputs": [
       {
         "name": "url",
@@ -110,25 +110,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_02_search_type_everywhere",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.525+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.427+00:00"
   },
   {
-    "id": "63d9b034-cf41-4189-9620-fca4d12deed4",
-    "created_at": "2026-12-04T04:13:00.531+00:00",
+    "id": "6014a501-f4e6-4723-b661-7ebbbf4083b5",
+    "created_at": "2026-12-04T04:45:22.436+00:00",
     "inputs": [
       {
         "name": "url",
@@ -146,25 +146,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_03_only_token_date_uri",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.531+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.436+00:00"
   },
   {
-    "id": "07cf66d1-9025-47cb-98a6-8d9e6f028bde",
-    "created_at": "2026-12-04T04:13:00.537+00:00",
+    "id": "15e1949a-5134-485e-a44d-e0fb703a6726",
+    "created_at": "2026-12-04T04:45:22.447+00:00",
     "inputs": [
       {
         "name": "url",
@@ -182,25 +182,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_04_no_text_or_content",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.537+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.447+00:00"
   },
   {
-    "id": "0e8a2204-2c7a-41d0-8425-3d82d60da322",
-    "created_at": "2026-12-04T04:13:00.544+00:00",
+    "id": "7acd77ad-246a-498a-b3af-a20da1e1fb58",
+    "created_at": "2026-12-04T04:45:22.461+00:00",
     "inputs": [
       {
         "name": "url",
@@ -218,25 +218,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_05_list_everywhere",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.544+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.461+00:00"
   },
   {
-    "id": "8f29e483-a822-4017-bf67-aa51913b70e5",
-    "created_at": "2026-12-04T04:13:00.560+00:00",
+    "id": "28fb15db-b3e4-4cfd-a419-c70ef56dc2b6",
+    "created_at": "2026-12-04T04:45:22.480+00:00",
     "inputs": [
       {
         "name": "url",
@@ -254,25 +254,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_06_in_from_r5",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.560+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.480+00:00"
   },
   {
-    "id": "b7e41f47-9fba-4324-919e-6d403bd2ebf5",
-    "created_at": "2026-12-04T04:13:00.568+00:00",
+    "id": "a67a05c2-c24e-494d-a9f2-94e7d9350031",
+    "created_at": "2026-12-04T04:45:22.488+00:00",
     "inputs": [
       {
         "name": "url",
@@ -290,25 +290,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_07_no_includes",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.568+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.488+00:00"
   },
   {
-    "id": "4e33fa16-4069-429d-99ef-a0cc25b6e468",
-    "created_at": "2026-12-04T04:13:00.574+00:00",
+    "id": "442b0748-6e72-474a-bb78-cd62d0e5012b",
+    "created_at": "2026-12-04T04:45:22.500+00:00",
     "inputs": [
       {
         "name": "url",
@@ -318,7 +318,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#capabilities: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" | SHALL https://hl7.org/fhir/R4/search.html#modifiers: \"Server SHALL reject any search request that contains is suffixed by a modifier that the server does not support for that parameter.\". Design row: `:contains`, `:text`, `:not`, `:missing`, `:of-type`, `:text-advanced`, and `:above`/`:below` on a URI parameter (✗: \"Rejected with 400\"); `:exact` modifier (○: \"Not implementable: FHIR defines it for string only, and string search is ✗. The REST layer already returns 400 for `:exact` on any other type; we repeat the check.\"). Design, not a spec requirement: the R4 CapabilityStatement has no element for modifiers; HFS declares them in an extension on `searchParam`, and Cassandra serves no modifier, so the design expects none declared.",
+        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#capabilities: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" | SHALL https://hl7.org/fhir/R4/search.html#modifiers: \"Server SHALL reject any search request that contains is suffixed by a modifier that the server does not support for that parameter.\". Design row: `:contains`, `:text`, `:not`, `:missing`, `:of-type`, `:text-advanced`, and `:above`/`:below` on a URI parameter (✗: \"Rejected with 400\"); `:exact` modifier (○: \"Not implementable: FHIR defines it for string only, and string search is ✗. The REST layer already returns 400 for `:exact` on any other type; we repeat the check.\"). Design, not a spec requirement: the R4 CapabilityStatement has no element for modifiers; HFS declares them in an extension on `searchParam` (`http://heliossoftware.com/fhir/StructureDefinition/capabilitystatement-search-modifier`, one per `valueCode`; `SEARCH_MODIFIER_EXTENSION_URL` in `crates/rest/src/handlers/capabilities.rs`), and Cassandra serves no modifier, so the design expects none declared.",
         "type": "info"
       }
     ],
@@ -326,25 +326,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_08_no_modifier_extension",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.574+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.500+00:00"
   },
   {
-    "id": "1006b809-f83c-4908-a779-1c977ff85572",
-    "created_at": "2026-12-04T04:13:00.580+00:00",
+    "id": "d5cbdcb3-72ed-4a0f-ab51-8dcfa6783162",
+    "created_at": "2026-12-04T04:45:22.518+00:00",
     "inputs": [
       {
         "name": "url",
@@ -362,25 +362,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_09_batch_not_transaction",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.580+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.518+00:00"
   },
   {
-    "id": "288236e7-1df5-44bf-81dc-ef6d48ccbabc",
-    "created_at": "2026-12-04T04:13:00.584+00:00",
+    "id": "b04c9d1b-b7a7-4348-828c-a44627a9810b",
+    "created_at": "2026-12-04T04:45:22.540+00:00",
     "inputs": [
       {
         "name": "url",
@@ -398,25 +398,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_10_no_history",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.584+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.540+00:00"
   },
   {
-    "id": "0a66d74c-308d-4415-8848-ef1e290fdd6d",
-    "created_at": "2026-12-04T04:13:00.589+00:00",
+    "id": "373edacc-fc7a-4718-8cf8-bc1d9ef4dc3a",
+    "created_at": "2026-12-04T04:45:22.554+00:00",
     "inputs": [
       {
         "name": "url",
@@ -426,7 +426,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#capabilities: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.readHistory: \"A flag for whether the server is able to return past versions as part of the vRead operation.\". Design row: Versioning (vread) (○: \"In scope\").",
+        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#capabilities: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.readHistory: \"A flag for whether the server is able to return past versions as part of the vRead operation.\". Design row: Versioning (vread) (○: \"In scope\"). Design, not a spec requirement: the spec makes versioning a server's choice (the definition above only describes the flag); that every type lists `vread`, `readHistory: true` and `versioning: versioned` is the design's \"Versioning (vread) | ○ | In scope\", and ADR-aacruzgon-0025 keeps `readHistory` true without history interactions.",
         "type": "info"
       }
     ],
@@ -434,25 +434,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_11_vread_versioned",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.589+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.554+00:00"
   },
   {
-    "id": "fd9cc719-7a66-47dd-a14b-e8d6ec10601a",
-    "created_at": "2026-12-04T04:13:00.595+00:00",
+    "id": "ae1a5a2d-14f8-4aff-a5c3-d72d60b1811a",
+    "created_at": "2026-12-04T04:45:22.563+00:00",
     "inputs": [
       {
         "name": "url",
@@ -462,7 +462,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#capabilities: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.interaction: \"Identifies a restful operation supported by the solution.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.updateCreate: \"A flag to indicate that the server allows or needs to allow the client to create new identities on the server (that is, the client PUTs to a location where there is no existing resource).\". Design row: CRUD (○: \"In scope\"); Versioning (vread) (○: \"In scope\"); Optimistic locking (○: \"In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap\").",
+        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#capabilities: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.interaction: \"Identifies a restful operation supported by the solution.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.updateCreate: \"A flag to indicate that the server allows or needs to allow the client to create new identities on the server (that is, the client PUTs to a location where there is no existing resource).\". Design row: CRUD (○: \"In scope\"); Versioning (vread) (○: \"In scope\"); Optimistic locking (○: \"In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap\"). Design, not a spec requirement: the spec requires no interaction of a server beyond the statement itself; that Patient lists all six and `updateCreate: true` is the design's \"CRUD | ○ | In scope\" (the definitions above only describe the elements).",
         "type": "info"
       }
     ],
@@ -470,25 +470,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_12_patient_crud",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.595+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.563+00:00"
   },
   {
-    "id": "54b1ec09-ac85-4864-b357-d7623f7800fe",
-    "created_at": "2026-12-04T04:13:00.600+00:00",
+    "id": "09a926d9-fd2f-4220-8e36-57e87fc93562",
+    "created_at": "2026-12-04T04:45:22.568+00:00",
     "inputs": [
       {
         "name": "url",
@@ -498,7 +498,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#capabilities: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.conditionalCreate: \"A flag that indicates that the server supports conditional create.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.conditionalUpdate: \"A flag that indicates that the server supports conditional update.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.conditionalDelete: \"A code that indicates how the server supports conditional delete.\". Design row: Transaction bundles, conditional operations, conditional patch (✗: \"Not implemented\").",
+        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#capabilities: \"Applications SHALL return a resource that describes the functionality of the server end-point.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.conditionalCreate: \"A flag that indicates that the server supports conditional create.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.conditionalUpdate: \"A flag that indicates that the server supports conditional update.\" | descriptive https://hl7.org/fhir/R4/capabilitystatement-definitions.html#CapabilityStatement.rest.resource.conditionalDelete: \"A code that indicates how the server supports conditional delete.\". Design row: Transaction bundles, conditional operations, conditional patch (✗: \"Not implemented\"). Design, not a spec requirement: that the statement lists only what the server serves is the design's reading of \"describes the functionality\" (cassandra-discussion.md, \"Consistency, failure handling and rejection\": otherwise \"a Cassandra deployment would therefore over-advertise\"); the spec has no sentence that forbids listing something the server refuses. The definitions above only describe the flags; that Patient states `false`/`not-supported` explicitly, rather than leaving the elements out, is what HFS writes (`metadata_through_rest`) for the design's \"Transaction bundles, conditional operations, conditional patch | ✗ | Not implemented\".",
         "type": "info"
       }
     ],
@@ -506,25 +506,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_13_no_conditional",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.600+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.568+00:00"
   },
   {
-    "id": "6b43c2d3-a94e-4578-baa2-b73df4eea34f",
-    "created_at": "2026-12-04T04:13:00.610+00:00",
+    "id": "088ba1ee-68e2-4c64-8de8-2b2dd436fb63",
+    "created_at": "2026-12-04T04:45:22.578+00:00",
     "inputs": [
       {
         "name": "url",
@@ -542,25 +542,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ce189808-746b-494d-8508-662f936975f0",
+        "id": "d1a2d058-1a71-4ef7-96e8-d28c593749c5",
         "direction": "outgoing",
         "index": 1,
-        "result_id": "488c7024-4052-469e-9fd0-1cd28453286d",
+        "result_id": "9c5f7143-28f9-40d0-bf28-7130edf7cae7",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.513+00:00",
+        "timestamp": "2026-12-04T04:45:22.414+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-capability_truth-ct_14_patient_control",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.610+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.578+00:00"
   },
   {
-    "id": "cf6eeb5e-b024-4518-8111-437f06690481",
-    "created_at": "2026-12-04T04:13:01.104+00:00",
+    "id": "df7e5e65-661a-4031-835b-54e261e2718b",
+    "created_at": "2026-12-04T04:45:23.060+00:00",
     "inputs": [
       {
         "name": "url",
@@ -575,13 +575,13 @@
     "requests": [],
     "result": "pass",
     "test_group_id": "hfs_cassandra-crud_versioning",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:01.104+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.060+00:00"
   },
   {
-    "id": "f06f155d-9ff1-44cd-941b-5d4a6a8bd15e",
-    "created_at": "2026-12-04T04:13:00.639+00:00",
+    "id": "58f6fdf1-f45e-49cc-95fa-cf012aa05866",
+    "created_at": "2026-12-04T04:45:22.611+00:00",
     "inputs": [
       {
         "name": "url",
@@ -599,25 +599,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "0a1a822f-1017-4361-b1c8-9458cb72beef",
+        "id": "954c33d7-bcbd-4435-9a3e-a460fc497c75",
         "direction": "outgoing",
         "index": 2,
-        "result_id": "f06f155d-9ff1-44cd-941b-5d4a6a8bd15e",
+        "result_id": "58f6fdf1-f45e-49cc-95fa-cf012aa05866",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:00.640+00:00",
+        "timestamp": "2026-12-04T04:45:22.613+00:00",
         "url": "http://127.0.0.1:58180/Patient",
         "verb": "post"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_01_create",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.639+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.611+00:00"
   },
   {
-    "id": "8b0baf3b-09bb-4bf7-b928-01a2d08b9fec",
-    "created_at": "2026-12-04T04:13:00.681+00:00",
+    "id": "997b57ab-ad15-4854-9e4f-16c392c3f034",
+    "created_at": "2026-12-04T04:45:22.651+00:00",
     "inputs": [
       {
         "name": "url",
@@ -627,7 +627,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#read: \"The returned resource SHALL have an id element with a value that is the [id].\" | SHOULD https://hl7.org/fhir/R4/http.html#read: \"Servers SHOULD return an ETag header with the versionId of the resource (if versioning is supported) and a Last-Modified header.\". Design row: CRUD (○: \"In scope\"); Optimistic locking (○: \"In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap\").",
+        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#read: \"The returned resource SHALL have an id element with a value that is the [id].\" | SHOULD https://hl7.org/fhir/R4/http.html#read: \"Servers SHOULD return an ETag header with the versionId of the resource (if versioning is supported) and a Last-Modified header.\". Design row: CRUD (○: \"In scope\"); Optimistic locking (○: \"In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap\"). Design, not a spec requirement: the ETag is a SHOULD in the spec; the kit fails a server without it because the design requires it (\"Optimistic locking\": \"The ETag is the weak version id, `W/\\\"vid\\\"`\", in \"What the FHIR specification requires\"), and If-Match depends on it.",
         "type": "info"
       }
     ],
@@ -635,35 +635,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "1101d9c2-a896-432b-a099-8e31c112601d",
+        "id": "6849b974-06b4-4fd7-ac7b-083efd1a25fc",
         "direction": "outgoing",
         "index": 3,
-        "result_id": "8b0baf3b-09bb-4bf7-b928-01a2d08b9fec",
+        "result_id": "997b57ab-ad15-4854-9e4f-16c392c3f034",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:00.683+00:00",
+        "timestamp": "2026-12-04T04:45:22.652+00:00",
         "url": "http://127.0.0.1:58180/Patient",
         "verb": "post"
       },
       {
-        "id": "8d9141aa-dfd2-4306-8081-367eb570db05",
+        "id": "8fcd85b7-d2b9-471d-a1dd-960c00c6b8bd",
         "direction": "outgoing",
         "index": 4,
-        "result_id": "8b0baf3b-09bb-4bf7-b928-01a2d08b9fec",
+        "result_id": "997b57ab-ad15-4854-9e4f-16c392c3f034",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.685+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-676f-70e4-8c2c-cf6de14168e5",
+        "timestamp": "2026-12-04T04:45:22.654+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-094a-73f7-b85f-27c183c6ebcf",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_02_read",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.681+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.651+00:00"
   },
   {
-    "id": "1bc9b675-1561-44e6-9466-46ce5b6fbd93",
-    "created_at": "2026-12-04T04:13:00.747+00:00",
+    "id": "d2a2893b-b695-4293-b107-66a249cfa286",
+    "created_at": "2026-12-04T04:45:22.709+00:00",
     "inputs": [
       {
         "name": "url",
@@ -673,7 +673,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#update: \"If the interaction is successful, the server SHALL return either a 200 OK HTTP status code if the resource was updated, or a 201 Created status code if the resource was created (or brought back to life/re-created)\" | descriptive https://hl7.org/fhir/R4/http.html#concurrency: \"If the version id given in the If-Match header does not match, the server returns a 412 Precondition Failed status code instead of updating the resource.\". Design row: CRUD (○: \"In scope\"); Optimistic locking (○: \"In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap\").",
+        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#update: \"If the interaction is successful, the server SHALL return either a 200 OK HTTP status code if the resource was updated, or a 201 Created status code if the resource was created (or brought back to life/re-created), with a Last-Modified header, and an ETag header which contains the new versionId of the resource.\" | descriptive https://hl7.org/fhir/R4/http.html#concurrency: \"If the version id given in the If-Match header does not match, the server returns a 412 Precondition Failed status code instead of updating the resource.\". Design row: CRUD (○: \"In scope\"); Optimistic locking (○: \"In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap\").",
         "type": "info"
       }
     ],
@@ -681,45 +681,45 @@
     "outputs": [],
     "requests": [
       {
-        "id": "8b3d0d24-06be-4326-90d7-b13f0ce1c666",
+        "id": "7e9b135c-61de-4747-a32f-099d99c6b150",
         "direction": "outgoing",
         "index": 5,
-        "result_id": "1bc9b675-1561-44e6-9466-46ce5b6fbd93",
+        "result_id": "d2a2893b-b695-4293-b107-66a249cfa286",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:00.749+00:00",
+        "timestamp": "2026-12-04T04:45:22.710+00:00",
         "url": "http://127.0.0.1:58180/Patient",
         "verb": "post"
       },
       {
-        "id": "5481a0e1-79a7-4490-a80a-0d704adb0506",
+        "id": "caaee70c-ef85-4e0d-a3c7-97b110f2dc30",
         "direction": "outgoing",
         "index": 6,
-        "result_id": "1bc9b675-1561-44e6-9466-46ce5b6fbd93",
+        "result_id": "d2a2893b-b695-4293-b107-66a249cfa286",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.751+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6791-76be-be0f-734c2d212f79",
+        "timestamp": "2026-12-04T04:45:22.712+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0961-70db-bfaa-e322a7c77e39",
         "verb": "put"
       },
       {
-        "id": "b97b21cf-c446-4ebb-847a-f6bd5f5ae772",
+        "id": "9d4dd849-3228-4e19-a9fa-1d7c9a21cf59",
         "direction": "outgoing",
         "index": 7,
-        "result_id": "1bc9b675-1561-44e6-9466-46ce5b6fbd93",
+        "result_id": "d2a2893b-b695-4293-b107-66a249cfa286",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.753+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6791-76be-be0f-734c2d212f79",
+        "timestamp": "2026-12-04T04:45:22.713+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0961-70db-bfaa-e322a7c77e39",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_03_update",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.747+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.709+00:00"
   },
   {
-    "id": "1a60edc4-1827-43e1-87eb-379dec71327d",
-    "created_at": "2026-12-04T04:13:00.804+00:00",
+    "id": "dac64fa6-d4bb-43ed-8c21-154adac1a697",
+    "created_at": "2026-12-04T04:45:22.766+00:00",
     "inputs": [
       {
         "name": "url",
@@ -737,55 +737,55 @@
     "outputs": [],
     "requests": [
       {
-        "id": "f08b64a4-fbef-47a3-a78d-c8a2d420ad75",
+        "id": "626ea25a-6da0-4c38-94c6-a4ce4d7523d2",
         "direction": "outgoing",
         "index": 8,
-        "result_id": "1a60edc4-1827-43e1-87eb-379dec71327d",
+        "result_id": "dac64fa6-d4bb-43ed-8c21-154adac1a697",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:00.805+00:00",
+        "timestamp": "2026-12-04T04:45:22.767+00:00",
         "url": "http://127.0.0.1:58180/Patient",
         "verb": "post"
       },
       {
-        "id": "4edcd919-7f66-4a56-a3ad-6fd03424499c",
+        "id": "2143fcd9-f4a6-4b4d-b760-05fd01cd71fc",
         "direction": "outgoing",
         "index": 9,
-        "result_id": "1a60edc4-1827-43e1-87eb-379dec71327d",
+        "result_id": "dac64fa6-d4bb-43ed-8c21-154adac1a697",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.807+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-67d5-70be-8c21-d1a2713de917",
+        "timestamp": "2026-12-04T04:45:22.769+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-099d-72c9-8cd0-c53656f7f054",
         "verb": "put"
       },
       {
-        "id": "63695e1c-bf3e-4f9a-9e15-b6312656d411",
+        "id": "0b186ffa-ab91-4668-804c-19d3e73a3159",
         "direction": "outgoing",
         "index": 10,
-        "result_id": "1a60edc4-1827-43e1-87eb-379dec71327d",
+        "result_id": "dac64fa6-d4bb-43ed-8c21-154adac1a697",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.809+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-67d5-70be-8c21-d1a2713de917/_history/1",
+        "timestamp": "2026-12-04T04:45:22.771+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-099d-72c9-8cd0-c53656f7f054/_history/1",
         "verb": "get"
       },
       {
-        "id": "8c8bbe23-4245-478c-ba45-6450c5cb1e64",
+        "id": "c1541d23-557a-443a-8cab-0f7df6883239",
         "direction": "outgoing",
         "index": 11,
-        "result_id": "1a60edc4-1827-43e1-87eb-379dec71327d",
+        "result_id": "dac64fa6-d4bb-43ed-8c21-154adac1a697",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.811+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-67d5-70be-8c21-d1a2713de917/_history/2",
+        "timestamp": "2026-12-04T04:45:22.773+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-099d-72c9-8cd0-c53656f7f054/_history/2",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_04_vread",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.804+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.766+00:00"
   },
   {
-    "id": "ef4d28dc-6a54-46a4-97f1-fe95ed794898",
-    "created_at": "2026-12-04T04:13:00.861+00:00",
+    "id": "96c17e1d-c25b-4656-9a61-b0bd4fcce101",
+    "created_at": "2026-12-04T04:45:22.825+00:00",
     "inputs": [
       {
         "name": "url",
@@ -795,7 +795,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: descriptive https://hl7.org/fhir/R4/http.html#concurrency: \"If the version id given in the If-Match header does not match, the server returns a 412 Precondition Failed status code instead of updating the resource.\" | SHOULD https://hl7.org/fhir/R4/http.html#rejecting-updates: \"Any of these errors SHOULD be accompanied by an OperationOutcome resource providing additional detail concerning the issue.\". Design row: Optimistic locking (○: \"In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap\").",
+        "message": "Spec: descriptive https://hl7.org/fhir/R4/http.html#concurrency: \"If the version id given in the If-Match header does not match, the server returns a 412 Precondition Failed status code instead of updating the resource.\" | SHOULD https://hl7.org/fhir/R4/http.html#rejecting-updates: \"Any of these errors SHOULD be accompanied by an OperationOutcome resource providing additional detail concerning the issue.\". Design row: Optimistic locking (○: \"In scope: `If-Match` mismatch is 412 at the REST layer; a lost concurrent-write race is 409 from our compare-and-swap\"). Design, not a spec requirement: the OperationOutcome is a SHOULD in the spec; the kit requires it as HFS's convention (the repository's CLAUDE.md: \"Server returns appropriate HTTP status codes and FHIR OperationOutcomes for errors\"). The design's row says only \"An `If-Match` mismatch returns 412 and changes nothing\".",
         "type": "info"
       }
     ],
@@ -803,55 +803,55 @@
     "outputs": [],
     "requests": [
       {
-        "id": "fb741c84-d45a-45bf-9502-2e860c9c5a51",
+        "id": "62b3ccfa-2d88-4711-b00d-a8805fca50c9",
         "direction": "outgoing",
         "index": 12,
-        "result_id": "ef4d28dc-6a54-46a4-97f1-fe95ed794898",
+        "result_id": "96c17e1d-c25b-4656-9a61-b0bd4fcce101",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:00.862+00:00",
+        "timestamp": "2026-12-04T04:45:22.825+00:00",
         "url": "http://127.0.0.1:58180/Patient",
         "verb": "post"
       },
       {
-        "id": "a6d8b53f-ed44-4343-8461-1cb86d3b2cb0",
+        "id": "fcd3f1e0-8b13-46e3-b29e-bc96cfc1eb1a",
         "direction": "outgoing",
         "index": 13,
-        "result_id": "ef4d28dc-6a54-46a4-97f1-fe95ed794898",
+        "result_id": "96c17e1d-c25b-4656-9a61-b0bd4fcce101",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.864+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6812-7746-a1bb-a6014c1ca24e",
+        "timestamp": "2026-12-04T04:45:22.828+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-09db-7541-b0e8-c1f598774fde",
         "verb": "put"
       },
       {
-        "id": "384ea407-e3e0-4552-9e08-7f18aa59aa32",
+        "id": "95c9dc6c-9d52-416a-b259-647da8f23979",
         "direction": "outgoing",
         "index": 14,
-        "result_id": "ef4d28dc-6a54-46a4-97f1-fe95ed794898",
+        "result_id": "96c17e1d-c25b-4656-9a61-b0bd4fcce101",
         "status": 412,
-        "timestamp": "2026-12-04T04:13:00.865+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6812-7746-a1bb-a6014c1ca24e",
+        "timestamp": "2026-12-04T04:45:22.830+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-09db-7541-b0e8-c1f598774fde",
         "verb": "put"
       },
       {
-        "id": "f94b00bc-ddde-4301-963c-22d6c2fcead0",
+        "id": "8dd67f79-34f7-4b63-b534-e9048ab536ea",
         "direction": "outgoing",
         "index": 15,
-        "result_id": "ef4d28dc-6a54-46a4-97f1-fe95ed794898",
+        "result_id": "96c17e1d-c25b-4656-9a61-b0bd4fcce101",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.866+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6812-7746-a1bb-a6014c1ca24e",
+        "timestamp": "2026-12-04T04:45:22.837+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-09db-7541-b0e8-c1f598774fde",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_05_if_match_412",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.861+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.825+00:00"
   },
   {
-    "id": "04b7b9a4-ce4c-4b46-b7c1-ba4fe9421483",
-    "created_at": "2026-12-04T04:13:00.921+00:00",
+    "id": "8b3704eb-7025-4504-bc5e-80274211e2f0",
+    "created_at": "2026-12-04T04:45:22.903+00:00",
     "inputs": [
       {
         "name": "url",
@@ -869,45 +869,45 @@
     "outputs": [],
     "requests": [
       {
-        "id": "3b5507d3-5ce0-413d-8b5c-f9667bca33ed",
+        "id": "dd5228fa-12d1-4852-8169-d2e3fb9a4fae",
         "direction": "outgoing",
         "index": 16,
-        "result_id": "04b7b9a4-ce4c-4b46-b7c1-ba4fe9421483",
+        "result_id": "8b3704eb-7025-4504-bc5e-80274211e2f0",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:00.922+00:00",
+        "timestamp": "2026-12-04T04:45:22.908+00:00",
         "url": "http://127.0.0.1:58180/Patient",
         "verb": "post"
       },
       {
-        "id": "1292d6b8-8daa-4242-878d-9f95539d3326",
+        "id": "849fff46-4d44-4a53-8ddb-bfb75f0a58d0",
         "direction": "outgoing",
         "index": 17,
-        "result_id": "04b7b9a4-ce4c-4b46-b7c1-ba4fe9421483",
+        "result_id": "8b3704eb-7025-4504-bc5e-80274211e2f0",
         "status": 204,
-        "timestamp": "2026-12-04T04:13:00.927+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6849-734b-93cf-c843ac69c286",
+        "timestamp": "2026-12-04T04:45:22.910+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0a27-7505-b6cd-2c12ff48848e",
         "verb": "delete"
       },
       {
-        "id": "6c6210b0-2138-4224-b58e-6c3dea2b671f",
+        "id": "8b4944fc-c7ba-4303-abd6-745ac0781b95",
         "direction": "outgoing",
         "index": 18,
-        "result_id": "04b7b9a4-ce4c-4b46-b7c1-ba4fe9421483",
+        "result_id": "8b3704eb-7025-4504-bc5e-80274211e2f0",
         "status": 410,
-        "timestamp": "2026-12-04T04:13:00.933+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6849-734b-93cf-c843ac69c286",
+        "timestamp": "2026-12-04T04:45:22.911+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0a27-7505-b6cd-2c12ff48848e",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_06_delete_then_410",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.921+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.903+00:00"
   },
   {
-    "id": "5fb2a275-9688-425b-b240-cbd61e4f5b99",
-    "created_at": "2026-12-04T04:13:00.943+00:00",
+    "id": "b7279d6c-0d0f-4db1-a7ce-33d3aa4fdbcf",
+    "created_at": "2026-12-04T04:45:22.918+00:00",
     "inputs": [
       {
         "name": "url",
@@ -925,25 +925,25 @@
     "outputs": [],
     "requests": [
       {
-        "id": "c132e6f3-66f2-4a43-bd2e-191c3f93f00e",
+        "id": "1e9dc879-de40-48bd-a5d1-360ba0ff748a",
         "direction": "outgoing",
         "index": 19,
-        "result_id": "5fb2a275-9688-425b-b240-cbd61e4f5b99",
+        "result_id": "b7279d6c-0d0f-4db1-a7ce-33d3aa4fdbcf",
         "status": 404,
-        "timestamp": "2026-12-04T04:13:00.944+00:00",
-        "url": "http://127.0.0.1:58180/Patient/never-created-9e6476e3fe",
+        "timestamp": "2026-12-04T04:45:22.919+00:00",
+        "url": "http://127.0.0.1:58180/Patient/never-created-b9a7bf41fd",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_07_unknown_404",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.943+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.918+00:00"
   },
   {
-    "id": "a0640ce9-f440-4fce-bbb5-a83a02d16ceb",
-    "created_at": "2026-12-04T04:13:00.993+00:00",
+    "id": "0329b7fc-3d42-43e2-809b-6b7e80088a96",
+    "created_at": "2026-12-04T04:45:22.959+00:00",
     "inputs": [
       {
         "name": "url",
@@ -961,55 +961,55 @@
     "outputs": [],
     "requests": [
       {
-        "id": "f481d663-aec4-48a4-8d3f-c90024087134",
+        "id": "db228d21-ba31-4faf-a7e6-7f0f4e1ad910",
         "direction": "outgoing",
         "index": 20,
-        "result_id": "a0640ce9-f440-4fce-bbb5-a83a02d16ceb",
+        "result_id": "0329b7fc-3d42-43e2-809b-6b7e80088a96",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:00.994+00:00",
+        "timestamp": "2026-12-04T04:45:22.963+00:00",
         "url": "http://127.0.0.1:58180/Patient",
         "verb": "post"
       },
       {
-        "id": "17f4f293-6be1-43a2-8995-7ffcc1f635bc",
+        "id": "54817c48-2e10-420d-844a-712739cb8300",
         "direction": "outgoing",
         "index": 21,
-        "result_id": "a0640ce9-f440-4fce-bbb5-a83a02d16ceb",
+        "result_id": "0329b7fc-3d42-43e2-809b-6b7e80088a96",
         "status": 204,
-        "timestamp": "2026-12-04T04:13:00.996+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6897-7111-acb1-befb50f97ca2",
+        "timestamp": "2026-12-04T04:45:22.967+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0a6a-715c-b45d-736cca1c2eb0",
         "verb": "delete"
       },
       {
-        "id": "21e4d892-ce95-48f2-b742-4cee85a4fdb4",
+        "id": "d2bc2c14-e86a-432f-87c5-53ae7dee108d",
         "direction": "outgoing",
         "index": 22,
-        "result_id": "a0640ce9-f440-4fce-bbb5-a83a02d16ceb",
+        "result_id": "0329b7fc-3d42-43e2-809b-6b7e80088a96",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:00.997+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6897-7111-acb1-befb50f97ca2/_history/1",
+        "timestamp": "2026-12-04T04:45:22.970+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0a6a-715c-b45d-736cca1c2eb0/_history/1",
         "verb": "get"
       },
       {
-        "id": "205876f9-eeb3-4812-918d-298f05466fec",
+        "id": "ddd2aba0-9188-446f-890b-696e8ec7cb88",
         "direction": "outgoing",
         "index": 23,
-        "result_id": "a0640ce9-f440-4fce-bbb5-a83a02d16ceb",
+        "result_id": "0329b7fc-3d42-43e2-809b-6b7e80088a96",
         "status": 410,
-        "timestamp": "2026-12-04T04:13:01.001+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-6897-7111-acb1-befb50f97ca2/_history/2",
+        "timestamp": "2026-12-04T04:45:22.971+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0a6a-715c-b45d-736cca1c2eb0/_history/2",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_08_vread_deleted_410",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:00.993+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:22.959+00:00"
   },
   {
-    "id": "054c4d1c-7694-4398-8013-b30d63d70652",
-    "created_at": "2026-12-04T04:13:01.073+00:00",
+    "id": "412cb410-6842-42bd-9cdd-85bd90a52152",
+    "created_at": "2026-12-04T04:45:23.022+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1019,7 +1019,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#update: \"If the interaction is successful, the server SHALL return either a 200 OK HTTP status code if the resource was updated, or a 201 Created status code if the resource was created (or brought back to life/re-created)\". Design row: CRUD (○: \"In scope\").",
+        "message": "Spec: SHALL https://hl7.org/fhir/R4/http.html#update: \"If the interaction is successful, the server SHALL return either a 200 OK HTTP status code if the resource was updated, or a 201 Created status code if the resource was created (or brought back to life/re-created), with a Last-Modified header, and an ETag header which contains the new versionId of the resource.\". Design row: CRUD (○: \"In scope\").",
         "type": "info"
       }
     ],
@@ -1027,55 +1027,55 @@
     "outputs": [],
     "requests": [
       {
-        "id": "bbe8a0b0-c587-4bb5-9467-afe4c05d7e3b",
+        "id": "d27aa6eb-54b9-4d7f-be97-85a7cb58cc25",
         "direction": "outgoing",
         "index": 24,
-        "result_id": "054c4d1c-7694-4398-8013-b30d63d70652",
+        "result_id": "412cb410-6842-42bd-9cdd-85bd90a52152",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.073+00:00",
+        "timestamp": "2026-12-04T04:45:23.023+00:00",
         "url": "http://127.0.0.1:58180/Patient",
         "verb": "post"
       },
       {
-        "id": "a663e30e-ce55-4300-9d50-19f2c9cfd96a",
+        "id": "efc94cae-8710-4053-98ed-70511995c2a0",
         "direction": "outgoing",
         "index": 25,
-        "result_id": "054c4d1c-7694-4398-8013-b30d63d70652",
+        "result_id": "412cb410-6842-42bd-9cdd-85bd90a52152",
         "status": 204,
-        "timestamp": "2026-12-04T04:13:01.075+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-68cd-7055-b342-65aca7a9df76",
+        "timestamp": "2026-12-04T04:45:23.025+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0aa1-7573-8d12-2f7f25797909",
         "verb": "delete"
       },
       {
-        "id": "2a695290-b5ec-4af2-8e26-92fc2049777f",
+        "id": "e0d6f066-22c3-42d4-8f62-aebdc10e36db",
         "direction": "outgoing",
         "index": 26,
-        "result_id": "054c4d1c-7694-4398-8013-b30d63d70652",
+        "result_id": "412cb410-6842-42bd-9cdd-85bd90a52152",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.075+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-68cd-7055-b342-65aca7a9df76",
+        "timestamp": "2026-12-04T04:45:23.027+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0aa1-7573-8d12-2f7f25797909",
         "verb": "put"
       },
       {
-        "id": "946658e9-af66-4e19-b0aa-21c78f228fe0",
+        "id": "88be1e90-cf7e-413c-aef0-b0b4b9381198",
         "direction": "outgoing",
         "index": 27,
-        "result_id": "054c4d1c-7694-4398-8013-b30d63d70652",
+        "result_id": "412cb410-6842-42bd-9cdd-85bd90a52152",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.076+00:00",
-        "url": "http://127.0.0.1:58180/Patient/01a23f41-68cd-7055-b342-65aca7a9df76",
+        "timestamp": "2026-12-04T04:45:23.028+00:00",
+        "url": "http://127.0.0.1:58180/Patient/01a23f5f-0aa1-7573-8d12-2f7f25797909",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_09_revive",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:01.073+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.022+00:00"
   },
   {
-    "id": "f62c17ff-aadd-4ddd-a7de-b2da4b3d12a9",
-    "created_at": "2026-12-04T04:13:01.101+00:00",
+    "id": "b64eac0c-7a19-42f0-b250-0bfc0cf585e2",
+    "created_at": "2026-12-04T04:45:23.055+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1093,35 +1093,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "092f7c18-4ff6-4a83-bd10-4e04e2530edf",
+        "id": "f0bfef7e-af54-4566-808e-f567790a2bfe",
         "direction": "outgoing",
         "index": 28,
-        "result_id": "f62c17ff-aadd-4ddd-a7de-b2da4b3d12a9",
+        "result_id": "b64eac0c-7a19-42f0-b250-0bfc0cf585e2",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.102+00:00",
+        "timestamp": "2026-12-04T04:45:23.056+00:00",
         "url": "http://127.0.0.1:58180/",
         "verb": "post"
       },
       {
-        "id": "465b25d1-396c-4e71-a575-d3ade83e760d",
+        "id": "51521878-9180-4588-93a1-04981d3530a9",
         "direction": "outgoing",
         "index": 29,
-        "result_id": "f62c17ff-aadd-4ddd-a7de-b2da4b3d12a9",
+        "result_id": "b64eac0c-7a19-42f0-b250-0bfc0cf585e2",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.103+00:00",
-        "url": "http://127.0.0.1:58180/Patient/batch-ea10cf935d",
+        "timestamp": "2026-12-04T04:45:23.058+00:00",
+        "url": "http://127.0.0.1:58180/Patient/batch-8c7fbc54db",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-crud_versioning-cv_10_batch",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:01.101+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.055+00:00"
   },
   {
-    "id": "fad8fb0f-a186-4a46-9f23-60baf44b9653",
-    "created_at": "2026-12-04T04:13:02.386+00:00",
+    "id": "53be913b-dc6d-4036-8682-4c478f2bd300",
+    "created_at": "2026-12-04T04:45:24.089+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1136,13 +1136,13 @@
     "requests": [],
     "result": "pass",
     "test_group_id": "hfs_cassandra-supported_search",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:02.386+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:24.089+00:00"
   },
   {
-    "id": "30344eca-9891-4912-afac-100f77122d9d",
-    "created_at": "2026-12-04T04:13:01.204+00:00",
+    "id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
+    "created_at": "2026-12-04T04:45:23.143+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1160,95 +1160,95 @@
     "outputs": [],
     "requests": [
       {
-        "id": "93a62ed2-8653-42af-a7a7-421c95ade21c",
+        "id": "729fc43f-2228-4957-a7e1-aa8528a5f675",
         "direction": "outgoing",
         "index": 30,
-        "result_id": "30344eca-9891-4912-afac-100f77122d9d",
+        "result_id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.205+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-a-4c48fd93a3",
+        "timestamp": "2026-12-04T04:45:23.144+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-a-c71d79ae53",
         "verb": "put"
       },
       {
-        "id": "7ab88575-f12b-4b00-86ef-1763628e1fb4",
+        "id": "cd238c29-cd33-4ff8-a620-f5eaa16d7c1d",
         "direction": "outgoing",
         "index": 31,
-        "result_id": "30344eca-9891-4912-afac-100f77122d9d",
+        "result_id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.209+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-b-4c48fd93a3",
+        "timestamp": "2026-12-04T04:45:23.147+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-b-c71d79ae53",
         "verb": "put"
       },
       {
-        "id": "927f8143-1d18-4df4-b2bf-fd50114b7a26",
+        "id": "35cadcc7-a749-4dd1-bc35-b94749f4af71",
         "direction": "outgoing",
         "index": 32,
-        "result_id": "30344eca-9891-4912-afac-100f77122d9d",
+        "result_id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.213+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-c-4c48fd93a3",
+        "timestamp": "2026-12-04T04:45:23.153+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-c-c71d79ae53",
         "verb": "put"
       },
       {
-        "id": "33d82fa0-fb9e-40d1-a6b9-183d727d818a",
+        "id": "688362c0-cbde-4bdc-abd8-58b911c518cd",
         "direction": "outgoing",
         "index": 33,
-        "result_id": "30344eca-9891-4912-afac-100f77122d9d",
+        "result_id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.215+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-d-4c48fd93a3",
+        "timestamp": "2026-12-04T04:45:23.158+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-d-c71d79ae53",
         "verb": "put"
       },
       {
-        "id": "a135c844-6f4f-4079-a79f-177ff1a47048",
+        "id": "ca553e47-47fc-43c5-a5e2-53ef752d8ae9",
         "direction": "outgoing",
         "index": 34,
-        "result_id": "30344eca-9891-4912-afac-100f77122d9d",
+        "result_id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.218+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-e-4c48fd93a3",
+        "timestamp": "2026-12-04T04:45:23.160+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-e-c71d79ae53",
         "verb": "put"
       },
       {
-        "id": "e6217c89-0843-4a13-87ce-fae35df55668",
+        "id": "431b1286-d71b-47cb-aa24-f948cee41de6",
         "direction": "outgoing",
         "index": 35,
-        "result_id": "30344eca-9891-4912-afac-100f77122d9d",
+        "result_id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.222+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_id=ss-a-4c48fd93a3",
+        "timestamp": "2026-12-04T04:45:23.161+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_id=ss-a-c71d79ae53",
         "verb": "get"
       },
       {
-        "id": "dc2365c0-fb81-4d22-8f97-6848b2ab7116",
+        "id": "2e47c5e7-182a-41c1-852c-de9714c5324d",
         "direction": "outgoing",
         "index": 36,
-        "result_id": "30344eca-9891-4912-afac-100f77122d9d",
+        "result_id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.231+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_id=ss-a-4c48fd93a3%2Css-b-4c48fd93a3",
+        "timestamp": "2026-12-04T04:45:23.162+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_id=ss-a-c71d79ae53%2Css-b-c71d79ae53",
         "verb": "get"
       },
       {
-        "id": "33248b58-a5c1-4e2d-aa5a-bb495610e392",
+        "id": "d0bd2875-c1f6-442b-86b2-8eb28aaea931",
         "direction": "outgoing",
         "index": 37,
-        "result_id": "30344eca-9891-4912-afac-100f77122d9d",
+        "result_id": "67c674bc-86ff-4da9-ba2e-9e843dde15fa",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.237+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_id=SS-A-4C48FD93A3",
+        "timestamp": "2026-12-04T04:45:23.168+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_id=SS-A-C71D79AE53",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-supported_search-ss_01_id",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:01.204+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.143+00:00"
   },
   {
-    "id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
-    "created_at": "2026-12-04T04:13:01.417+00:00",
+    "id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
+    "created_at": "2026-12-04T04:45:23.309+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1266,125 +1266,125 @@
     "outputs": [],
     "requests": [
       {
-        "id": "bcc6d16b-8ab9-4fc4-9483-2c5fa51d94ad",
+        "id": "d41d73f4-ebfa-4379-95e2-4e713323f3d2",
         "direction": "outgoing",
         "index": 38,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.419+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-a-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.310+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-a-5c0880cc6b",
         "verb": "put"
       },
       {
-        "id": "4d27023b-032e-4f4e-a048-4334820e1102",
+        "id": "0a430275-e488-44ae-97b5-ebae0686c716",
         "direction": "outgoing",
         "index": 39,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.423+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-b-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.313+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-b-5c0880cc6b",
         "verb": "put"
       },
       {
-        "id": "ac050468-43f6-49b4-a9c7-4e2de6bdaba7",
+        "id": "35309076-92e8-4525-8b65-378d32b8cf12",
         "direction": "outgoing",
         "index": 40,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.426+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-c-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.315+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-c-5c0880cc6b",
         "verb": "put"
       },
       {
-        "id": "09caf09b-85c8-44dd-8bdd-601bb50dc852",
+        "id": "d2119e60-47d5-46e7-b207-354633d1539e",
         "direction": "outgoing",
         "index": 41,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.429+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-d-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.322+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-d-5c0880cc6b",
         "verb": "put"
       },
       {
-        "id": "5b1e69dd-df18-4e0a-833b-71378810b5b1",
+        "id": "f613f74d-c662-4c76-8e1e-001a07d7969c",
         "direction": "outgoing",
         "index": 42,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.431+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-e-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.324+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-e-5c0880cc6b",
         "verb": "put"
       },
       {
-        "id": "6ae291ae-48ca-4fc3-ae46-643c67e5a8c9",
+        "id": "078379c6-cf17-4f83-bd74-5bcbe519009e",
         "direction": "outgoing",
         "index": 43,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.432+00:00",
-        "url": "http://127.0.0.1:58180/Patient?identifier=urn%3Ahfs-inferno-kit%3Amrn%7Ca-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.327+00:00",
+        "url": "http://127.0.0.1:58180/Patient?identifier=urn%3Ahfs-inferno-kit%3Amrn%7Ca-5c0880cc6b",
         "verb": "get"
       },
       {
-        "id": "830005b4-3d27-4526-afa7-f038da680827",
+        "id": "4b18cd6e-85b4-4aa8-8efa-382c3aa1f544",
         "direction": "outgoing",
         "index": 44,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.434+00:00",
-        "url": "http://127.0.0.1:58180/Patient?identifier=a-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.329+00:00",
+        "url": "http://127.0.0.1:58180/Patient?identifier=a-5c0880cc6b",
         "verb": "get"
       },
       {
-        "id": "941d7cd9-0cba-4659-b366-7078a1d15072",
+        "id": "24583e8c-915a-4d17-a912-c7440870ceb3",
         "direction": "outgoing",
         "index": 45,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.435+00:00",
-        "url": "http://127.0.0.1:58180/Patient?identifier=%7Ce-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.331+00:00",
+        "url": "http://127.0.0.1:58180/Patient?identifier=%7Ce-5c0880cc6b",
         "verb": "get"
       },
       {
-        "id": "ce4a5569-b483-47c0-90ea-07d7140a1c15",
+        "id": "c02dae98-d1ec-4475-856d-9b067e657257",
         "direction": "outgoing",
         "index": 46,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.436+00:00",
-        "url": "http://127.0.0.1:58180/Patient?identifier=%7Ca-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.332+00:00",
+        "url": "http://127.0.0.1:58180/Patient?identifier=%7Ca-5c0880cc6b",
         "verb": "get"
       },
       {
-        "id": "6b1dd882-0d22-4ed1-a5a2-473225b18251",
+        "id": "2424b5a3-7cb5-4e20-862d-11981506d1e9",
         "direction": "outgoing",
         "index": 47,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.439+00:00",
-        "url": "http://127.0.0.1:58180/Patient?identifier=urn%3Ahfs-inferno-kit%3Amrn%7Ce-bfcc01dbd9",
+        "timestamp": "2026-12-04T04:45:23.333+00:00",
+        "url": "http://127.0.0.1:58180/Patient?identifier=urn%3Ahfs-inferno-kit%3Amrn%7Ce-5c0880cc6b",
         "verb": "get"
       },
       {
-        "id": "72e39b30-8705-455b-9b27-d05750088d5f",
+        "id": "dc38e7d0-9e1e-4096-bcd9-d8b72374aa95",
         "direction": "outgoing",
         "index": 48,
-        "result_id": "c791dc2a-dfaa-432e-aead-bbc8c9467b0a",
+        "result_id": "96f58dad-40fe-4f57-83bf-d41f9ef83c53",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.441+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cbfcc01dbd9&identifier=urn%3Ahfs-inferno-kit%3Amrn%7C",
+        "timestamp": "2026-12-04T04:45:23.336+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C5c0880cc6b&identifier=urn%3Ahfs-inferno-kit%3Amrn%7C",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-supported_search-ss_02_identifier",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:01.417+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.309+00:00"
   },
   {
-    "id": "8e31efde-50b9-4a66-9696-6de58d587261",
-    "created_at": "2026-12-04T04:13:01.686+00:00",
+    "id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
+    "created_at": "2026-12-04T04:45:23.546+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1394,7 +1394,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: descriptive, prefix eq https://hl7.org/fhir/R4/search.html#prefix: \"the range of the search value fully contains the range of the target value\" | descriptive, prefix ne https://hl7.org/fhir/R4/search.html#prefix: \"the range of the search value does not fully contain the range of the target value\" | descriptive, prefix gt https://hl7.org/fhir/R4/search.html#prefix: \"the range above the search value intersects (i.e. overlaps) with the range of the target value\" | descriptive, prefix sa https://hl7.org/fhir/R4/search.html#prefix: \"the range of the search value does not overlap with the range of the target value, and the range above the search value contains the range of the target value\" | descriptive https://hl7.org/fhir/R4/search.html#combining: \"If a parameter repeats, such as /Patient?language=FR&language=NL, then this matches a patient who speaks both languages.\". Design row: Date search (○: \"In scope, including `_lastUpdated`\").",
+        "message": "Spec: descriptive, prefix eq https://hl7.org/fhir/R4/search.html#prefix: \"the range of the search value fully contains the range of the target value\" | descriptive, prefix ne https://hl7.org/fhir/R4/search.html#prefix: \"the range of the search value does not fully contain the range of the target value\" | descriptive, prefix gt https://hl7.org/fhir/R4/search.html#prefix: \"the range above the search value intersects (i.e. overlaps) with the range of the target value\" | descriptive, prefix lt https://hl7.org/fhir/R4/search.html#prefix: \"the range below the search value intersects (i.e. overlaps) with the range of the target value\" | descriptive, prefix ge https://hl7.org/fhir/R4/search.html#prefix: \"the range above the search value intersects (i.e. overlaps) with the range of the target value, or the range of the search value fully contains the range of the target value\" | descriptive, prefix le https://hl7.org/fhir/R4/search.html#prefix: \"the range below the search value intersects (i.e. overlaps) with the range of the target value or the range of the search value fully contains the range of the target value\" | descriptive, prefix sa https://hl7.org/fhir/R4/search.html#prefix: \"the range of the search value does not overlap with the range of the target value, and the range above the search value contains the range of the target value\" | descriptive, prefix eb https://hl7.org/fhir/R4/search.html#prefix: \"the range of the search value does overlap not with the range of the target value, and the range below the search value contains the range of the target value\" | descriptive https://hl7.org/fhir/R4/search.html#combining: \"If a parameter repeats, such as /Patient?language=FR&language=NL, then this matches a patient who speaks both languages.\". Design row: Date search (○: \"In scope, including `_lastUpdated`\").",
         "type": "info"
       }
     ],
@@ -1402,185 +1402,185 @@
     "outputs": [],
     "requests": [
       {
-        "id": "12ef593c-1429-4e25-8332-d60f845e4b6e",
+        "id": "85aa932d-bcdc-4b17-829d-331ae503e1f9",
         "direction": "outgoing",
         "index": 49,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.691+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-a-22b24d6b75",
+        "timestamp": "2026-12-04T04:45:23.547+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-a-69a02636f5",
         "verb": "put"
       },
       {
-        "id": "2833d60f-81df-46e2-83a6-d4b6803233ce",
+        "id": "9ca6d1c0-18a9-4ecd-ae02-eb267c166122",
         "direction": "outgoing",
         "index": 50,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.693+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-b-22b24d6b75",
+        "timestamp": "2026-12-04T04:45:23.550+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-b-69a02636f5",
         "verb": "put"
       },
       {
-        "id": "3200fd54-0991-4322-8d93-8962ef1da600",
+        "id": "81862095-b63e-4a45-a58d-664d9cecedbb",
         "direction": "outgoing",
         "index": 51,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.697+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-c-22b24d6b75",
+        "timestamp": "2026-12-04T04:45:23.554+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-c-69a02636f5",
         "verb": "put"
       },
       {
-        "id": "f524ef83-4530-4946-93a1-4ffe48047539",
+        "id": "0790c766-f665-456a-9b9e-a7669a9c4d12",
         "direction": "outgoing",
         "index": 52,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.701+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-d-22b24d6b75",
+        "timestamp": "2026-12-04T04:45:23.556+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-d-69a02636f5",
         "verb": "put"
       },
       {
-        "id": "25c322b3-5818-4f7c-b50e-30bf0e5bb67c",
+        "id": "f9be4df0-fb8c-4cc7-aa66-8565bd4f3e62",
         "direction": "outgoing",
         "index": 53,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.705+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-e-22b24d6b75",
+        "timestamp": "2026-12-04T04:45:23.558+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-e-69a02636f5",
         "verb": "put"
       },
       {
-        "id": "118ae02a-fea8-44c3-99f4-1113aa53ba6f",
+        "id": "d84b45fe-cbc7-415d-9cd1-e4bfff2b095a",
         "direction": "outgoing",
         "index": 54,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.706+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=1985",
+        "timestamp": "2026-12-04T04:45:23.560+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=1985",
         "verb": "get"
       },
       {
-        "id": "c8ec0510-6314-4f1e-afb0-48b98b0a15c0",
+        "id": "b02f734f-75c0-4748-91c2-395250d0812f",
         "direction": "outgoing",
         "index": 55,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.710+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=eq2000",
+        "timestamp": "2026-12-04T04:45:23.561+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=eq2000",
         "verb": "get"
       },
       {
-        "id": "1d95e0fd-9598-48e7-9e6e-3e2e24d59992",
+        "id": "c0c68216-1ae7-487a-bcc4-c06d72b4c3b3",
         "direction": "outgoing",
         "index": 56,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.711+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=2000-02",
+        "timestamp": "2026-12-04T04:45:23.562+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=2000-02",
         "verb": "get"
       },
       {
-        "id": "17ba0376-6df3-4da1-9386-1bd213263467",
+        "id": "4ecc9c84-122b-4a4d-b300-b6f8efdf26ee",
         "direction": "outgoing",
         "index": 57,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.716+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=ne1985-06-20",
+        "timestamp": "2026-12-04T04:45:23.563+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=ne1985-06-20",
         "verb": "get"
       },
       {
-        "id": "46015b0a-9cca-434e-b9e2-c2db0e0ee543",
+        "id": "009ca85b-b5b7-4f28-9446-a73e68301d41",
         "direction": "outgoing",
         "index": 58,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.721+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=gt2000-02-29",
+        "timestamp": "2026-12-04T04:45:23.565+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=gt2000-02-29",
         "verb": "get"
       },
       {
-        "id": "4c851b66-60a4-4fa8-b2e4-da3dc7843f73",
+        "id": "dbe74555-5314-478d-a3ab-0716e8028ff2",
         "direction": "outgoing",
         "index": 59,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.728+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=lt1985-06-20",
+        "timestamp": "2026-12-04T04:45:23.566+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=lt1985-06-20",
         "verb": "get"
       },
       {
-        "id": "8c8f1064-8556-4602-a4c0-944b619ef2ae",
+        "id": "33a30310-2b34-4a8b-aca0-6debca337cbd",
         "direction": "outgoing",
         "index": 60,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.740+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=ge2000-02-29",
+        "timestamp": "2026-12-04T04:45:23.567+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=ge2000-02-29",
         "verb": "get"
       },
       {
-        "id": "86a564fe-e893-467c-b0e1-f8d27a57ca69",
+        "id": "6ddf3583-2a79-4553-90b0-15867a5e983d",
         "direction": "outgoing",
         "index": 61,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.745+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=le1985-06-20",
+        "timestamp": "2026-12-04T04:45:23.568+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=le1985-06-20",
         "verb": "get"
       },
       {
-        "id": "b799dcaa-67ec-41b6-bac2-98ff1df5a9de",
+        "id": "2e3951ed-6134-4b08-b735-a9bcc7c79d61",
         "direction": "outgoing",
         "index": 62,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.752+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=sa2000-01-01",
+        "timestamp": "2026-12-04T04:45:23.569+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=sa2000-01-01",
         "verb": "get"
       },
       {
-        "id": "c33a1066-0a33-418d-8a37-2899015a45ba",
+        "id": "310d91c9-0027-4dad-9305-3f29672c103e",
         "direction": "outgoing",
         "index": 63,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.763+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=eb1960-01-16",
+        "timestamp": "2026-12-04T04:45:23.570+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=eb1960-01-16",
         "verb": "get"
       },
       {
-        "id": "8d45d319-fb42-4b18-bc0a-b433d1242a49",
+        "id": "a3b0c42f-1173-4582-9ec8-b5611c42a5cf",
         "direction": "outgoing",
         "index": 64,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.763+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=ge1960&birthdate=lt2000",
+        "timestamp": "2026-12-04T04:45:23.571+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=ge1960&birthdate=lt2000",
         "verb": "get"
       },
       {
-        "id": "dfe06723-83f6-45c6-b53b-ceb782942c1d",
+        "id": "bf4127e6-d099-4b2b-8aa4-8580079e57f0",
         "direction": "outgoing",
         "index": 65,
-        "result_id": "8e31efde-50b9-4a66-9696-6de58d587261",
+        "result_id": "6a486cba-4a51-47bb-bdcf-6a51023ed004",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.771+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C22b24d6b75&birthdate=1985%2C1945",
+        "timestamp": "2026-12-04T04:45:23.572+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_tag=urn%3Ahfs-inferno-kit%3Acohort%7C69a02636f5&birthdate=1985%2C1945",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-supported_search-ss_03_date_prefixes",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:01.686+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.546+00:00"
   },
   {
-    "id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
-    "created_at": "2026-12-04T04:13:01.900+00:00",
+    "id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
+    "created_at": "2026-12-04T04:45:23.674+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1598,95 +1598,95 @@
     "outputs": [],
     "requests": [
       {
-        "id": "be51926e-4d05-4f6b-8836-305672e6ae1a",
+        "id": "8a43385f-fb3a-4223-aba5-2b93d9bfae39",
         "direction": "outgoing",
         "index": 66,
-        "result_id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
+        "result_id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.901+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-a-5c375d2efb",
+        "timestamp": "2026-12-04T04:45:23.677+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-a-addf39aa8d",
         "verb": "put"
       },
       {
-        "id": "fff5b556-3368-4920-8f2e-6045d5f85bac",
+        "id": "b5ae3b5e-6f8b-4a8b-8744-8257b154f465",
         "direction": "outgoing",
         "index": 67,
-        "result_id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
+        "result_id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.902+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-b-5c375d2efb",
+        "timestamp": "2026-12-04T04:45:23.687+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-b-addf39aa8d",
         "verb": "put"
       },
       {
-        "id": "6ae176a2-d3a0-4888-a51a-b1c7be21a062",
+        "id": "77473748-c9e7-4640-90fa-518aab3db572",
         "direction": "outgoing",
         "index": 68,
-        "result_id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
+        "result_id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.904+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-c-5c375d2efb",
+        "timestamp": "2026-12-04T04:45:23.693+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-c-addf39aa8d",
         "verb": "put"
       },
       {
-        "id": "a95a2db4-c937-4065-996c-fc335c4c8ea1",
+        "id": "6be1413b-52fb-4eb9-af42-c58e2afcaad9",
         "direction": "outgoing",
         "index": 69,
-        "result_id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
+        "result_id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.905+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-d-5c375d2efb",
+        "timestamp": "2026-12-04T04:45:23.694+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-d-addf39aa8d",
         "verb": "put"
       },
       {
-        "id": "ad5c511c-b19b-499c-b04e-132763455de7",
+        "id": "8f329bb8-438f-424a-9587-5e1f11d394b9",
         "direction": "outgoing",
         "index": 70,
-        "result_id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
+        "result_id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:01.906+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-e-5c375d2efb",
+        "timestamp": "2026-12-04T04:45:23.695+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-e-addf39aa8d",
         "verb": "put"
       },
       {
-        "id": "38e23e82-5190-408a-ad11-08de240ce4ed",
+        "id": "18e719fa-1a06-4136-bc2f-3507f434c17a",
         "direction": "outgoing",
         "index": 71,
-        "result_id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
+        "result_id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.908+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_lastUpdated=ge2026-12-04T04%3A13%3A01.789Z&_tag=urn%3Ahfs-inferno-kit%3Acohort%7C5c375d2efb",
+        "timestamp": "2026-12-04T04:45:23.698+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_lastUpdated=ge2026-12-04T04%3A45%3A23.576Z&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Caddf39aa8d",
         "verb": "get"
       },
       {
-        "id": "553eacb8-aaed-4338-9a1d-8b1b3842b0be",
+        "id": "a61a001d-4c8b-4323-9e3f-737acd222a7e",
         "direction": "outgoing",
         "index": 72,
-        "result_id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
+        "result_id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.909+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_lastUpdated=lt2026-12-04T04%3A13%3A01.789Z&_tag=urn%3Ahfs-inferno-kit%3Acohort%7C5c375d2efb",
+        "timestamp": "2026-12-04T04:45:23.702+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_lastUpdated=lt2026-12-04T04%3A45%3A23.576Z&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Caddf39aa8d",
         "verb": "get"
       },
       {
-        "id": "8c11e5f9-39e3-4864-997e-7cdf6a575844",
+        "id": "d62d6d77-e157-4d96-987c-7d98c1e5471d",
         "direction": "outgoing",
         "index": 73,
-        "result_id": "1d57fe7d-96fe-498a-b525-1cf7a274ee3a",
+        "result_id": "8345ee91-f20a-449f-95ae-73c91e3798dd",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:01.910+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_lastUpdated=gt2000-01-01&_tag=urn%3Ahfs-inferno-kit%3Acohort%7C5c375d2efb",
+        "timestamp": "2026-12-04T04:45:23.706+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_lastUpdated=gt2000-01-01&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Caddf39aa8d",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-supported_search-ss_04_last_updated",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:01.900+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.674+00:00"
   },
   {
-    "id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
-    "created_at": "2026-12-04T04:13:02.030+00:00",
+    "id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
+    "created_at": "2026-12-04T04:45:23.820+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1704,105 +1704,105 @@
     "outputs": [],
     "requests": [
       {
-        "id": "a22af2c3-75d8-4e0f-b0b5-7c2a6bc4e366",
+        "id": "3243d8b3-5778-45f6-af95-05deb7841a7d",
         "direction": "outgoing",
         "index": 74,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.035+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-a-3d0dbb7ae2",
+        "timestamp": "2026-12-04T04:45:23.820+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-a-8be85fff7d",
         "verb": "put"
       },
       {
-        "id": "e24b4292-8d04-49f9-b8bc-033156cc9042",
+        "id": "5a5361a8-5033-4ea3-ba62-0d0c71cd0893",
         "direction": "outgoing",
         "index": 75,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.049+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-b-3d0dbb7ae2",
+        "timestamp": "2026-12-04T04:45:23.822+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-b-8be85fff7d",
         "verb": "put"
       },
       {
-        "id": "1408c977-27d7-4cdc-bcb7-ef853d7c6d67",
+        "id": "669ce864-309b-402b-8f94-e11ec3f19cb6",
         "direction": "outgoing",
         "index": 76,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.055+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-c-3d0dbb7ae2",
+        "timestamp": "2026-12-04T04:45:23.823+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-c-8be85fff7d",
         "verb": "put"
       },
       {
-        "id": "5ef6fc72-e255-4ace-ad87-7eac8668a8be",
+        "id": "9ad7fe29-5879-445e-8bd1-a4fb3ae374a6",
         "direction": "outgoing",
         "index": 77,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.070+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-d-3d0dbb7ae2",
+        "timestamp": "2026-12-04T04:45:23.824+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-d-8be85fff7d",
         "verb": "put"
       },
       {
-        "id": "f688d5ac-c172-41a0-9dfc-faedc695d977",
+        "id": "1f1d68b2-e22f-43c1-9b89-31fa104b92ba",
         "direction": "outgoing",
         "index": 78,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.076+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-e-3d0dbb7ae2",
+        "timestamp": "2026-12-04T04:45:23.826+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-e-8be85fff7d",
         "verb": "put"
       },
       {
-        "id": "61a9adc3-cbd3-475e-b1ca-f36f3c8e7b8f",
+        "id": "45d964b0-5095-4eae-b6ef-3ecfb897989e",
         "direction": "outgoing",
         "index": 79,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.083+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_profile=http%3A%2F%2Fexample.org%2Fhfs-inferno-kit%2F3d0dbb7ae2%2Fprofile",
+        "timestamp": "2026-12-04T04:45:23.827+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_profile=http%3A%2F%2Fexample.org%2Fhfs-inferno-kit%2F8be85fff7d%2Fprofile",
         "verb": "get"
       },
       {
-        "id": "90da7f1b-c66a-447e-b6d2-7746d4dbaef4",
+        "id": "3ee58848-6f38-4a09-bcc6-8a83fb7aaf20",
         "direction": "outgoing",
         "index": 80,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.084+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_source=urn%3Ahfs-inferno-kit%3A3d0dbb7ae2%3Asource",
+        "timestamp": "2026-12-04T04:45:23.828+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_source=urn%3Ahfs-inferno-kit%3A8be85fff7d%3Asource",
         "verb": "get"
       },
       {
-        "id": "25981945-7017-4728-abe6-742c4a7189ba",
+        "id": "ce0da01a-1641-4f1b-a6dd-f0999cb7fb50",
         "direction": "outgoing",
         "index": 81,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.085+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_profile=http%3A%2F%2Fexample.org%2Fhfs-inferno-kit%2F3d0dbb7ae2%2F",
+        "timestamp": "2026-12-04T04:45:23.829+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_profile=http%3A%2F%2Fexample.org%2Fhfs-inferno-kit%2F8be85fff7d%2F",
         "verb": "get"
       },
       {
-        "id": "63503611-d6d5-40b4-95f8-48b94fe8c2b3",
+        "id": "cefbc0f7-403a-4090-930f-c905bfe15c8f",
         "direction": "outgoing",
         "index": 82,
-        "result_id": "61b13133-edb1-4caa-8bf1-5e4e0905cb65",
+        "result_id": "02939f15-9d94-4b76-a10f-9f2cfb4180f3",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.092+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_profile=HTTP%3A%2F%2FEXAMPLE.ORG%2FHFS-INFERNO-KIT%2F3D0DBB7AE2%2FPROFILE",
+        "timestamp": "2026-12-04T04:45:23.830+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_profile=HTTP%3A%2F%2FEXAMPLE.ORG%2FHFS-INFERNO-KIT%2F8BE85FFF7D%2FPROFILE",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-supported_search-ss_05_uri",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:02.030+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.820+00:00"
   },
   {
-    "id": "9bf41c75-aba2-4a45-8219-0f0149106b3f",
-    "created_at": "2026-12-04T04:13:02.200+00:00",
+    "id": "7ed68151-c41c-46f4-986e-e0936ee4d468",
+    "created_at": "2026-12-04T04:45:23.934+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1812,7 +1812,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHOULD https://hl7.org/fhir/R4/search.html#conformance: \"Servers can choose how to sort the return results, though they SHOULD honor the _sort parameter.\". Design row: Offset pagination; single- and multi-field sorting (✗: \"Not supported. Each search has one native order: `(last_updated DESC, id DESC)` … `_sort` is accepted only when it equals the native order: absent, or `-_lastUpdated` where that is native (C9, ADR-aacruzgon-0027)\").",
+        "message": "Spec: SHOULD https://hl7.org/fhir/R4/search.html#conformance: \"Servers can choose how to sort the return results, though they SHOULD honor the _sort parameter.\". Design row: Offset pagination; single- and multi-field sorting (✗: \"Not supported. Each search has one native order: `(last_updated DESC, id DESC)` … `_sort` is accepted only when it equals the native order: absent, or `-_lastUpdated` where that is native (C9, ADR-aacruzgon-0027)\"). Design, not a spec requirement: the spec lets a server choose its order; that `-_lastUpdated` is honoured newest first is the design's native order (\"Each search has one native order: `(last_updated DESC, id DESC)`\"), so the kit fails a server that answers it in another order.",
         "type": "info"
       }
     ],
@@ -1820,75 +1820,75 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ab0d1967-1d8d-4054-8bf8-089fbd99b394",
+        "id": "47f4d578-50d3-49e7-8676-e0776e22fc7e",
         "direction": "outgoing",
         "index": 83,
-        "result_id": "9bf41c75-aba2-4a45-8219-0f0149106b3f",
+        "result_id": "7ed68151-c41c-46f4-986e-e0936ee4d468",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.201+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-a-a9dbfb595a",
+        "timestamp": "2026-12-04T04:45:23.935+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-a-87c2646de1",
         "verb": "put"
       },
       {
-        "id": "aecd213c-99af-4b3b-aaba-ac4471146868",
+        "id": "1b62c9d8-292f-4956-a131-41d6ec9cc18a",
         "direction": "outgoing",
         "index": 84,
-        "result_id": "9bf41c75-aba2-4a45-8219-0f0149106b3f",
+        "result_id": "7ed68151-c41c-46f4-986e-e0936ee4d468",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.202+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-b-a9dbfb595a",
+        "timestamp": "2026-12-04T04:45:23.936+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-b-87c2646de1",
         "verb": "put"
       },
       {
-        "id": "112bcf9f-7b3e-4c03-a142-d3dd484cd6a9",
+        "id": "2c59158d-149d-4192-a907-f211cbf0594e",
         "direction": "outgoing",
         "index": 85,
-        "result_id": "9bf41c75-aba2-4a45-8219-0f0149106b3f",
+        "result_id": "7ed68151-c41c-46f4-986e-e0936ee4d468",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.204+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-c-a9dbfb595a",
+        "timestamp": "2026-12-04T04:45:23.938+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-c-87c2646de1",
         "verb": "put"
       },
       {
-        "id": "98e7b7a8-06cf-458a-8351-e7280c781dac",
+        "id": "e9e5ac53-2450-48b2-b975-d0b955afbae0",
         "direction": "outgoing",
         "index": 86,
-        "result_id": "9bf41c75-aba2-4a45-8219-0f0149106b3f",
+        "result_id": "7ed68151-c41c-46f4-986e-e0936ee4d468",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.208+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-d-a9dbfb595a",
+        "timestamp": "2026-12-04T04:45:23.939+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-d-87c2646de1",
         "verb": "put"
       },
       {
-        "id": "0c644e1b-c8df-4abb-903d-7ddc0ee2c3aa",
+        "id": "dd7717fb-b0f4-415d-8d18-10170d5cc147",
         "direction": "outgoing",
         "index": 87,
-        "result_id": "9bf41c75-aba2-4a45-8219-0f0149106b3f",
+        "result_id": "7ed68151-c41c-46f4-986e-e0936ee4d468",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.210+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-e-a9dbfb595a",
+        "timestamp": "2026-12-04T04:45:23.946+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-e-87c2646de1",
         "verb": "put"
       },
       {
-        "id": "239edbe4-552b-4a6e-a8e6-5809bbb5d487",
+        "id": "cda418a9-0cab-45c7-9368-58dde4045c46",
         "direction": "outgoing",
         "index": 88,
-        "result_id": "9bf41c75-aba2-4a45-8219-0f0149106b3f",
+        "result_id": "7ed68151-c41c-46f4-986e-e0936ee4d468",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.213+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_sort=-_lastUpdated&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Ca9dbfb595a",
+        "timestamp": "2026-12-04T04:45:23.948+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_sort=-_lastUpdated&_tag=urn%3Ahfs-inferno-kit%3Acohort%7C87c2646de1",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-supported_search-ss_06_native_sort",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:02.200+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:23.934+00:00"
   },
   {
-    "id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
-    "created_at": "2026-12-04T04:13:02.356+00:00",
+    "id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
+    "created_at": "2026-12-04T04:45:24.076+00:00",
     "inputs": [
       {
         "name": "url",
@@ -1898,7 +1898,7 @@
     ],
     "messages": [
       {
-        "message": "Spec: SHOULD (paging) and SHALL (the method) https://hl7.org/fhir/R4/http.html#paging: \"Servers SHOULD support paging for the results of a search or history interaction, and if they do, they SHALL conform to this method\" | SHALL https://hl7.org/fhir/R4/search.html#count: \"Servers SHALL NOT return more resources than requested, even if they don't support paging, but may return less than the client requested.\". Design row: Cursor (keyset) pagination (○: \"In scope\"). Design, not a spec requirement: the spec gives the paging method (page links) but no sentence that the pages together hold each match exactly once; no duplicate and no missing id is the roadmap's keyset-paging check (Step 8, \"Inferno test kit\", group 3). Nothing is written while the test pages.",
+        "message": "Spec: SHOULD (paging) and SHALL (the method) https://hl7.org/fhir/R4/http.html#paging: \"Servers SHOULD support paging for the results of a search or history interaction, and if they do, they SHALL conform to this method\" | SHALL NOT https://hl7.org/fhir/R4/search.html#count: \"Servers SHALL NOT return more resources than requested, even if they don't support paging, but may return less than the client requested.\". Design row: Cursor (keyset) pagination (○: \"In scope\"). Design, not a spec requirement: the spec gives the paging method (page links) but no sentence that the pages together hold each match exactly once; no duplicate and no missing id is the roadmap's keyset-paging check (Step 8, \"Inferno test kit\", group 3). Nothing is written while the test pages.",
         "type": "info"
       }
     ],
@@ -1906,95 +1906,95 @@
     "outputs": [],
     "requests": [
       {
-        "id": "8f04a78a-15cb-475d-9c1a-8eae0556d10c",
+        "id": "6060282d-6c47-4577-bc4f-ca9db6f831bb",
         "direction": "outgoing",
         "index": 89,
-        "result_id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
+        "result_id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.357+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-a-068d68f837",
+        "timestamp": "2026-12-04T04:45:24.077+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-a-c173462ce4",
         "verb": "put"
       },
       {
-        "id": "6a6a94a0-a5ac-47d4-934a-bf73a481db4c",
+        "id": "bcda01b6-d533-420f-af09-485e07dd4348",
         "direction": "outgoing",
         "index": 90,
-        "result_id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
+        "result_id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.358+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-b-068d68f837",
+        "timestamp": "2026-12-04T04:45:24.078+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-b-c173462ce4",
         "verb": "put"
       },
       {
-        "id": "36fcaad1-1be1-4005-84b3-26b1ddf6bd87",
+        "id": "1887a129-02e2-4e60-b809-e0403043c511",
         "direction": "outgoing",
         "index": 91,
-        "result_id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
+        "result_id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.364+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-c-068d68f837",
+        "timestamp": "2026-12-04T04:45:24.080+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-c-c173462ce4",
         "verb": "put"
       },
       {
-        "id": "5d56e3d8-0dbd-409c-af0f-601a2f3ca0d1",
+        "id": "f7dcc94a-4831-4745-983a-ce845e992162",
         "direction": "outgoing",
         "index": 92,
-        "result_id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
+        "result_id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.377+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-d-068d68f837",
+        "timestamp": "2026-12-04T04:45:24.081+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-d-c173462ce4",
         "verb": "put"
       },
       {
-        "id": "e827f7fa-62f9-4877-ba53-8437377e157b",
+        "id": "9bdb0018-4c4f-4019-bef4-0fccff52ff40",
         "direction": "outgoing",
         "index": 93,
-        "result_id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
+        "result_id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:02.378+00:00",
-        "url": "http://127.0.0.1:58180/Patient/ss-e-068d68f837",
+        "timestamp": "2026-12-04T04:45:24.083+00:00",
+        "url": "http://127.0.0.1:58180/Patient/ss-e-c173462ce4",
         "verb": "put"
       },
       {
-        "id": "0013cd2c-0258-47e1-97b7-bcd8dc0b68c8",
+        "id": "ef481514-c82e-407e-8f36-110139247e29",
         "direction": "outgoing",
         "index": 94,
-        "result_id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
+        "result_id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.381+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_count=2&_tag=urn%3Ahfs-inferno-kit%3Acohort%7C068d68f837",
+        "timestamp": "2026-12-04T04:45:24.085+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_count=2&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cc173462ce4",
         "verb": "get"
       },
       {
-        "id": "22b3cba0-704a-490b-b631-b599bb154bbb",
+        "id": "6347fcb2-32f8-486f-a294-ccf252afe18c",
         "direction": "outgoing",
         "index": 95,
-        "result_id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
+        "result_id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.382+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_count=2&_cursor=eyJ2ZXJzaW9uIjoxLCJzb3J0X3ZhbHVlcyI6WyIyMDI2LTEyLTA0VDA0OjEzOjAyLjI4N1oiLG51bGxdLCJyZXNvdXJjZV9pZCI6InNzLWQtMDY4ZDY4ZjgzNyIsImRpcmVjdGlvbiI6Ik5leHQifQ&_tag=urn%3Ahfs-inferno-kit%3Acohort%7C068d68f837",
+        "timestamp": "2026-12-04T04:45:24.087+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_count=2&_cursor=eyJ2ZXJzaW9uIjoxLCJzb3J0X3ZhbHVlcyI6WyIyMDI2LTEyLTA0VDA0OjQ1OjI0LjAwMloiLG51bGxdLCJyZXNvdXJjZV9pZCI6InNzLWQtYzE3MzQ2MmNlNCIsImRpcmVjdGlvbiI6Ik5leHQifQ&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cc173462ce4",
         "verb": "get"
       },
       {
-        "id": "305b4fa8-f797-45de-ae30-5c7be8554c92",
+        "id": "209df92c-eef1-4ac2-ab3d-706d9f888003",
         "direction": "outgoing",
         "index": 96,
-        "result_id": "fc23995b-f0dc-4db5-bc39-7a4c7caddbc8",
+        "result_id": "979d2f7c-aa9a-4cac-b82a-262a8eb14b20",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.384+00:00",
-        "url": "http://127.0.0.1:58180/Patient?_count=2&_cursor=eyJ2ZXJzaW9uIjoxLCJzb3J0X3ZhbHVlcyI6WyIyMDI2LTEyLTA0VDA0OjEzOjAyLjI0M1oiLG51bGxdLCJyZXNvdXJjZV9pZCI6InNzLWItMDY4ZDY4ZjgzNyIsImRpcmVjdGlvbiI6Ik5leHQifQ&_tag=urn%3Ahfs-inferno-kit%3Acohort%7C068d68f837",
+        "timestamp": "2026-12-04T04:45:24.088+00:00",
+        "url": "http://127.0.0.1:58180/Patient?_count=2&_cursor=eyJ2ZXJzaW9uIjoxLCJzb3J0X3ZhbHVlcyI6WyIyMDI2LTEyLTA0VDA0OjQ1OjIzLjk2OVoiLG51bGxdLCJyZXNvdXJjZV9pZCI6InNzLWItYzE3MzQ2MmNlNCIsImRpcmVjdGlvbiI6Ik5leHQifQ&_tag=urn%3Ahfs-inferno-kit%3Acohort%7Cc173462ce4",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-supported_search-ss_07_paging",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:02.356+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:24.076+00:00"
   },
   {
-    "id": "307bc8ef-344b-467c-930a-c44959c99434",
-    "created_at": "2026-12-04T04:13:04.640+00:00",
+    "id": "787c64fb-3c69-435f-b724-5576ed6e3382",
+    "created_at": "2026-12-04T04:45:26.364+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2009,13 +2009,13 @@
     "requests": [],
     "result": "pass",
     "test_group_id": "hfs_cassandra-declared_rejections",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:04.640+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:26.364+00:00"
   },
   {
-    "id": "c9f02f2e-54c7-48cb-8d40-728793f83fac",
-    "created_at": "2026-12-04T04:13:02.534+00:00",
+    "id": "ddb1f629-8635-4cdd-8577-4c293a9b48c5",
+    "created_at": "2026-12-04T04:45:24.293+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2033,35 +2033,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "3493cdc7-b664-4db1-89e6-b729b79206fd",
+        "id": "84ca00e8-0819-4d1f-b6bb-bd3069b44b55",
         "direction": "outgoing",
         "index": 97,
-        "result_id": "c9f02f2e-54c7-48cb-8d40-728793f83fac",
+        "result_id": "ddb1f629-8635-4cdd-8577-4c293a9b48c5",
         "status": 400,
-        "timestamp": "2026-12-04T04:13:02.536+00:00",
+        "timestamp": "2026-12-04T04:45:24.294+00:00",
         "url": "http://127.0.0.1:58180/Patient?name=smith",
         "verb": "get"
       },
       {
-        "id": "cadb9ae5-3176-44d6-a064-db655864eba3",
+        "id": "77400f80-7603-4f2a-b654-0172ff0bb854",
         "direction": "outgoing",
         "index": 98,
-        "result_id": "c9f02f2e-54c7-48cb-8d40-728793f83fac",
+        "result_id": "ddb1f629-8635-4cdd-8577-4c293a9b48c5",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.537+00:00",
+        "timestamp": "2026-12-04T04:45:24.302+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_01_string",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:02.534+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:24.293+00:00"
   },
   {
-    "id": "183a9cd9-3e0c-45ac-8875-d20e25512647",
-    "created_at": "2026-12-04T04:13:02.689+00:00",
+    "id": "a92dd748-c5d1-4f9d-952f-32f1fc62aba8",
+    "created_at": "2026-12-04T04:45:24.492+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2079,35 +2079,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ff8c7fbc-36ca-49b3-860f-056137c9bbc5",
+        "id": "694a0a86-61cd-4fb5-bd11-dc449faa4635",
         "direction": "outgoing",
         "index": 99,
-        "result_id": "183a9cd9-3e0c-45ac-8875-d20e25512647",
+        "result_id": "a92dd748-c5d1-4f9d-952f-32f1fc62aba8",
         "status": 400,
-        "timestamp": "2026-12-04T04:13:02.690+00:00",
+        "timestamp": "2026-12-04T04:45:24.496+00:00",
         "url": "http://127.0.0.1:58180/Observation?subject=Patient%2F1",
         "verb": "get"
       },
       {
-        "id": "7b94ea34-51c8-4b30-8b03-6ca6cc1f0d96",
+        "id": "44955353-57c2-4494-a477-c52e15de85b6",
         "direction": "outgoing",
         "index": 100,
-        "result_id": "183a9cd9-3e0c-45ac-8875-d20e25512647",
+        "result_id": "a92dd748-c5d1-4f9d-952f-32f1fc62aba8",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.695+00:00",
+        "timestamp": "2026-12-04T04:45:24.504+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_02_reference",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:02.689+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:24.492+00:00"
   },
   {
-    "id": "2eb6532e-b1bc-4d59-9f86-1d9d8e218f6e",
-    "created_at": "2026-12-04T04:13:02.899+00:00",
+    "id": "809cd5db-9dd5-4ecf-a83f-417a03cc668c",
+    "created_at": "2026-12-04T04:45:24.671+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2125,35 +2125,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "ac2707c2-b22b-4443-b63a-6eebc4eb897e",
+        "id": "68d42ddf-4c97-4c24-a94b-14d50e9ac061",
         "direction": "outgoing",
         "index": 101,
-        "result_id": "2eb6532e-b1bc-4d59-9f86-1d9d8e218f6e",
+        "result_id": "809cd5db-9dd5-4ecf-a83f-417a03cc668c",
         "status": 400,
-        "timestamp": "2026-12-04T04:13:02.900+00:00",
+        "timestamp": "2026-12-04T04:45:24.672+00:00",
         "url": "http://127.0.0.1:58180/Patient?gender%3Aexact=female",
         "verb": "get"
       },
       {
-        "id": "6193da38-87f2-4488-9b57-82a7cfe528f7",
+        "id": "d1090936-3269-4c2e-be2a-c7d4006916ec",
         "direction": "outgoing",
         "index": 102,
-        "result_id": "2eb6532e-b1bc-4d59-9f86-1d9d8e218f6e",
+        "result_id": "809cd5db-9dd5-4ecf-a83f-417a03cc668c",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:02.902+00:00",
+        "timestamp": "2026-12-04T04:45:24.674+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_03_exact",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:02.899+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:24.671+00:00"
   },
   {
-    "id": "a05e845c-9f2a-4501-a4ab-3a5143d843a6",
-    "created_at": "2026-12-04T04:13:03.056+00:00",
+    "id": "7ed30b87-1bf1-41c5-a89b-c06d51fa7fb9",
+    "created_at": "2026-12-04T04:45:24.823+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2171,35 +2171,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "931669a4-dfec-49b6-aba0-9bd1900b0b35",
+        "id": "615cc524-d67f-4de0-8029-5abfa051d9ae",
         "direction": "outgoing",
         "index": 103,
-        "result_id": "a05e845c-9f2a-4501-a4ab-3a5143d843a6",
+        "result_id": "7ed30b87-1bf1-41c5-a89b-c06d51fa7fb9",
         "status": 400,
-        "timestamp": "2026-12-04T04:13:03.057+00:00",
+        "timestamp": "2026-12-04T04:45:24.824+00:00",
         "url": "http://127.0.0.1:58180/Patient?_sort=birthdate",
         "verb": "get"
       },
       {
-        "id": "3546871c-9b9c-467b-909e-91769d62211c",
+        "id": "d505792a-cd4f-4f99-83be-0ed71fe84a50",
         "direction": "outgoing",
         "index": 104,
-        "result_id": "a05e845c-9f2a-4501-a4ab-3a5143d843a6",
+        "result_id": "7ed30b87-1bf1-41c5-a89b-c06d51fa7fb9",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:03.058+00:00",
+        "timestamp": "2026-12-04T04:45:24.826+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_04_sort",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:03.056+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:24.823+00:00"
   },
   {
-    "id": "ac662053-b484-46fc-b717-c345a2e08346",
-    "created_at": "2026-12-04T04:13:03.233+00:00",
+    "id": "df5db7b5-108e-4fb5-8a6b-14c377489e28",
+    "created_at": "2026-12-04T04:45:24.995+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2217,35 +2217,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "b3a907f8-dfcf-4c10-8ce2-f20b636e8c82",
+        "id": "07047feb-3fb7-47b4-a312-d04cc0baf62b",
         "direction": "outgoing",
         "index": 105,
-        "result_id": "ac662053-b484-46fc-b717-c345a2e08346",
+        "result_id": "df5db7b5-108e-4fb5-8a6b-14c377489e28",
         "status": 400,
-        "timestamp": "2026-12-04T04:13:03.234+00:00",
+        "timestamp": "2026-12-04T04:45:24.997+00:00",
         "url": "http://127.0.0.1:58180/Patient?_offset=20",
         "verb": "get"
       },
       {
-        "id": "eba3ce0d-a24c-48c3-a58e-52cb5546c621",
+        "id": "da5ec90b-4828-4cd2-a80d-ec50d026b4c0",
         "direction": "outgoing",
         "index": 106,
-        "result_id": "ac662053-b484-46fc-b717-c345a2e08346",
+        "result_id": "df5db7b5-108e-4fb5-8a6b-14c377489e28",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:03.235+00:00",
+        "timestamp": "2026-12-04T04:45:25.001+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_05_offset",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:03.233+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:24.995+00:00"
   },
   {
-    "id": "0a8989a7-b029-48e3-81a6-ddbca33eda1e",
-    "created_at": "2026-12-04T04:13:03.403+00:00",
+    "id": "2f5926bc-7e84-4ce0-a202-63c5afa41f88",
+    "created_at": "2026-12-04T04:45:25.186+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2263,45 +2263,45 @@
     "outputs": [],
     "requests": [
       {
-        "id": "eb04445c-9030-46b1-82ca-a8e925b98fca",
+        "id": "c1c15bea-694e-499f-90b0-65df4f7af825",
         "direction": "outgoing",
         "index": 107,
-        "result_id": "0a8989a7-b029-48e3-81a6-ddbca33eda1e",
+        "result_id": "2f5926bc-7e84-4ce0-a202-63c5afa41f88",
         "status": 201,
-        "timestamp": "2026-12-04T04:13:03.404+00:00",
-        "url": "http://127.0.0.1:58180/Patient/chain-00efebfefa",
+        "timestamp": "2026-12-04T04:45:25.189+00:00",
+        "url": "http://127.0.0.1:58180/Patient/chain-b7924509d1",
         "verb": "put"
       },
       {
-        "id": "ea74d199-b48d-4b5e-abbc-ac337968ba72",
+        "id": "a5c0a7fc-c158-4acd-ac2f-17aa83fc344d",
         "direction": "outgoing",
         "index": 108,
-        "result_id": "0a8989a7-b029-48e3-81a6-ddbca33eda1e",
+        "result_id": "2f5926bc-7e84-4ce0-a202-63c5afa41f88",
         "status": 400,
-        "timestamp": "2026-12-04T04:13:03.406+00:00",
-        "url": "http://127.0.0.1:58180/Observation?subject%3APatient.identifier=urn%3Ahfs-inferno-kit%3Achain%7Cchain-00efebfefa",
+        "timestamp": "2026-12-04T04:45:25.191+00:00",
+        "url": "http://127.0.0.1:58180/Observation?subject%3APatient.identifier=urn%3Ahfs-inferno-kit%3Achain%7Cchain-b7924509d1",
         "verb": "get"
       },
       {
-        "id": "ba50dc50-3bc3-4e40-a61e-6bf2a41cf4ff",
+        "id": "94abf03d-2204-4aec-8cbb-d7d8960c4606",
         "direction": "outgoing",
         "index": 109,
-        "result_id": "0a8989a7-b029-48e3-81a6-ddbca33eda1e",
+        "result_id": "2f5926bc-7e84-4ce0-a202-63c5afa41f88",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:03.407+00:00",
+        "timestamp": "2026-12-04T04:45:25.192+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_06_chain",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:03.403+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:25.186+00:00"
   },
   {
-    "id": "8cae504d-47b7-44e1-a31f-2292c28c0f5d",
-    "created_at": "2026-12-04T04:13:03.552+00:00",
+    "id": "f0721417-982a-41cd-92ed-1e57799f40c4",
+    "created_at": "2026-12-04T04:45:25.386+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2319,35 +2319,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "177938fd-fce1-4a83-b11c-566793925b75",
+        "id": "db2f08b0-b1af-48fc-93ff-3399cd92c6a3",
         "direction": "outgoing",
         "index": 110,
-        "result_id": "8cae504d-47b7-44e1-a31f-2292c28c0f5d",
+        "result_id": "f0721417-982a-41cd-92ed-1e57799f40c4",
         "status": 400,
-        "timestamp": "2026-12-04T04:13:03.556+00:00",
+        "timestamp": "2026-12-04T04:45:25.389+00:00",
         "url": "http://127.0.0.1:58180/Patient?_has%3AObservation%3Apatient%3Avalue-quantity=gt5",
         "verb": "get"
       },
       {
-        "id": "49f96c23-2f86-4818-bf8d-6f49691c125b",
+        "id": "11055d45-5305-4443-824a-c252f4fc53b8",
         "direction": "outgoing",
         "index": 111,
-        "result_id": "8cae504d-47b7-44e1-a31f-2292c28c0f5d",
+        "result_id": "f0721417-982a-41cd-92ed-1e57799f40c4",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:03.562+00:00",
+        "timestamp": "2026-12-04T04:45:25.392+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_07_has_unserved",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:03.552+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:25.386+00:00"
   },
   {
-    "id": "689284ed-ae59-4ae6-b448-40f6cb46893d",
-    "created_at": "2026-12-04T04:13:03.874+00:00",
+    "id": "06007d46-1c78-4830-8f5d-fb9cc5d161ca",
+    "created_at": "2026-12-04T04:45:25.692+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2365,35 +2365,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "1defd13c-896c-41eb-b55a-d5013d757f73",
+        "id": "df1cb9fc-48a4-4bc4-abff-d953077306ad",
         "direction": "outgoing",
         "index": 112,
-        "result_id": "689284ed-ae59-4ae6-b448-40f6cb46893d",
+        "result_id": "06007d46-1c78-4830-8f5d-fb9cc5d161ca",
         "status": 501,
-        "timestamp": "2026-12-04T04:13:03.875+00:00",
+        "timestamp": "2026-12-04T04:45:25.693+00:00",
         "url": "http://127.0.0.1:58180/Observation?_include=Observation%3Apatient",
         "verb": "get"
       },
       {
-        "id": "5965f3af-6c00-4332-9ace-23863b3b8957",
+        "id": "884004f5-cfa0-4eca-8c52-199443956a0a",
         "direction": "outgoing",
         "index": 113,
-        "result_id": "689284ed-ae59-4ae6-b448-40f6cb46893d",
+        "result_id": "06007d46-1c78-4830-8f5d-fb9cc5d161ca",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:03.876+00:00",
+        "timestamp": "2026-12-04T04:45:25.694+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_08_include",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:03.874+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:25.692+00:00"
   },
   {
-    "id": "04b57cf5-1e4f-475d-9e9f-0fa112409a00",
-    "created_at": "2026-12-04T04:13:04.062+00:00",
+    "id": "69108646-c8ae-4d16-877e-415cf8d2de7e",
+    "created_at": "2026-12-04T04:45:25.849+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2411,35 +2411,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "0f8626eb-f696-4398-ae99-c1716795a728",
+        "id": "77f2b0db-30f7-4352-b7ad-88d0fd096dac",
         "direction": "outgoing",
         "index": 114,
-        "result_id": "04b57cf5-1e4f-475d-9e9f-0fa112409a00",
+        "result_id": "69108646-c8ae-4d16-877e-415cf8d2de7e",
         "status": 501,
-        "timestamp": "2026-12-04T04:13:04.065+00:00",
+        "timestamp": "2026-12-04T04:45:25.850+00:00",
         "url": "http://127.0.0.1:58180/Patient?_revinclude=Provenance%3Atarget",
         "verb": "get"
       },
       {
-        "id": "7b8034ca-67bd-4d41-9c43-94f1d229cf08",
+        "id": "760be31b-1cae-4be3-b0ea-5316ba9e49e6",
         "direction": "outgoing",
         "index": 115,
-        "result_id": "04b57cf5-1e4f-475d-9e9f-0fa112409a00",
+        "result_id": "69108646-c8ae-4d16-877e-415cf8d2de7e",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:04.069+00:00",
+        "timestamp": "2026-12-04T04:45:25.856+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_09_revinclude",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:04.062+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:25.849+00:00"
   },
   {
-    "id": "f7479c80-835d-41bf-8301-2862dd2282de",
-    "created_at": "2026-12-04T04:13:04.243+00:00",
+    "id": "053abc7f-8a40-4961-971e-d60dc1f145ba",
+    "created_at": "2026-12-04T04:45:26.012+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2457,35 +2457,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "d1d08a3f-ac2d-4b47-9b19-a0d105c34c47",
+        "id": "37494e07-3241-4f57-ac04-25a6d1cfe96a",
         "direction": "outgoing",
         "index": 116,
-        "result_id": "f7479c80-835d-41bf-8301-2862dd2282de",
+        "result_id": "053abc7f-8a40-4961-971e-d60dc1f145ba",
         "status": 501,
-        "timestamp": "2026-12-04T04:13:04.244+00:00",
+        "timestamp": "2026-12-04T04:45:26.012+00:00",
         "url": "http://127.0.0.1:58180/Patient?_text=fever",
         "verb": "get"
       },
       {
-        "id": "4101df86-94ad-4372-854d-f271828d4778",
+        "id": "f816ef30-0d7a-4b38-9cc4-de8911365659",
         "direction": "outgoing",
         "index": 117,
-        "result_id": "f7479c80-835d-41bf-8301-2862dd2282de",
+        "result_id": "053abc7f-8a40-4961-971e-d60dc1f145ba",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:04.246+00:00",
+        "timestamp": "2026-12-04T04:45:26.014+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_10_text",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:04.243+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:26.012+00:00"
   },
   {
-    "id": "c5ffba80-7a63-4f1b-b719-3adcec18e855",
-    "created_at": "2026-12-04T04:13:04.442+00:00",
+    "id": "72bf6fe1-6ec7-420c-93a7-dc43dbff4a98",
+    "created_at": "2026-12-04T04:45:26.152+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2503,35 +2503,35 @@
     "outputs": [],
     "requests": [
       {
-        "id": "d910c175-750f-4fab-a082-70ea31e6cca1",
+        "id": "222845d4-dcb0-4142-bd76-2d1fb1b2b0da",
         "direction": "outgoing",
         "index": 118,
-        "result_id": "c5ffba80-7a63-4f1b-b719-3adcec18e855",
+        "result_id": "72bf6fe1-6ec7-420c-93a7-dc43dbff4a98",
         "status": 501,
-        "timestamp": "2026-12-04T04:13:04.443+00:00",
+        "timestamp": "2026-12-04T04:45:26.153+00:00",
         "url": "http://127.0.0.1:58180/Patient?_content=fever",
         "verb": "get"
       },
       {
-        "id": "637b81ad-6ae6-4a4c-82b2-ee538bb7fd68",
+        "id": "e7e739bb-cf70-4b1c-8e07-c7a4918f482b",
         "direction": "outgoing",
         "index": 119,
-        "result_id": "c5ffba80-7a63-4f1b-b719-3adcec18e855",
+        "result_id": "72bf6fe1-6ec7-420c-93a7-dc43dbff4a98",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:04.444+00:00",
+        "timestamp": "2026-12-04T04:45:26.154+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_11_content",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:04.442+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:26.152+00:00"
   },
   {
-    "id": "78412d0f-b2d6-4cf9-ad13-1823d60e0649",
-    "created_at": "2026-12-04T04:13:04.629+00:00",
+    "id": "a854fd50-c743-42dd-992a-57b29141939e",
+    "created_at": "2026-12-04T04:45:26.353+00:00",
     "inputs": [
       {
         "name": "url",
@@ -2549,40 +2549,40 @@
     "outputs": [],
     "requests": [
       {
-        "id": "64e43a40-5c93-4343-9bc4-188de19ee33e",
+        "id": "1bb80cba-92e1-42d4-9066-cdeca5d2c0ef",
         "direction": "outgoing",
         "index": 120,
-        "result_id": "78412d0f-b2d6-4cf9-ad13-1823d60e0649",
+        "result_id": "a854fd50-c743-42dd-992a-57b29141939e",
         "status": 501,
-        "timestamp": "2026-12-04T04:13:04.631+00:00",
+        "timestamp": "2026-12-04T04:45:26.354+00:00",
         "url": "http://127.0.0.1:58180/",
         "verb": "post"
       },
       {
-        "id": "554cbf97-8003-4e53-9734-18db736a794a",
+        "id": "92aef63c-f8e0-4576-af06-d4469b3262ef",
         "direction": "outgoing",
         "index": 121,
-        "result_id": "78412d0f-b2d6-4cf9-ad13-1823d60e0649",
+        "result_id": "a854fd50-c743-42dd-992a-57b29141939e",
         "status": 404,
-        "timestamp": "2026-12-04T04:13:04.632+00:00",
-        "url": "http://127.0.0.1:58180/Patient/in-transaction-fd6bb4c48e",
+        "timestamp": "2026-12-04T04:45:26.357+00:00",
+        "url": "http://127.0.0.1:58180/Patient/in-transaction-1a50d904d9",
         "verb": "get"
       },
       {
-        "id": "68be0174-f716-4b58-9604-ff7589c26970",
+        "id": "6318ce03-f04f-4da0-818d-9390fb259bef",
         "direction": "outgoing",
         "index": 122,
-        "result_id": "78412d0f-b2d6-4cf9-ad13-1823d60e0649",
+        "result_id": "a854fd50-c743-42dd-992a-57b29141939e",
         "status": 200,
-        "timestamp": "2026-12-04T04:13:04.634+00:00",
+        "timestamp": "2026-12-04T04:45:26.359+00:00",
         "url": "http://127.0.0.1:58180/metadata",
         "verb": "get"
       }
     ],
     "result": "pass",
     "test_id": "hfs_cassandra-declared_rejections-dr_12_transaction",
-    "test_run_id": "5cd8a4b7-a62a-46d0-998d-c781b3536bcb",
-    "test_session_id": "ilfKCWmL6hu",
-    "updated_at": "2026-12-04T04:13:04.629+00:00"
+    "test_run_id": "67328182-282c-4cde-9e8d-8f78efdcada9",
+    "test_session_id": "agsz1iGn3hb",
+    "updated_at": "2026-12-04T04:45:26.353+00:00"
   }
 ]

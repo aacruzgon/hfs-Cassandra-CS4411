@@ -64,12 +64,25 @@ module HfsCassandraTestKit
         stamps.compact.min
       end
 
-      # The ids a search matches, by key, sorted; every page is a searchset.
+      # Every page of a search, following `next` links, so the result does not
+      # depend on the server's default page size; every page is a searchset.
+      def all_pages(query)
+        bundles = []
+        url = "Patient?#{query}"
+        while url
+          assert bundles.size < 10, "more than 10 pages for Patient?#{query}; last link #{url}"
+          search(url)
+          assert_status(200)
+          bundles << assert_searchset
+          url = Array(bundles.last['link']).find { |l| l['relation'] == 'next' }&.dig('url')
+        end
+        bundles
+      end
+
+      # The ids a search matches, by key, sorted, over every page.
       def matches(query)
-        search("Patient?#{query}")
-        assert_status(200)
         by_id = ids.invert
-        entry_ids(assert_searchset).map { |id| by_id.fetch(id, id) }.sort
+        all_pages(query).flat_map { |bundle| entry_ids(bundle) }.map { |id| by_id.fetch(id, id) }.sort
       end
 
       def expect_matches(query, expected)
@@ -182,10 +195,8 @@ module HfsCassandraTestKit
                         'the design\'s native order ("Each search has one native order: `(last_updated DESC, id DESC)`"), ' \
                         'so the kit fails a server that answers it in another order.' do
       seed_cohort
-      search("Patient?#{cohort_tag}&_sort=-_lastUpdated")
-      assert_status(200)
-      bundle = assert_searchset
-      stamps = Array(bundle['entry']).map { |e| e.dig('resource', 'meta', 'lastUpdated') }
+      entries = all_pages("#{cohort_tag}&_sort=-_lastUpdated").flat_map { |bundle| Array(bundle['entry']) }
+      stamps = entries.map { |e| e.dig('resource', 'meta', 'lastUpdated') }
       assert stamps.size == 5, "matched #{stamps.size}, expected 5"
       assert stamps == stamps.sort.reverse, "not newest first: #{stamps.inspect}"
     end

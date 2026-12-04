@@ -84,9 +84,12 @@ def one_kill(cfg, res, rand, n):
     # Before any sweep: what the in-flight writes left. An applied CAS is readable at once; its version
     # row and index rows may be missing until the sweep.
     hfs.start()
-    pre = {"applied": 0, "not_applied": 0, "vread_missing": 0}
+    pre = {"applied": 0, "not_applied": 0, "unknown": 0, "vread_missing": 0}
     for op in inflight:
         r = ftlib.request(base, "GET", f"/Patient/{op.id}", tenant)
+        if r.status not in (200, 404, 410):
+            pre["unknown"] += 1  # a failed read (a 503) shows neither
+            continue
         cur = r.etag_version() if r.status == 200 else (op.version if r.status == 410 and op.kind == "delete" else 0)
         if op.kind == "delete":
             applied = r.status == 410
@@ -127,7 +130,16 @@ def one_kill(cfg, res, rand, n):
         for v in range(1, cur + 1):
             if ftlib.request(base, "GET", f"/Patient/{pid}/_history/{v}", tenant).status != 200:
                 gaps.append(f"{pid}/{v}")
-    res.check(f"kill{n}: every version up to the current one reads with vread", not gaps, f"{gaps[:5]}")
+    # A deleted id was deleted as its version 4, after versions 1 to 3 were acknowledged: they must read, and
+    # the delete reads 410.
+    deleted = [pid for pid, s in state.items() if s[0] == 410]
+    for pid in deleted[:SAMPLE]:
+        for v, want in ((1, 200), (2, 200), (3, 200), (4, 410)):
+            status = ftlib.request(base, "GET", f"/Patient/{pid}/_history/{v}", tenant).status
+            if status != want:
+                gaps.append(f"{pid}/{v} {status}")
+    res.check(f"kill{n}: every version reads with vread, up to the current one or a deleted id's delete (410)",
+              not gaps, f"{gaps[:5]}")
     wrong = []
     for pid in live[:SAMPLE]:
         cur = state[pid][1]
@@ -141,7 +153,6 @@ def one_kill(cfg, res, rand, n):
             if found or err:
                 wrong.append((pid, "earlier", found, err))
     res.check(f"kill{n}: search finds each live resource by its current version only", not wrong, f"{wrong[:3]}")
-    deleted = [pid for pid, s in state.items() if s[0] == 410]
     gone = []
     for pid in deleted[:SAMPLE]:
         found, _, err = ftlib.search_ids(base, tenant, f"identifier=urn:ft|{pid}-v3")

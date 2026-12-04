@@ -135,7 +135,9 @@ def main():
                                     stderr=subprocess.STDOUT, text=True, cwd=REPO,
                                     env={**row_env, **os.environ})
             for line in proc.stdout:
+                # Flushed line by line, so CI's console (run.py under tee) shows each row as it runs.
                 sys.stdout.write(line)
+                sys.stdout.flush()
                 log.write(line)
             proc.wait()
         lines = open(log_path).read().splitlines()

@@ -15,9 +15,10 @@ name: Cassandra failure tests, single node (report only)
 # periodic mode's losses without failing; row15 must succeed at 100
 # updates/s, and row15limit must find a clean 503 past the tombstone limit.
 #
-# Report only: it is not a required check and its name is none of theirs.
-# Like the paging job, it goes red when a row fails, so a regression shows,
-# but nothing waits on it. It is green while the backend behaves as measured
+# Report only: it is not a required check and its name is none of theirs,
+# so it blocks no merge. Like the paging job, it goes red when a row fails,
+# so a regression shows (Alan's decision, 2026-12-04), but nothing waits on
+# it. It is green while the backend behaves as measured
 # on #193. Nightly, by dispatch, and on a pull request that changes the
 # scripts or this file. Row 14 kills, restarts and reconfigures the job's own
 # node and row 13 restarts it, which is why the job has its own node and does
@@ -48,10 +49,12 @@ on:
 permissions:
   contents: read
 
-# One run per ref; a newer push supersedes the run in flight.
+# One run per ref at a time. A newer push to a pull request supersedes the
+# run in flight; a nightly or dispatched run is never cancelled, so a
+# dispatch on main waits for the nightly run instead of ending it.
 concurrency:
   group: cassandra-failure-tests-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUSTUP_TOOLCHAIN: stable

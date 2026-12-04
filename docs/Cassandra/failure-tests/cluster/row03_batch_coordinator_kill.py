@@ -128,15 +128,27 @@ def main():
         replayed_after = {n: c.batches_replayed(n) for n in survivors}
 
         # 1. The CQL batches, read at ALL before any repair.
-        sent, acked, errors = set(), set(), {}
-        for line in open(log_path):
-            p = line.split()
-            if p and p[0] == "SENT":
-                sent.add(f"b{p[1]}")
-            elif p and p[0] == "ACK":
-                acked.add(f"b{p[1]}")
-            elif p and p[0] == "ERR":
-                errors[f"b{p[1]}"] = " ".join(p[3:5])
+        sent, acked, errors, sent_at, answered_at, done = set(), set(), {}, {}, {}, None
+        with open(log_path) as f:
+            for line in f:
+                p = line.split()
+                if p and p[0] == "SENT":
+                    sent.add(f"b{p[1]}")
+                    sent_at[f"b{p[1]}"] = float(p[2])
+                elif p and p[0] == "ACK":
+                    acked.add(f"b{p[1]}")
+                    answered_at[f"b{p[1]}"] = float(p[2])
+                elif p and p[0] == "ERR":
+                    errors[f"b{p[1]}"] = " ".join(p[3:5])
+                    answered_at[f"b{p[1]}"] = float(p[2])
+                elif p and p[0] == "DONE":
+                    done = line.strip()
+        # Without a stream that ran, the read at ALL finds no batch and both
+        # batch checks below would pass with nothing tested.
+        r.check("the CQL batch stream ran: it exited 0, finished, and sent batches before the kill",
+                stream_rc == 0 and done is not None and any(t < r.t0 + t_kill for t in sent_at.values()),
+                f"exit {stream_rc}; {len(sent)} sent, {sum(1 for t in sent_at.values() if t < r.t0 + t_kill)} "
+                f"before the kill; {done or 'no DONE line'}")
         rc, out = ftlib.run(["docker", "exec", "-i", c.node(client), "python3", "-", "readall", c.ip(client), ten_cql],
                             timeout=300, stdin=script)
         with open(os.path.join(a.out, "batch-read-at-all.json"), "w") as f:

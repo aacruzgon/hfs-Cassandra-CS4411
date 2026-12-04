@@ -14,6 +14,7 @@ start` it. The same hfs must reconnect. Then it compares what survived with what
 before and after the grace-0 sweep and consistency check.
 """
 
+import calendar
 import os
 import sys
 import threading
@@ -86,13 +87,21 @@ def main():
     res.measure("cql_back_seconds", ftlib.wait_cql(cfg))
     replayed = ftlib.replayed_mutations(ftlib.node_logs(cfg, wall_kill))
     res.measure("commitlog_replayed_mutations", replayed)
-    # Memtable flushes in the sync period before the kill: a table flushed there keeps writes the commit
-    # log's cut loses for every other table.
-    flushes = [l.split("Enqueuing flush of ")[1].split(",")[0]
-               for l in ftlib.node_logs(cfg, wall_start).splitlines()
-               if "Enqueuing flush of " in l and l.split("] ")[1][:19] >= time.strftime(
-                   "%Y-%m-%dT%H:%M:%S", time.gmtime(wall_kill - ftlib.COMMITLOG_SYNC_PERIOD_S))
-               and l.split("] ")[1][:19] <= time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(wall_kill))]
+    # Memtable flushes in the sync period before the kill, with how long before it each was enqueued: one
+    # enqueued after the commit log's last sync (inside the loss window) keeps, in that table only, writes
+    # the commit log's cut loses for every other table.
+    flushes = []
+    for l in ftlib.node_logs(cfg, wall_start).splitlines():
+        if "Enqueuing flush of " not in l:
+            continue
+        try:
+            stamp = l.split("] ")[1][:23]  # 2026-12-04T04:50:50,873, UTC
+            at = calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S")) + int(stamp[20:23]) / 1000
+        except (IndexError, ValueError):
+            continue
+        before = wall_kill - at
+        if 0 <= before <= ftlib.COMMITLOG_SYNC_PERIOD_S:
+            flushes.append(f"{l.split('Enqueuing flush of ')[1].split(',')[0]} {before:.2f}s")
     res.measure("flushes_in_last_sync_period_before_kill", flushes)
 
     deadline, back = time.time() + 180, False

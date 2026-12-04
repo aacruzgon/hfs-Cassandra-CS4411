@@ -312,7 +312,9 @@ def main():
                 resp, total = h.count(tc, phase=f"count {label}")
                 counts.append(total if resp.status == 200 else f"http {resp.status}")
                 time.sleep(0.5)
-            off = [k for k, v in enumerate(counts) if v != live]
+            # A read that failed is not a count: reported apart from those off.
+            failed = [k for k, v in enumerate(counts) if isinstance(v, str)]
+            off = [k for k, v in enumerate(counts) if not isinstance(v, str) and v != live]
             after_views, after_local = {}, {}
             for n in ftlib.NODES:
                 after_views[n], after_local[n] = c.own_live(n, held_q,
@@ -327,14 +329,20 @@ def main():
                         after_views == {1: True, 2: False, 3: False},
                         f"own copies after the reads {after_views}; how {after_local}")
         finally:
-            c.handoff(1, True)
-            restore["handoff_off"] = False
+            # Pending until confirmed: the cleanup tries again, and reports it.
+            if c.handoff(1, True):
+                restore["handoff_off"] = False
+            else:
+                r.log("nodetool enablehandoff on node 1 not confirmed; the cleanup tries again")
         r.measure(f"count_after_subquorum_{label}", {
-            "live": live, "reads": len(counts), "off": len(off), "values": ftlib.histogram(counts),
+            "live": live, "reads": len(counts), "off": len(off), "failed": len(failed), "values": ftlib.histogram(counts),
             "last_off_read": (off[-1] if off else None), "seconds_of_reads": round(ftlib.now() - t0, 1),
             "node_holds_row_after_reads": after_views, "own_read_how": after_local})
+        r.check(f"[{label}] every count read answered 200 (all three nodes up)", not failed,
+                f"{len(failed)} of {len(counts)} failed; values {ftlib.histogram(counts)}")
         r.check(f"[{label}] count off from the live count after the sub-quorum write (section 7's signal)",
-                not off, f"{len(off)} of {len(counts)} reads off (live {live}); values {ftlib.histogram(counts)}; "
+                not off, f"{len(off)} of {len(counts) - len(failed)} answered reads off (live {live}); "
+                         f"{len(failed)} failed; values {ftlib.histogram(counts)}; "
                          f"replicas holding the row afterwards {after_views}", level="info")
         return label, tc, live
 
@@ -395,13 +403,31 @@ def main():
                 part_b()
             finally:
                 c.heal_all()
-                if restore.get("handoff_off"):
-                    c.handoff(1, True)
-                # read_repair first, then gc_grace_seconds (restore_tables).
-                if restore.get("altered"):
-                    c.alter_table("resources_by_type", "read_repair", restore["read_repair"])
-                if "gc_grace" in restore:
-                    c.alter_table("resources_by_type", "gc_grace_seconds", restore["gc_grace"])
+                restore_left()
+
+    def restore_left():
+        """Puts back what part B left changed, each setting pending until its
+        restore is confirmed, in restore_tables' order: gc_grace_seconds only
+        once read_repair is back, since that ALTER makes hfs prepare its count
+        again and it must not do so with read_repair still 'NONE'. Anything
+        not restored fails the row."""
+        if restore.get("handoff_off") and c.handoff(1, True):
+            restore["handoff_off"] = False
+        if restore.get("altered"):
+            applied, _ = c.alter_table("resources_by_type", "read_repair", restore["read_repair"])
+            if applied:
+                restore["altered"] = False
+        if "gc_grace" in restore and not restore.get("altered"):
+            applied, _ = c.alter_table("resources_by_type", "gc_grace_seconds", restore["gc_grace"])
+            if applied:
+                restore.pop("gc_grace")
+        left = ((["hinted handoff on node 1"] if restore.get("handoff_off") else [])
+                + ([f"read_repair of resources_by_type (was {restore['read_repair']})"] if restore.get("altered") else [])
+                + ([f"gc_grace_seconds of resources_by_type (was {restore['gc_grace']})"] if "gc_grace" in restore
+                   else []))
+        if left:
+            r.check("the row put back what it changed (hinted handoff, read_repair, gc_grace_seconds)", False,
+                    f"not restored: {left}; restore them by hand (README, \"Use test clusters only\")")
 
     return ftlib.main_guard(r, body)
 

@@ -134,7 +134,7 @@ It builds one `hfs` with `--no-default-features --features R4,postgres,cassandra
 
 The run's page shows both runs: the five checks, the row counts, the steps passed, the timings, any failed step and the slowest requests. The artifact `ci-report-demo` holds each run's files under `inputs/demo/<backend>/`: `demo.out` (the script's output), `report.jsonl`, `hfs.log`, `rows.txt` and `result.json`.
 
-The script runs on a laptop too, with your own Compose project and ports:
+The script runs on a laptop too, with your own Compose project and ports. Run it from the repository root: its paths (`docker/…`, `docs/…`) are relative to it, and from another directory Compose cannot find its file, so the run stops with "the postgres container did not become healthy" (or the cassandra one), which hides the real cause:
 
 ```bash
 cargo build -p helios-hfs --bin hfs --no-default-features --features R4,postgres,cassandra

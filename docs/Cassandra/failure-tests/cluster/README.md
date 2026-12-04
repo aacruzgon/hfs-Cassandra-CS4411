@@ -127,6 +127,6 @@ gh workflow run cassandra-three-node.yml --repo aacruzgon/hfs-Cassandra-CS4411 \
 - `result.json`;
 - `result.md`.
 
-Row 3 also writes the CQL stream's log and its read at `ALL`. Rows 9 and 12 write every traced read of a node's own copy (`*-own-copy-*.txt`).
+Each run starts these files afresh: a rerun into the same directory replaces them, and removes the earlier run's `result.json`, `result.md` and own-copy traces before it starts. Row 3 also writes the CQL stream's log and its read at `ALL`. Rows 9 and 12 write every traced read of a node's own copy (`*-own-copy-*.txt`).
 
 `OUT/failure-test-log.md` and `OUT/summary.json` hold every row's result and whether it matches `expected/`.

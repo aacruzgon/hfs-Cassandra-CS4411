@@ -74,8 +74,15 @@ class Report:
         self.checks, self.measures, self.notes, self.events = [], {}, [], []
         self.writes = []  # {tenant, id, t0, t1 (epoch s), status} of every PUT and DELETE, for the known gap
         self._lock = threading.Lock()
-        self._timeline = open(os.path.join(out, "timeline.log"), "a", encoding="utf-8")
-        self._requests = open(os.path.join(out, "requests.jsonl"), "a", encoding="utf-8")
+        # One run per directory: a row reads its requests.jsonl back with times
+        # relative to this run's start, so a rerun into the same --out starts
+        # every file afresh, and an earlier result cannot outlive a run that
+        # stops before writing its own.
+        for name in os.listdir(out):
+            if name in ("result.json", "result.md") or ("-own-copy-" in name and name.endswith(".txt")):
+                os.remove(os.path.join(out, name))
+        self._timeline = open(os.path.join(out, "timeline.log"), "w", encoding="utf-8")
+        self._requests = open(os.path.join(out, "requests.jsonl"), "w", encoding="utf-8")
         self.log(f"=== {row}: {title} (project {PROJECT}, hfs {HFS_URL}, run {RUN_ID})")
 
     def rel(self, t=None):

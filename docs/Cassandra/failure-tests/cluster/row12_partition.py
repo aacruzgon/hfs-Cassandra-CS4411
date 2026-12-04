@@ -80,7 +80,6 @@ row 8.3 measures it". After a repair, count must equal the live count.
 """
 
 import argparse
-import json
 import sys
 import threading
 import time
@@ -148,12 +147,12 @@ def main():
         time.sleep(a.after)
         load.stop()
         stop_reads.set()
-        rt.join(timeout=60)
+        ftlib.stop_threads([rt], timeout=60)
         t_stop = r.event("load stopped")
         ok, took = c.repair(1)
         r.check("nodetool repair after the heal", ok, f"{took} s")
 
-        recs = [json.loads(ln) for ln in open(f"{a.out}/requests.jsonl")]
+        recs = r.requests_snapshot()
         during = [x for x in recs if t_part + 1 <= x["t0"] and x["t1"] <= t_heal]
         writes = [x for x in during if x.get("op") == "update"]
         r.measure("writes_during_partition", ftlib.histogram(x["status"] for x in writes))

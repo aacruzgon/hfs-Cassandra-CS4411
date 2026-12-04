@@ -116,6 +116,16 @@ class Report:
                                     "t0": resp.t0, "t1": resp.t1, "status": resp.status})
         return rec
 
+    def requests_snapshot(self):
+        """Every request recorded so far, as requests.jsonl holds them: the
+        file is flushed under the report's lock first, so a record still in
+        the write buffer is not missed. Call it once the load that records
+        requests has stopped (UpdateLoad.stop, stop_threads)."""
+        with self._lock:
+            self._requests.flush()
+            with open(os.path.join(self.out, "requests.jsonl"), encoding="utf-8") as f:
+                return [json.loads(ln) for ln in f if ln.strip()]
+
     def check(self, name, ok, detail="", level="check"):
         """level 'check' fails the row when not ok; 'info' never does."""
         status = "PASS" if ok else ("FAIL" if level == "check" else "INFO")
@@ -1036,8 +1046,7 @@ class UpdateLoad:
 
     def stop(self):
         self.stop_ev.set()
-        for t in self.threads:
-            t.join(timeout=120)
+        stop_threads(self.threads)
 
     def _writer(self, mine):
         i = 0
@@ -1085,6 +1094,16 @@ class UpdateLoad:
             pick = sorted(set(gens[:1] + gens[-sample:]))
             out[rid] = [f"{rid}-g{g}" for g in pick]
         return out
+
+
+def stop_threads(threads, timeout=120):
+    """Joins load threads already told to stop; raises if one is still running,
+    since a request it records later would be missing from what the row reads."""
+    for t in threads:
+        t.join(timeout=timeout)
+    alive = [t.name for t in threads if t.is_alive()]
+    if alive:
+        raise RuntimeError(f"{len(alive)} load threads still running {timeout} s after the stop: {alive[:4]}")
 
 
 def main_guard(report, body):

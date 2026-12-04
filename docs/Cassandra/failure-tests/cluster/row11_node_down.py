@@ -25,7 +25,6 @@ resources.
 """
 
 import argparse
-import json
 import sys
 import threading
 import time
@@ -167,13 +166,12 @@ def main():
                 f"repair {'ok' if ok else 'failed'} in {took} s; {t_repaired - t_fault:.0f} s after the {a.how}")
         time.sleep(a.after)
         stop_ev.set()
-        for t in threads:
-            t.join(timeout=120)
+        ftlib.stop_threads(threads)
         r.event("load stopped")
 
         bounds = [("before", 0), (f"first {SETTLE_S} s after the {a.how}", t_fault),
                   ("node down", t_fault + SETTLE_S), ("restart and repair", t_start), ("after", t_repaired)]
-        recs = [json.loads(ln) for ln in open(f"{a.out}/requests.jsonl")]
+        recs = r.requests_snapshot()
         r.measure("statuses_by_phase", ftlib.statuses_by_phase(recs, bounds))
         bad = sorted((b for w in workers for b in w.bad), key=lambda b: b["t"])
         by_phase = {}

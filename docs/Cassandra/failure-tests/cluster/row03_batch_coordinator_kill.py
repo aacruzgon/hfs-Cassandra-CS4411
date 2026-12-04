@@ -123,6 +123,8 @@ def main():
                         r.log("the CQL stream did not end in 120 s; killed")
                 except Exception as e:  # noqa: BLE001 - see above
                     r.log(f"cleanup after the fault: {type(e).__name__}: {e}")
+        if any(t.is_alive() for t in load.threads):
+            raise RuntimeError("hfs's load threads were still running after the stop (see the timeline)")
         r.log(f"waiting {a.replay_wait} s for the batchlog replay")
         time.sleep(a.replay_wait)
         replayed_after = {n: c.batches_replayed(n) for n in survivors}
@@ -192,7 +194,7 @@ def main():
         r.measure("searches_during_load", load.searches)
         r.check("no search returned a resource whose identifier is not the value searched for",
                 not load.stale, f"{load.searches} searches; stale hits: {load.stale[:5]}")
-        recs = [json.loads(ln) for ln in open(os.path.join(a.out, "requests.jsonl"))]
+        recs = r.requests_snapshot()  # the load stopped (load.stop) before the readback
         bounds = [("before the kill", 0), ("node down", t_kill), ("after the restart", t_up)]
         r.measure("hfs_statuses_by_phase", ftlib.statuses_by_phase(recs, bounds, ops=("update", "search")))
         ok, took = c.repair(victim)

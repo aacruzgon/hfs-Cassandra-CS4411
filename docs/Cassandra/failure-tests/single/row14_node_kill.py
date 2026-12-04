@@ -196,6 +196,19 @@ def main():
     ftlib.consistency_check(cfg, res, "after-sweep")
 
     hfs.start()
+    # Re-read every id: the sweep's LOCAL_SERIAL read finishes a CAS whose Paxos accept survived the kill
+    # while its commit did not, so an acknowledged write the plain read missed after the restart can be
+    # current now. The checks below are on this state.
+    before_versions = {pid: v[1] for pid, v in current.items()}
+    for pid in list(current):
+        r = ftlib.request(base, "GET", f"/Patient/{pid}", tenant)
+        current[pid] = (r.status, r.etag_version() if r.status == 200 else 0, r.json() if r.status == 200 else None)
+    completed = [pid for pid in current if current[pid][1] != before_versions[pid]]
+    res.measure("writes_completed_by_the_sweep", len(completed))
+    lost_after = [op for op in acked if current[op.id][1] < op.version]
+    res.measure("lost_acknowledged_writes_after_the_sweep", len(lost_after))
+    res.check("after the sweep: no resource went back a version",
+              all(current[p][1] >= before_versions[p] for p in current), f"{completed[:5]}")
     after = vread_gaps()
     res.check("after the sweep: every surviving version reads with vread, with no gap", not after, f"{after[:5]}")
     live = [pid for pid, (status, cur, _) in current.items() if status == 200]

@@ -4,6 +4,8 @@
 # whose CAS was lost, since the intent row is written before the CAS (inferred from the shared commit log,
 # to be measured here)".
 # A surviving CAS whose version row was lost reads 404 on vread until the sweep: section 6 row 2's state.
+# The sweep's LOCAL_SERIAL read can finish a CAS whose Paxos accept survived the kill: the checks after
+# the sweep re-read every resource.
 # Survivors are the prefix; the lost writes are a suffix of each client's acknowledged writes.
 check: hfs serves requests again without a restart ... PASS
 check: load: writes were acknowledged before the kill ... PASS
@@ -14,6 +16,7 @@ check: every read body is its own version's ... PASS
 check: before the sweep: no version row is missing but a current version's (row 2's state) ... PASS
 check: before the sweep: a lost write's identifier finds nothing ... PASS
 check: after-sweep: grace-0 sweep and consistency check pass ... PASS
+check: after the sweep: no resource went back a version ... PASS
 check: after the sweep: every surviving version reads with vread, with no gap ... PASS
 check: after the sweep: each surviving resource is found by its current identifier ... PASS
 check: after the sweep: count is the surviving resources ... PASS

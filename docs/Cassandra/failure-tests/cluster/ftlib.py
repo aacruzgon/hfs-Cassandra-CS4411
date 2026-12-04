@@ -14,7 +14,7 @@ Environment (README.md, "Settings"):
   FT_PROJECT          Compose project of the cluster. Default: THREE_NODE_PROJECT,
                       else hfs-ft-cluster. Containers are <project>-cassandra-N-1.
   FT_SUBNET_PREFIX    The cluster network's /24 prefix. Default:
-                      CASSANDRA_CLUSTER_SUBNET_PREFIX, else 172.29.59.
+                      CASSANDRA_CLUSTER_SUBNET_PREFIX, else 10.59.143.
   HFS_URL             The hfs under test. Default http://127.0.0.1:29645.
   FT_SWEEPER_WAIT_S   How long a row waits for the sweeper to finish what a
                       fault left (poll + grace + margin). Default 45, for hfs's
@@ -31,6 +31,7 @@ when it could not run (the cluster or hfs not ready).
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -392,11 +393,137 @@ class Cluster:
         while now() - start < timeout:
             rc, out = self.nodetool(1, "describecluster", timeout=60)
             block = out.split("Schema versions:")[-1] if "Schema versions:" in out else ""
-            versions = [l for l in block.splitlines() if "[" in l and "UNREACHABLE" not in l]
+            versions = [ln for ln in block.splitlines() if "[" in ln and "UNREACHABLE" not in ln]
             if rc == 0 and len(versions) == 1:
                 return True
             time.sleep(2)
         return False
+
+
+    # ---- Schema changes, judged by system_schema ---------------------------
+
+    def alter_table(self, table, option, value, timeout=120):
+        """ALTER TABLE helios.<table> WITH <option> = <value>; (applied, cqlsh exit).
+
+        Applied is read back from system_schema on node 1, not taken from
+        cqlsh's exit status: with a node down, cqlsh applies the change and
+        exits 2 with only "Warning: schema version mismatch detected", and a
+        harmless warning must not stop a row, nor a failed ALTER pass one.
+        """
+        lit = f"'{value}'" if isinstance(value, str) else str(value)
+        rc, out = self.cql(1, f"ALTER TABLE {table} WITH {option} = {lit};\n", timeout=timeout)
+        got, start = None, now()
+        while now() - start < 30:
+            try:
+                got = self.table_option(table, option)
+            except RuntimeError as e:
+                self.log(f"system_schema read failed: {e}")
+            if got == value:
+                break
+            time.sleep(1)
+        tail = " ".join(out.strip().splitlines()[-2:])[:200]
+        self.log(f"ALTER TABLE {table} WITH {option} = {lit}: cqlsh exit {rc} ({tail or 'no output'}); "
+                 f"system_schema.tables on node 1 reads {got!r}")
+        return got == value, rc
+
+    # ---- Hints ---------------------------------------------------------------
+    #
+    # nodetool truncatehints does not lose a hint that was just written: it
+    # deletes only the hint files queued for dispatch (HintsCatalog.deleteAllHints:
+    # "Will not delete the files that are currently being dispatched, or written
+    # to"), while a new hint sits in the write buffer (flushed every
+    # hints_flush_period, 10 s) and in the file still open for its target, which
+    # is closed and dispatched once the target is alive (HintsDispatchTrigger).
+    # So a row that needs a replica to miss a write turns hinted handoff off on
+    # the coordinators before the write (nodetool disablehandoff: shouldHint()
+    # is false, so no hint is written at all) and on again after the setup is
+    # read; and it shows the miss from the hint counter, the delivery log lines
+    # and the replica's own copy, not from listpendinghints (empty while those
+    # files existed).
+
+    def handoff(self, n, enable):
+        """nodetool enablehandoff / disablehandoff on node n; True when statushandoff agrees."""
+        rc, out = self.nodetool(n, "enablehandoff" if enable else "disablehandoff", timeout=60)
+        rc2, st = self.nodetool(n, "statushandoff", timeout=60)
+        running = rc2 == 0 and "is running" in st and "not running" not in st
+        self.log(f"node {n}: {'enable' if enable else 'disable'}handoff exit {rc}; statushandoff: {st.strip()[:120]}")
+        return rc == 0 and running == enable
+
+    def total_hints(self, n):
+        """StorageMetrics TotalHints on node n: hints written since it started."""
+        return self.sjk_count(n, "org.apache.cassandra.metrics:type=Storage,name=TotalHints", "Count")
+
+    def hint_files(self, n):
+        """Node n's hints directory listing (names and sizes), for the record."""
+        rc, out = run(["docker", "exec", self.node(n), "sh", "-c",
+                       "ls -l --time-style=+%s /opt/cassandra/data/hints/ 2>&1 || ls -l /var/lib/cassandra/hints/ 2>&1"],
+                      timeout=30)
+        return [ln for ln in out.splitlines() if ln.endswith(".hints") or ln.endswith(".crc32")]
+
+    def log_mark(self, n):
+        """Lines in node n's system.log now; log_since reads what comes after."""
+        rc, out = run(["docker", "exec", self.node(n), "sh", "-c", "wc -l < /opt/cassandra/logs/system.log"], timeout=30)
+        return int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
+
+    def log_since(self, n, mark, needle):
+        rc, out = run(["docker", "exec", self.node(n), "sh", "-c",
+                       f"tail -n +{mark + 1} /opt/cassandra/logs/system.log | grep -F '{needle}' || true"], timeout=60)
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    _DELIVERY = re.compile(r"hinted handoff of file [0-9a-f-]{36}-(\d+)-\d+\.hints to endpoint /([0-9.]+)")
+
+    def hint_deliveries(self, n, mark):
+        """[(file created, epoch ms; target address; log line)] of the hint files
+        node n delivered since mark ("Finished hinted handoff of file ...")."""
+        found = []
+        for line in self.log_since(n, mark, "hinted handoff of file"):
+            m = self._DELIVERY.search(line)
+            if m:
+                found.append((int(m.group(1)), m.group(2), line[:300]))
+        return found
+
+    # ---- A node's own copy (a read that node n serves itself) --------------
+
+    def own_copy(self, n, query, save_to=None, attempts=8):
+        """Rows of a SELECT JSON as node n's own replica holds them: (rows, local).
+
+        cqlsh on node n is its own coordinator (it connects only to its host),
+        but at ONE the coordinator may still send the read to another replica
+        (dynamic snitch). The query runs traced, and its answer counts as node
+        n's own only when the trace shows no read sent elsewhere and node n
+        executing the query itself; otherwise it is retried. Each attempt's
+        output, trace included, is appended to save_to.
+        """
+        rows, local = None, False
+        for k in range(attempts):
+            rc, out = self.cql(n, f"CONSISTENCY ONE;\nTRACING ON;\n{query}\n")
+            if save_to:
+                with open(save_to, "a", encoding="utf-8") as f:
+                    f.write(f"===== node {n}, attempt {k + 1}, exit {rc}\n{out}\n")
+            rows = []
+            for line in out.splitlines():
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    rows.append(json.loads(s))
+            sent, executed, sources = False, False, set()
+            for line in out.splitlines():
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) < 4 or parts[2].count(".") != 3:
+                    continue
+                activity, source = parts[0], parts[2]
+                sources.add(source)
+                if ("reading data from" in activity or "reading digest from" in activity
+                        or ("message to /" in activity and "READ" in activity)):
+                    sent = True
+                if "single-partition query" in activity and source == self.ip(n):
+                    executed = True
+            # Served by node n: it executed the read, sent no read elsewhere,
+            # and no other node took part in the traced session.
+            local = rc == 0 and executed and not sent and sources == {self.ip(n)}
+            if local:
+                break
+            time.sleep(1)
+        return rows, local
 
 
 # --------------------------------------------------------------------------

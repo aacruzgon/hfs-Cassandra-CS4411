@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Row 9, "Revive missed by one replica (G39)" (roadmap section 6), on the cluster.
 
-Fault: node 3 stopped during a revive; the revive's hints on nodes 1 and 2
-truncated (the hint lost); any tombstone the revive left purged on nodes 1
-and 2 (gc_grace_seconds 0 on resources for the compaction, then restored);
-node 3 started again without repair.
+Fault: node 3 stopped during a revive, and no hint of the revive kept for it
+(hinted handoff off on nodes 1 and 2 for the revive: nodetool truncatehints
+does not lose a hint just written, ftlib "Hints"); any tombstone the revive
+left purged on nodes 1 and 2 (gc_grace_seconds 0 on resources for the
+compaction, then restored); node 3 started again without repair.
 
 Expected: "read returns the live resource and its next update applies; no
 resources tombstone exists to purge" (walkthrough G39: the revive writes
 deleted_at = 0, a newer cell, never a tombstone).
 
-The fault is checked, not assumed: the hints are listed before and after the
-truncation, and node 3's own copy is read at ONE from node 3 (its own
-replica first by proximity) before any quorum read could repair it. Then node
-2 is stopped, so every quorum read and the next update's Paxos round must use
-nodes 1 and 3, and node 3's stale copy takes part in every reconciliation.
+The fault is checked, not assumed. A probe written with handoff still on
+shows that the harness sees a hint (TotalHints on node 1 goes up, and once
+node 3 is back node 1's log shows the probe's file delivered). With handoff
+off, TotalHints on nodes 1 and 2 stays put through the revive, and no hint
+file opened after that point is delivered to node 3. Node 3's own copy is
+then read on node 3 itself (traced, ftlib.own_copy) before any quorum read
+could repair it. Then node 2 is stopped, so every quorum read and the next
+update's Paxos round must use nodes 1 and 3, and node 3's stale copy takes
+part in every reconciliation.
 
 Control, in the same window: a row of another tenant revived the way
 ADR-aacruzgon-0024 first allowed (SET deleted_at = null, a cell tombstone),
@@ -24,7 +29,6 @@ resurrection G39 describes, which shows the harness can see the failure.
 """
 
 import argparse
-import json
 import sys
 import time
 
@@ -42,8 +46,8 @@ def main():
     r = ftlib.Report("row 9", "Revive missed by one replica (G39)", a.out, EXPECTED)
     c, h = ftlib.Cluster(r), ftlib.Hfs(r)
     ten, ctl = ftlib.tenant("row9"), ftlib.tenant("row9-ctl")
-    ctl_id = "g39-control"
-    state = {"gc_grace": None, "altered": False}
+    ctl_id, probe_id = "g39-control", "hint-probe"
+    state = {"gc_grace": None, "altered": False, "handoff_off": []}
 
     def where(t, rid):
         return f"tenant_id = '{t}' AND resource_type = 'Patient' AND id = '{rid}'"
@@ -55,17 +59,11 @@ def main():
         if not ok:
             raise RuntimeError(f"{what} failed: {out[-300:]}")
 
-    def local_view(n, t, rid, label):
-        """Node n's own copy: read at ONE with node n as coordinator, traced."""
-        rc, out = c.cql(n, f"CONSISTENCY ONE;\nTRACING ON;\nSELECT JSON version_id, toUnixTimestamp(deleted_at) AS deleted_at "
-                           f"FROM resources WHERE {where(t, rid)};\n")
-        with open(f"{a.out}/node{n}-read-at-one-{label}.txt", "w") as f:
-            f.write(out)
-        for line in out.splitlines():
-            s = line.strip()
-            if s.startswith("{") and s.endswith("}"):
-                return json.loads(s)
-        return None
+    def own(n, t, rid, label):
+        rows, local = c.own_copy(n, f"SELECT JSON version_id, toUnixTimestamp(deleted_at) AS deleted_at "
+                                    f"FROM resources WHERE {where(t, rid)};",
+                                 save_to=f"{a.out}/node{n}-own-copy-{label}.txt")
+        return (rows[0] if rows else None), local
 
     def body():
         ftlib.preflight(r, c, h)
@@ -82,27 +80,40 @@ def main():
                   f"VALUES ('{ctl}', 'Patient', '{ctl_id}', 2, '2026-01-01 00:00:00+0000', '2026-01-01 00:00:00+0000') "
                   f"USING TIMESTAMP {t1};\n", "control row, deleted")
 
-        # Node 3 down; the revive goes to nodes 1 and 2 and is hinted for 3.
+        # Node 3 down. A probe with handoff on: the harness must see its hint.
         r.event("stop", node=3)
         c.docker("stop", 3)
         down = c.wait_state(3, "DN", from_n=1, timeout=120)
         r.log(f"node 1 sees node 3 DN after {down} s")
+        marks = {n: c.log_mark(n) for n in (1, 2)}
+        h0 = {n: c.total_hints(n) for n in (1, 2)}
+        cql_ok(1, f"CONSISTENCY QUORUM;\nINSERT INTO resources (tenant_id, resource_type, id, version_id, deleted_at, "
+                  f"last_updated) VALUES ('{ctl}', 'Patient', '{probe_id}', 1, '1970-01-01 00:00:00+0000', "
+                  f"'2026-01-01 00:00:00+0000');\n", "hint probe, handoff on")
+        time.sleep(2)
+        h1 = {n: c.total_hints(n) for n in (1, 2)}
+        r.check("control: a write with node 3 down and handoff on is hinted (TotalHints on node 1 goes up)",
+                None not in (h0[1], h1[1]) and h1[1] > h0[1], f"TotalHints before {h0}, after {h1}")
+
+        # Handoff off on both coordinators, then the revive: no hint for node 3.
+        t_off = int(time.time() * 1000)
+        state["handoff_off"] = [1, 2]
+        off_ok = all([c.handoff(n, False) for n in (1, 2)])
+        r.event("handoff off", nodes=[1, 2], statushandoff_agrees=off_ok)
+        if not off_ok:
+            raise ftlib.NotReady("nodetool disablehandoff did not take on nodes 1 and 2")
+        h2 = {n: c.total_hints(n) for n in (1, 2)}
         rv = h.put(ten, rid, "row9-v3", phase="revive")
         r.check("the revive through hfs answers 201 with version 3", rv.status == 201 and rv.version == 3,
                 f"{rv.status}, version {rv.version}")
         cql_ok(1, f"CONSISTENCY QUORUM;\nUPDATE resources USING TIMESTAMP {t1 + 1000} SET deleted_at = null, version_id = 3 "
                   f"WHERE {where(ctl, ctl_id)};\n", "control row, revived with deleted_at = null")
-        hints_before = {n: c.nodetool(n, "listpendinghints")[1].strip() for n in (1, 2)}
-        r.measure("pending_hints_before_truncate", hints_before)
-        r.check("nodes 1 and 2 hold hints for node 3 after the revive",
-                any(c.ip(3) in v or "Host ID" in v for v in hints_before.values()), json.dumps(hints_before), level="info")
-        for n in (1, 2):
-            c.nodetool(n, "truncatehints")
-        hints_after = {n: c.nodetool(n, "listpendinghints")[1].strip() for n in (1, 2)}
-        r.measure("pending_hints_after_truncate", hints_after)
-        r.check("no hint left on nodes 1 and 2 (the hint is lost)",
-                all("This node does not have any pending hints" in v or not v for v in hints_after.values()),
-                json.dumps(hints_after))
+        time.sleep(3)
+        h3 = {n: c.total_hints(n) for n in (1, 2)}
+        r.measure("total_hints", {"before_probe": h0, "after_probe": h1, "handoff_off": h2, "after_revive": h3})
+        r.measure("hint_files_after_revive", {n: c.hint_files(n) for n in (1, 2)})
+        r.check("no hint written for node 3 while handoff was off (TotalHints on nodes 1 and 2 unchanged)",
+                None not in list(h2.values()) + list(h3.values()) and h2 == h3, f"handoff off {h2}, after the revive {h3}")
 
         # Tombstones written by the revive: none for the real row, one for the control.
         tomb = c.deletions_in_sstables(1, "resources", [rid, ctl_id])
@@ -113,28 +124,55 @@ def main():
                 f"{ctl_id}: {tomb.get(ctl_id)}")
 
         # Purge on nodes 1 and 2: gc_grace_seconds 0 for one major compaction each.
+        # The restore guard is set before the ALTER, so any exit restores it.
         state["gc_grace"] = c.table_option("resources", "gc_grace_seconds")
-        cql_ok(1, "ALTER TABLE resources WITH gc_grace_seconds = 0;\n", "gc_grace_seconds 0")
         state["altered"] = True
+        applied, rc = c.alter_table("resources", "gc_grace_seconds", 0)
+        if not applied:
+            raise RuntimeError(f"gc_grace_seconds 0 not applied (cqlsh exit {rc})")
         for n in (1, 2):
             c.nodetool(n, "flush", "helios", "resources")
             rc, out = c.nodetool(n, "compact", "helios", "resources", timeout=600)
             r.log(f"compact on node {n}: exit {rc}")
         r.event("purged on nodes 1 and 2", gc_grace_was=state["gc_grace"])
 
-        # Node 3 back, without repair.
+        # Node 3 back, without repair; handoff on again, so a hint, had one been
+        # kept, would now be delivered (the probe's is).
         r.event("start", node=3)
         if not c.start_and_wait(3):
             raise ftlib.NotReady("node 3 did not come back UN")
-        cql_ok(1, f"ALTER TABLE resources WITH gc_grace_seconds = {state['gc_grace']};\n", "gc_grace_seconds restored")
+        applied, rc = c.alter_table("resources", "gc_grace_seconds", state["gc_grace"])
+        if not applied:
+            raise RuntimeError(f"gc_grace_seconds not restored (cqlsh exit {rc})")
         state["altered"] = False
         c.schema_agreement()
-        own = local_view(3, ten, rid, "real")
-        own_ctl = local_view(3, ctl, ctl_id, "control")
-        r.measure("node3_own_copy", {"real": own, "control": own_ctl})
-        r.check("node 3 missed the revive: its own copy is still the delete (version 2, deleted_at > 0)",
-                bool(own) and own.get("version_id") == 2 and (own.get("deleted_at") or 0) > 0,
-                f"node 3 at ONE: {own}")
+        for n in (1, 2):
+            c.handoff(n, True)
+        state["handoff_off"] = []
+        deliveries, t_wait = {}, ftlib.now()
+        while ftlib.now() - t_wait < 90:
+            deliveries = {n: c.hint_deliveries(n, marks[n]) for n in (1, 2)}
+            if any(ip == c.ip(3) for (_, ip, _) in deliveries[1]):
+                break
+            time.sleep(5)
+        time.sleep(15)  # one more dispatch period (10 s) for anything else queued
+        deliveries = {n: c.hint_deliveries(n, marks[n]) for n in (1, 2)}
+        r.measure("hint_deliveries_since_node3_stopped", deliveries)
+        r.check("control: the probe's hint is delivered to node 3 once it is back (node 1's log)",
+                any(ip == c.ip(3) and ts < t_off for (ts, ip, _) in deliveries[1]), f"{deliveries[1]}")
+        late = [(n, ts, ip) for n in (1, 2) for (ts, ip, _) in deliveries[n] if ip == c.ip(3) and ts >= t_off]
+        r.check("no hint file opened after handoff was turned off was delivered to node 3 (nodes 1 and 2's logs)",
+                not late, f"handoff off at {t_off} ms; late deliveries {late}")
+        own_probe, local_probe = own(3, ctl, probe_id, "probe")
+        r.check("control: node 3's own copy holds the probe (delivered by hint; read on node 3 itself, traced)",
+                local_probe and bool(own_probe), f"{own_probe}, served by node 3 itself: {local_probe}")
+        own_real, local_real = own(3, ten, rid, "real")
+        own_ctl, local_ctl = own(3, ctl, ctl_id, "control")
+        r.measure("node3_own_copy", {"real": [own_real, local_real], "control": [own_ctl, local_ctl]})
+        r.check("node 3 missed the revive: its own copy (read on node 3 itself, traced) is still the delete "
+                "(version 2, deleted_at > 0)",
+                local_real and bool(own_real) and own_real.get("version_id") == 2 and (own_real.get("deleted_at") or 0) > 0,
+                f"node 3: {own_real}, served by node 3 itself: {local_real}")
 
         # Node 2 down, so every quorum includes node 3.
         r.event("stop", node=2)
@@ -166,10 +204,14 @@ def main():
         ftlib.check_index_final(r, h, c, ten, {rid: "row9-v4"}, old_values={rid: ["row9-v1", "row9-v3"]})
 
     rc = ftlib.main_guard(r, body)
+    if state["handoff_off"] or state["altered"]:
+        c.heal_all()
+    for n in state["handoff_off"]:
+        c.handoff(n, True)
     if state["altered"] and state["gc_grace"] is not None:
         # The row ended before restoring it: put it back whatever happened.
-        c.heal_all()
-        c.cql(1, f"ALTER TABLE resources WITH gc_grace_seconds = {state['gc_grace']};\n")
+        applied, _ = c.alter_table("resources", "gc_grace_seconds", state["gc_grace"])
+        r.log(f"gc_grace_seconds restored after the row ended early: {applied}")
     return rc
 
 

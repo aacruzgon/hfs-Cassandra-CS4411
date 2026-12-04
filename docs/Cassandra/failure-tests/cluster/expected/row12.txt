@@ -13,9 +13,13 @@ PASS no intent row left for the tenant (sweeper finished)
 PASS search by each live resource's current identifier returns exactly it
 PASS search by an old or deleted identifier returns nothing
 PASS count equals the live resources, five reads
-PASS [blocking] setup: the row is on node 1 only (a sub-quorum write whose hint is lost)
+PASS [blocking] setup: no hint written for the sub-quorum write (handoff off on node 1; TotalHints unchanged)
+PASS [blocking] setup: the row is on node 1 only, right before the count reads (each node's own copy, read on that node itself, traced)
+PASS [blocking] setup: no hint file opened after handoff went off was delivered to nodes 2 and 3 (node 1's log)
 INFO [blocking] count off from the live count after the sub-quorum write (section 7's signal)
-PASS [read-repair-none] setup: the row is on node 1 only (a sub-quorum write whose hint is lost)
+PASS [read-repair-none] setup: no hint written for the sub-quorum write (handoff off on node 1; TotalHints unchanged)
+PASS [read-repair-none] setup: the row is on node 1 only, right before the count reads (each node's own copy, read on that node itself, traced)
+PASS [read-repair-none] setup: no hint file opened after handoff went off was delivered to nodes 2 and 3 (node 1's log)
 INFO [read-repair-none] count off from the live count after the sub-quorum write (section 7's signal)
 PASS repair after the count cases
 PASS [blocking] after repair, count equals the live count

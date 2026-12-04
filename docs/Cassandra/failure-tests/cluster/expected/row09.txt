@@ -1,12 +1,15 @@
 # Expected output of row09_revive_missed.py: one line per check, in the order the script runs them.
 # PASS: the check must pass. INFO: a measurement that must be present and
 # fails nothing (its value is in the row's result.md). make_log.py compares.
+PASS control: a write with node 3 down and handoff on is hinted (TotalHints on node 1 goes up)
 PASS the revive through hfs answers 201 with version 3
-INFO nodes 1 and 2 hold hints for node 3 after the revive
-PASS no hint left on nodes 1 and 2 (the hint is lost)
+PASS no hint written for node 3 while handoff was off (TotalHints on nodes 1 and 2 unchanged)
 PASS the revive through hfs left no tombstone in resources (node 1's sstables)
 PASS control: the deleted_at = null revive left a tombstone (the harness sees one)
-PASS node 3 missed the revive: its own copy is still the delete (version 2, deleted_at > 0)
+PASS control: the probe's hint is delivered to node 3 once it is back (node 1's log)
+PASS no hint file opened after handoff was turned off was delivered to node 3 (nodes 1 and 2's logs)
+PASS control: node 3's own copy holds the probe (delivered by hint; read on node 3 itself, traced)
+PASS node 3 missed the revive: its own copy (read on node 3 itself, traced) is still the delete (version 2, deleted_at > 0)
 PASS read returns the live revived resource, 10 of 10, from nodes 1 and 3
 PASS control: the deleted_at = null revive reads back as deleted at QUORUM (G39's failure reproduced)
 PASS the next update (If-Match 3) applies: 200, version 4

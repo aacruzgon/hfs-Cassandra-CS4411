@@ -10,6 +10,7 @@ unfiltered search, a deleted resource's identifier). Then `nodetool drain`, `doc
 start`, and the same reads through the same hfs process, which must reconnect on its own. Compares.
 """
 
+import json
 import os
 import sys
 import time
@@ -68,6 +69,21 @@ def main():
                   all(before["read"][p][0] == 410 for p in deleted))
         res.check("before: live resources read 200",
                   all(before["read"][p][0] == 200 for p in ids if p not in deleted))
+        # The loaded history itself, so that the comparison after the restart compares a history that was
+        # there (two 404s compare equal): versions 1-3 each with its own body, version 4 404 for a live id
+        # and the delete (410) for a deleted one.
+        history = []
+        for pid in ids:
+            for v in (1, 2, 3):
+                status, body = before["vread"][f"{pid}/{v}"]
+                value = ((json.loads(body).get("identifier") or [{}])[0].get("value")) if status == 200 else None
+                if value != f"{pid}-v{v}":
+                    history.append((pid, v, status, value))
+            status, want = before["vread"][f"{pid}/4"][0], 410 if pid in deleted else 404
+            if status != want:
+                history.append((pid, 4, status, f"want {want}"))
+        res.check("before: vread of versions 1-3 answers each version's body, of version 4 404 for a live id "
+                  "and 410 for a deleted one", not history, f"{len(history)} e.g. {history[:5]}")
         res.check("before: count is the live resources", before["count"][0] == n - len(deleted),
                   f"{before['count']}")
         res.check("before: every search answered", all(e is None for _, e in before["search"].values()),

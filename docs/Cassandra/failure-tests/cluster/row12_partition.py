@@ -134,10 +134,14 @@ def main():
         load.start()
         rt.start()
         time.sleep(a.before)
-        t_part = r.event("partition: nodes 2 and 3 off the network")
+        r.event("partition: nodes 2 and 3 off the network")
         ok = c.disconnect(2) and c.disconnect(3)
         if not ok:
             raise RuntimeError("docker network disconnect failed")
+        # The partition's writes are those sent from here, once both
+        # disconnects have succeeded, until the heal starts; each is judged by
+        # its own answer, even one that comes after the heal began.
+        t_iso = r.event("isolated: both disconnects done")
         time.sleep(a.partition)
         t_heal = r.event("heal: nodes 2 and 3 back at their addresses")
         c.connect(2)
@@ -153,7 +157,7 @@ def main():
         r.check("nodetool repair after the heal", ok, f"{took} s")
 
         recs = r.requests_snapshot()
-        during = [x for x in recs if t_part + 1 <= x["t0"] and x["t1"] <= t_heal]
+        during = [x for x in recs if t_iso <= x["t0"] < t_heal]
         writes = [x for x in during if x.get("op") == "update"]
         r.measure("writes_during_partition", ftlib.histogram(x["status"] for x in writes))
         r.measure("reads_and_searches_during_partition",
@@ -164,9 +168,9 @@ def main():
         other = [x for x in writes if x["status"] not in (503, 504)]
         r.check("every write during the partition answered 503 or 504", bool(writes) and not other,
                 f"others: {ftlib.histogram(x['status'] for x in other)}")
-        f504 = min((x["t1"] - t_part for x in writes if x["status"] == 504), default=None)
-        f503 = min((x["t1"] - t_part for x in writes if x["status"] == 503), default=None)
-        l504 = max((x["t1"] - t_part for x in writes if x["status"] == 504), default=None)
+        f504 = min((x["t1"] - t_iso for x in writes if x["status"] == 504), default=None)
+        f503 = min((x["t1"] - t_iso for x in writes if x["status"] == 503), default=None)
+        l504 = max((x["t1"] - t_iso for x in writes if x["status"] == 504), default=None)
         r.measure("seconds_from_partition", {"first_504": f504, "first_503": f503, "last_504": l504})
         r.check("504 (WriteTimeout) first, then 503 (Unavailable) once the peers are convicted",
                 f504 is not None and f503 is not None and f504 < f503,

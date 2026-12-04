@@ -1,0 +1,104 @@
+# Failure tests on the three-node cluster (roadmap row 8.3)
+
+These scripts run the cluster rows of section 6 of `docs/Cassandra/development-roadmap.md`, "Failure tests". They also run section 7's sub-quorum `count` trigger, which section 7 puts in row 8.3's RF 3 failure tests. Each script drives a real `hfs` through its REST API, and the cluster through `docker` and each node's own `nodetool` and `cqlsh`. It writes the row's checks and measurements, and `run-all.sh` turns them into the failure-test log that Step 8's exit criterion asks for.
+
+The single-node rows, and the map of all 15 rows, are in `docs/Cassandra/failure-tests/README.md` (row 8.1). This folder holds the cluster rows only.
+
+Every script is test code. None of them changes code that builds into `hfs`.
+
+## The rows
+
+The "Expected" column quotes section 6. Each row's own checks are listed in `expected/<row>.txt`, and `make_log.py` compares every run against that file.
+
+| Row | Script | Fault | Expected (section 6) | How it is checked |
+| --- | --- | --- | --- | --- |
+| 3, batch partially applied | `row03_batch_coordinator_kill.py`, with `batch_client.py` | The coordinator node is killed (`docker kill`) while batches are in flight on it. Down for 20 s, then started. | "Batchlog replay completes the batch; tag check hides nothing wrong meanwhile" | **CQL:** a stream of logged two-partition batches (`resources_by_type`, Patient and Observation, the shape of a multi-partition index unit). Every batch is sent to the killed node (`WhiteListRoundRobinPolicy`), 64 in flight. The stream runs from node 2's container with the Python driver that ships with `cqlsh`. Once the node is back and 30 s have passed, both partitions are read at `ALL`, before any repair. Each batch must have both rows or neither, and every acknowledged batch both. The surviving nodes' `BatchlogManager` `TotalBatchesReplayed` is recorded. **hfs:** 8 writers update 16 Patients across the kill while 2 searchers search by old and current identifiers. No search may return a resource whose identifier is not the one searched for. After repair and the sweeper: REST equals `resources` at `ALL`, no acknowledged update is lost, and the final index checks (below) pass. |
+| 4, concurrent updates (cluster leg) | `row04_concurrent_updates.py` | None: 32 clients on one id, released at once by a barrier | "With `If-Match`: exactly one 200 per version, and every other writer gets 409 or 412 … On the three-node cluster (row 8.3) a 504 is also an accepted answer to any writer, and the test then checks the invariants: no history gap, one winner per version, no lost write" | **With `If-Match`, 5 rounds:** at most one 200 per round; the version moves by at most one; the new version holds the winner's content, or a 504'd client's when nobody got 200; every other answer is 409, 412 or 504. **Unconditional, 2 rounds:** each 200 has its own version and holds its client's content; 409 or 504 are accepted; the versions added are the 200s plus the 504s that applied. **Afterwards:** `vread` of every version from 1 to the last (`_history` answers 501 on Cassandra), then the final index checks. `--no-accept-504` gives the single node's rule. |
+| 9, revive missed by one replica (G39) | `row09_revive_missed.py` | Node 3 is stopped during a revive (`PUT` after `DELETE`). The revive's hints on nodes 1 and 2 are truncated. Any tombstone is purged on nodes 1 and 2: `gc_grace_seconds` 0 on `resources` for one major compaction, then restored. Node 3 is started without repair. Then node 2 is stopped, so every quorum includes node 3. | "`read` returns the live resource and its next update applies; no `resources` tombstone exists to purge" | **The fault itself is checked:** hints are listed before and after the truncation, and node 3's own copy, read at `ONE` on node 3, must still be the delete. **Then:** 10 reads through `hfs` answer 200, version 3; `If-Match` 3 answers 200, version 4; `vread` of versions 1 to 4 answers 200, 410, 200, 200; `sstabledump` on node 1 shows no deletion in the resource's partition; after repair, `resources` at `ALL` reads version 4, `deleted_at` 0. **Control:** a row of another tenant is revived the old way (`SET deleted_at = null`, ADR-aacruzgon-0024 before G39). It must show a tombstone in the sstable and read back as deleted at `QUORUM`, which reproduces G39's failure. |
+| 11, node down, RF 3 | `row11_node_down.py --how stop`, `--how kill`, and `--how none` (the control) | Node 3 is stopped cleanly, or killed with `SIGKILL`, for 120 s, well under `max_hint_window` (3 h). It is then started and repaired at once. | "Reads and writes continue at `LOCAL_QUORUM`; LWTs continue; restart and repair at once, within 3 h of the stop; no data loss … the writes still answer success with their intents kept, and the sweeper finishes them (IW15)" | 4 workers run a mixed load throughout: create (by `PUT` with a client-chosen id), read, update with `If-Match`, delete then read (410), search and `count`. Every answer is checked in every phase, and the first 30 s after the fault are reported apart. If-Match updates must answer 200 while the node is down. After repair: every resource reads back as last acknowledged, `resources` at `ALL` equals REST, and every acknowledged write reads back by `vread` with its content. Then the final index checks. `kill` is the case with the gossip window that section 6 describes for IW15. |
+| 12, partition, RF 3 | `row12_partition.py`, part A | Nodes 2 and 3 are taken off the cluster network (`docker network disconnect`) for 45 s, so `hfs` and node 1 are on one side. They are then reconnected at their own addresses and repaired. | "Writes fail rather than silently: `WriteTimeout` until the failure detector convicts the peers (about 20 s …), and a write that timed out may have applied; then `Unavailable` (503); heal; reconciliation verified" | No write sent during the partition answers 2xx, and each answers 503 or 504. A 504 comes before the first 503; the times are recorded. Writes succeed again after the heal. **Reconciliation:** every resource's versions have no gap; each holds a value its writer sent; no acknowledged write is lost; writes whose outcome was unknown and that applied are counted. `resources` at `ALL` equals REST. Then the final index checks. |
+| Section 7, `count` after a sub-quorum write | `row12_partition.py`, part B | A resource's `resources_by_type` row is made to exist on node 1 only. It is removed at `QUORUM`, then written again with nodes 2 and 3 paused (`WriteTimeout`, applied on node 1), and node 1's hints are truncated. | "a `count` off from the live resource count, twice or not at all, in the window after a sub-quorum write … confirmed by re-running the case with `read_repair = 'NONE'`; how long and how often counts as too much is set when row 8.3 measures it" | The setup is checked: the row is on node 1 only, read at `ONE` on each node. Then `count` through `hfs` is read 40 times, once with the table's `read_repair` as it is (`BLOCKING`) and once with `'NONE'`, then restored. The reads that were off, their values and which replicas hold the row afterwards are recorded as a measurement (INFO). After repair, `count` must equal the live count. |
+
+**The final index checks** (`ftlib.check_index_final`) run after the sweeper's wait. No intent row is left for the row's tenant. Search by each live resource's current identifier returns exactly that resource. Search by an old value, or by a deleted resource's value, returns nothing. `count` equals the live resources five times in a row. This is section 6's "final index state equals a fresh extraction" as REST sees it. The raw comparison is the in-process test `crash_tests::concurrent_updates_end_with_the_index_equal_to_a_fresh_extraction`.
+
+**No exact `count` right after a failed write.** Section 6's preamble says why. `count` is checked only after repair and the sweeper. Section 7's measurement is the one place where an off count is recorded on purpose, and it is never a failure.
+
+**504 on RF 3.** Every row accepts a 504 where a write's outcome can be unknown, and then checks the invariants (issue #77, ADR-aacruzgon-0072 decision 4).
+
+### How each row's fault point was chosen
+
+Three of these choices depart from the wording of section 6 or `docker/cassandra/README.md`. ADR-aacruzgon-NNNN (draft) records them.
+
+- **Row 3 kills a node with batches in flight on it, not at a chosen statement.** No process outside `hfs` can stop a batch between its batchlog write and its mutations. The CQL stream keeps 64 batches in flight on the node, so the kill lands mid-batch for some of them. The atomicity check at `ALL` covers every batch, finished or not. The replay counter says whether any batch was left in a batchlog. When it is 0, the run did not exercise the replay path, and the log says so.
+- **Row 12 isolates nodes 2 and 3, not node 1.** The README's "Coordinator isolated" disconnects node 1, which leaves a client with nodes 2 and 3, a quorum. Disconnecting nodes 2 and 3 puts `hfs` on the coordinator's side, which is what the row's expected answers are about. Nodes 2 and 3 also lose each other. Nothing writes on their side, so no observed answer depends on it.
+- **Section 7's sub-quorum write is raw CQL.** A write through `hfs` reaches fewer than a quorum only when a fault lands between its compare-and-swap and its index batch. That needs a seam in the backend, and the backend is frozen at `69cb6b312`. Part A's partition can still leave such writes, and its reconciliation counts the unknown outcomes that applied.
+
+## Rows that are not here
+
+- **Rows 1, 2, 5, 6, 7, 8 and 10** kill or pause Helios, not Cassandra. They are the in-process `crash_tests` (ADR-sam-michaels-0006, RV17). On three nodes, they run with a dispatch of `cassandra-three-node.yml` with `lib_filter=crash_tests`; see the step 8 plan, finding F1.
+- **Rows 13, 14 and 15** (restart, node kill at RF 1, tombstone pressure) are single-node rows: `docs/Cassandra/failure-tests/` (row 8.1).
+- **Row 4's single-node leg** is row 8.1's script.
+
+## Run
+
+The rows need the cluster at its CI profile, `docker-compose.cluster.heap512m.yml`: 1,700 MiB per node, 5,100 MiB in all, plus 2 GiB for `hfs` in container mode.
+
+- **On the Mac,** add up the running limits first (`docker/cassandra/README.md`, "Three-node cluster", "Run"). At 1 GiB per node a node was OOM-killed by its own limit within a minute of `hfs` starting (2026-12-03), so these rows need the CI profile.
+- **On a Linux host with rootless Docker** (the runners, `acruzdebian`), `hfs` has to run in a container on the cluster's network (`FT_HFS_MODE=container`, the default). The host has no route to the nodes' addresses.
+- **On OrbStack and rootful Docker,** `FT_HFS_MODE=host` also works.
+
+```bash
+cargo build -p helios-hfs --bin hfs --features cassandra     # on Linux for container mode
+
+ft=docs/Cassandra/failure-tests/cluster
+$ft/cluster.sh up                                            # project hfs-ft-cluster, 10.59.143.0/24
+$ft/start-hfs.sh start                                       # hfs on 127.0.0.1:29645
+$ft/run-all.sh "$PWD/ft-out"                                 # every row, about 35 minutes
+$ft/start-hfs.sh stop
+$ft/cluster.sh down                                          # down -v of hfs-ft-cluster only
+```
+
+Pass row names to run some of them: `run-all.sh OUT 4 12`. Each row script also runs alone (`--help`). A row that stops in the middle can leave a node down, paused or off the network; `run-all.sh --heal` brings every node back.
+
+Two rows change a table option for a while and set it back: row 9 changes `gc_grace_seconds` on `resources`, and row 12 changes `read_repair` on `resources_by_type`. Run them only on a cluster made for tests.
+
+### In CI
+
+`cassandra-three-node.yml` runs these scripts on dispatch, never on its nightly schedule:
+
+- `failure_tests: also` runs them after the backend tests and the pause scenarios;
+- `failure_tests: only` runs them without those;
+- `failure_rows` picks rows, the same names as above.
+
+The job builds `hfs` from the code under test. It runs the scripts from the workflow's own commit, `hfs` on port 29645 beside the cluster's 29642 to 29644, and the failure-test log in the step summary and in the artifact `ci-report-three-node` (`three-node/failure-tests/`). It is report only, like the rest of the job (ADR-aacruzgon-0083).
+
+```bash
+gh workflow run cassandra-three-node.yml --repo aacruzgon/hfs-Cassandra-CS4411 \
+  --ref <branch> -f failure_tests=only
+```
+
+## Settings
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FT_PROJECT` | `THREE_NODE_PROJECT`, else `hfs-ft-cluster` | The cluster's Compose project. Containers are `<project>-cassandra-N-1`, the network `<project>_cluster`. |
+| `FT_SUBNET_PREFIX` | `CASSANDRA_CLUSTER_SUBNET_PREFIX`, else `10.59.143` | The cluster network's `/24`. Nodes are `.11` to `.13`. |
+| `HFS_URL` | `http://127.0.0.1:29645` | The `hfs` under test. |
+| `FT_HFS_MODE` | `container` | `start-hfs.sh`: `container` or `host`. |
+| `FT_HFS_BIN`, `FT_HFS_PORT`, `FT_HFS_DATA_DIR`, `FT_HFS_IMAGE`, `FT_CONTACT_POINTS` | `target/debug/hfs`, 29645, `<repo>/data`, node 1's image, the three nodes | `start-hfs.sh`. Without `data/`, `hfs` serves only `_id`, `_lastUpdated` and the common parameters, and ignores `identifier=` with a warning. Every row's preflight refuses to start then. |
+| `FT_SWEEPER_WAIT_S` | 45 | The sweeper's poll (5 s) plus its grace (30 s) plus a margin. `hfs` runs with its own defaults. |
+| `FT_OUT`, `FT_COMMIT`, `FT_RUN_ID` | | Where `start-hfs.sh` writes `hfs.log`; the commit named in the log; the tenant-name suffix. |
+| `FT_EXPECT_NODES` | 3 | Set it to 1 only for a dry run of a script's REST logic on one node at RF 1. No fault row means anything there. |
+
+## What a run writes
+
+`OUT/<row>/` holds four files:
+
+- `timeline.log`: every step, event, check and measurement, with times;
+- `requests.jsonl`: every HTTP request, its status, version and phase;
+- `result.json`;
+- `result.md`.
+
+Row 3 also writes the CQL stream's log and its read at `ALL`. Row 9 writes its reads at `ONE`.
+
+`OUT/failure-test-log.md` and `OUT/summary.json` hold every row's result and whether it matches `expected/`.

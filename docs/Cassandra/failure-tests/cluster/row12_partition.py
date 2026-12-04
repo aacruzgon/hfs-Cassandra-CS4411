@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Row 12, "Partition, RF 3" (roadmap section 6), and section 7's sub-quorum count trigger.
+
+Part A, the partition. hfs and node 1 on one side, nodes 2 and 3 on the
+other: nodes 2 and 3 are taken off the cluster network (docker network
+disconnect), so node 1 cannot reach them and neither can hfs, whose requests
+all end at node 1. Section 6's fault point, "coordinator isolated from the
+other two", seen from the side the client is on. (Nodes 2 and 3 also lose
+each other; nothing writes on their side, so that changes nothing observed.)
+docker/cassandra/README.md's "Coordinator isolated" isolates node 1 itself,
+which would leave hfs with nodes 2 and 3, a quorum.
+
+Expected: "Writes fail rather than silently: WriteTimeout until the failure
+detector convicts the peers (about 20 s for a plain write at 2 s each, about
+18 s for an LWT at 1 s each), and a write that timed out may have applied;
+then Unavailable (503); heal; reconciliation verified (ADR-aacruzgon-0072)."
+Through hfs, WriteTimeout is 504 and Unavailable 503 (errors.rs). Checked:
+no write sent during the partition answers 2xx; each answers 503 or 504; 504
+comes first and 503 by the end; after the heal (network connect --ip) and a
+repair, every resource's history has no gap, its content is one its writers
+sent, no acknowledged write is lost, resources at ALL equal REST, and, after
+the sweeper's wait, search and count are right.
+
+Part B, section 7's trigger "count off from the live resource count after a
+sub-quorum write". No fault outside the process can land between hfs's
+compare-and-swap and its index batch (that needs a seam in the backend,
+frozen), so the sub-quorum write is made in raw CQL, in the shape a create's
+index batch leaves when it reaches only its coordinator: a resource created
+through hfs has its resources_by_type row removed at QUORUM (a tombstone on
+every replica), then written again with nodes 2 and 3 paused, so it applies
+on node 1 only (WriteTimeout SIMPLE, pause scenario s2), and node 1's hints
+for it are truncated. count through hfs is then read 40 times. Run with the
+table's read_repair as it is (BLOCKING), then with read_repair = 'NONE', the
+re-run section 7 asks for, and the setting restored. A measurement for the
+report: section 7 says "how long and how often counts as too much is set when
+row 8.3 measures it". After a repair, count must equal the live count.
+"""
+
+import argparse
+import json
+import sys
+import threading
+import time
+
+import ftlib
+
+EXPECTED = ("Coordinator isolated from the other two: writes fail rather than silently: WriteTimeout until the failure "
+            "detector convicts the peers (about 20 s for a plain write, about 18 s for an LWT), and a write that timed "
+            "out may have applied; then Unavailable (503); heal; reconciliation verified. Section 7: count off from the "
+            "live resource count after a sub-quorum write, confirmed by re-running with read_repair = 'NONE'")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--resources", type=int, default=12)
+    ap.add_argument("--writers", type=int, default=4)
+    ap.add_argument("--before", type=float, default=10)
+    ap.add_argument("--partition", type=float, default=45, help="seconds nodes 2 and 3 stay off the network")
+    ap.add_argument("--after", type=float, default=15)
+    ap.add_argument("--count-reads", type=int, default=40)
+    ap.add_argument("--skip-trigger", action="store_true")
+    a = ap.parse_args()
+
+    r = ftlib.Report("row 12", "Partition, RF 3, and the sub-quorum count trigger", a.out, EXPECTED)
+    c, h = ftlib.Cluster(r), ftlib.Hfs(r)
+    ten = ftlib.tenant("row12")
+    restore = {}
+
+    def part_a():
+        ids = []
+        for k in range(a.resources):
+            rid = f"ft12-{k}"
+            resp = h.put(ten, rid, f"{rid}-g1", phase="setup")
+            if resp.status != 201:
+                raise ftlib.NotReady(f"create {rid} answered {resp.status}")
+            ids.append(rid)
+        load = ftlib.UpdateLoad(r, h, ten, ids, writers=a.writers, searchers=1, pause_s=0.2)
+        stop_reads = threading.Event()
+
+        def reader():
+            rng = ftlib.rnd(99)
+            while not stop_reads.is_set():
+                h.get(ten, rng.choice(ids), reader=True)
+                time.sleep(0.2)
+
+        rt = threading.Thread(target=reader, daemon=True)
+        r.event("load started")
+        load.start()
+        rt.start()
+        time.sleep(a.before)
+        t_part = r.event("partition: nodes 2 and 3 off the network")
+        ok = c.disconnect(2) and c.disconnect(3)
+        if not ok:
+            raise RuntimeError("docker network disconnect failed")
+        time.sleep(a.partition)
+        t_heal = r.event("heal: nodes 2 and 3 back at their addresses")
+        c.connect(2)
+        c.connect(3)
+        un = c.wait_all_un(views=ftlib.NODES, timeout=180)
+        t_un = r.event("three UN from every node", after_s=un)
+        time.sleep(a.after)
+        load.stop()
+        stop_reads.set()
+        rt.join(timeout=60)
+        t_stop = r.event("load stopped")
+        ok, took = c.repair(1)
+        r.check("nodetool repair after the heal", ok, f"{took} s")
+
+        recs = [json.loads(l) for l in open(f"{a.out}/requests.jsonl")]
+        during = [x for x in recs if t_part + 1 <= x["t0"] and x["t1"] <= t_heal]
+        writes = [x for x in during if x.get("op") == "update"]
+        r.measure("writes_during_partition", ftlib.histogram(x["status"] for x in writes))
+        r.measure("reads_and_searches_during_partition",
+                  ftlib.histogram(x["status"] for x in during if x.get("op") in ("read", "search")))
+        silent = [x for x in writes if 200 <= x["status"] < 300]
+        r.check("no write sent during the partition answered success (writes fail rather than silently)",
+                bool(writes) and not silent, f"{len(writes)} writes; {len(silent)} answered 2xx: {silent[:3]}")
+        other = [x for x in writes if x["status"] not in (503, 504)]
+        r.check("every write during the partition answered 503 or 504", bool(writes) and not other,
+                f"others: {ftlib.histogram(x['status'] for x in other)}")
+        f504 = min((x["t1"] - t_part for x in writes if x["status"] == 504), default=None)
+        f503 = min((x["t1"] - t_part for x in writes if x["status"] == 503), default=None)
+        l504 = max((x["t1"] - t_part for x in writes if x["status"] == 504), default=None)
+        r.measure("seconds_from_partition", {"first_504": f504, "first_503": f503, "last_504": l504})
+        r.check("504 (WriteTimeout) first, then 503 (Unavailable) once the peers are convicted",
+                f504 is not None and f503 is not None and f504 < f503,
+                f"first 504 at {f504} s, first 503 at {f503} s, last 504 at {l504} s (section 6: about 18 to 20 s)")
+        after = [x for x in recs if x.get("op") == "update" and x["t0"] >= t_un + 5 and x["t1"] <= t_stop]
+        r.check("writes succeed again after the heal", bool(after) and all(x["status"] == 200 for x in after),
+                f"{ftlib.histogram(x['status'] for x in after)}")
+
+        # Reconciliation.
+        problems, applied_unknown = [], 0
+        current = {}
+        for rid in ids:
+            g = h.get(ten, rid, phase="reconcile")
+            current[rid] = (g.version, ftlib.Hfs.ident(g.json))
+            sent = {f"{rid}-g{n}" for n in range(1, load.gen[rid] + 1)}
+            acked = {f"{rid}-g{gn}": v for (gn, v) in load.acked[rid]}
+            unknown = {f"{rid}-g{gn}" for gn in load.unknown[rid]}
+            seen = {}
+            for v in range(2, (g.version or 0) + 1):  # v1 was the setup create
+                vr = h.vread(ten, rid, v, phase="reconcile")
+                if vr.status != 200:
+                    problems.append(f"{rid} v{v}: vread {vr.status}")
+                    continue
+                val = ftlib.Hfs.ident(vr.json)
+                seen[val] = v
+                if val not in sent:
+                    problems.append(f"{rid} v{v} holds {val!r}, never sent")
+                if val in unknown:
+                    applied_unknown += 1
+            for val, v in acked.items():
+                if v > 1 and seen.get(val) != v:
+                    problems.append(f"{rid}: acknowledged {val!r} at v{v} is not there ({seen.get(val)})")
+        r.measure("writes_with_unknown_outcome_that_applied", applied_unknown)
+        r.check("reconciliation: no history gap, every version holds a sent value, no acknowledged write lost",
+                not problems, "; ".join(problems[:6]))
+        at_all = c.resources_at_all(ten, "Patient", ids)
+        diff = {rid: (current[rid][0], (at_all.get(rid) or {}).get("version_id")) for rid in ids
+                if current[rid][0] != (at_all.get(rid) or {}).get("version_id")}
+        r.check("resources at ALL equal REST after the heal and repair", not diff, f"{diff}")
+        r.check("no search returned a resource whose identifier is not the value searched for", not load.stale,
+                f"{load.searches} searches; stale: {load.stale[:5]}")
+        live = {rid: cur[1] for rid, cur in current.items()}
+        ftlib.check_index_final(r, h, c, ten, live, old_values=load.old_values(live, sample=3))
+
+    def subquorum_case(label):
+        tc = ftlib.tenant(f"row12-count-{label}")
+        live = 0
+        for k in range(20):
+            resp, _ = h.create(tc, f"c{k}", phase=f"count {label}")
+            live += resp.status == 201
+        resp, x = h.create(tc, "the sub-quorum one", phase=f"count {label}")
+        live += resp.status == 201
+        rows = [row for row in c.select_json(1, "SELECT JSON id, toUnixTimestamp(last_updated) AS lu, version_id, "
+                                                f"fhir_version, WRITETIME(version_id) AS w FROM resources_by_type "
+                                                f"WHERE tenant_id = '{tc}' AND resource_type = 'Patient';",
+                                             consistency="ALL") if row["id"] == x]
+        if len(rows) != 1:
+            raise RuntimeError(f"resources_by_type holds {len(rows)} rows for {x}")
+        row = rows[0]
+        key = f"tenant_id = '{tc}' AND resource_type = 'Patient' AND last_updated = {row['lu']} AND id = '{x}'"
+        rc, out = c.cql(1, f"CONSISTENCY QUORUM;\nDELETE FROM resources_by_type USING TIMESTAMP {row['w'] + 1} WHERE {key};\n")
+        r.log(f"[{label}] tombstone at QUORUM: exit {rc} {out.strip()[-120:]}")
+        c.docker("pause", 2)
+        c.docker("pause", 3)
+        rc, out = c.cql(1, "CONSISTENCY LOCAL_QUORUM;\nINSERT INTO resources_by_type (tenant_id, resource_type, last_updated, "
+                           f"id, version_id, fhir_version) VALUES ('{tc}', 'Patient', {row['lu']}, '{x}', "
+                           f"{row['version_id']}, '{row['fhir_version']}') USING TIMESTAMP {row['w'] + 2};\n")
+        answer = " ".join(l for l in out.splitlines() if "Error" in l or "Timeout" in l)[:300] or "success"
+        time.sleep(3)
+        c.nodetool(1, "truncatehints")
+        c.docker("unpause", 2)
+        c.docker("unpause", 3)
+        c.wait_all_un(views=(1,), timeout=120)
+        hints = c.nodetool(1, "listpendinghints")[1].strip()
+        views = {}
+        for n in ftlib.NODES:
+            rc, out = c.cql(n, f"CONSISTENCY ONE;\nSELECT id FROM resources_by_type WHERE {key};\n")
+            views[n] = x in out
+        r.measure(f"subquorum_{label}", {"write_answer": answer, "node_holds_row_at_one": views, "hints_node1": hints})
+        valid = views == {1: True, 2: False, 3: False}
+        r.check(f"[{label}] setup: the row is on node 1 only (a sub-quorum write whose hint is lost)", valid,
+                f"each node's own copy at ONE: {views}; the write answered: {answer}")
+        counts = []
+        t0 = ftlib.now()
+        for _ in range(a.count_reads):
+            resp, total = h.count(tc, phase=f"count {label}")
+            counts.append(total if resp.status == 200 else f"http {resp.status}")
+            time.sleep(0.5)
+        off = [k for k, v in enumerate(counts) if v != live]
+        after_views = {}
+        for n in ftlib.NODES:
+            rc, out = c.cql(n, f"CONSISTENCY ONE;\nSELECT id FROM resources_by_type WHERE {key};\n")
+            after_views[n] = x in out
+        r.measure(f"count_after_subquorum_{label}", {
+            "live": live, "reads": len(counts), "off": len(off), "values": ftlib.histogram(counts),
+            "last_off_read": (off[-1] if off else None), "seconds_of_reads": round(ftlib.now() - t0, 1),
+            "node_holds_row_after_reads": after_views})
+        r.check(f"[{label}] count off from the live count after the sub-quorum write (section 7's signal)",
+                not off, f"{len(off)} of {len(counts)} reads off (live {live}); values {ftlib.histogram(counts)}; "
+                         f"replicas holding the row afterwards {after_views}", level="info")
+        return label, tc, live
+
+    def part_b():
+        restore["read_repair"] = c.table_option("resources_by_type", "read_repair") or "BLOCKING"
+        cases = [subquorum_case("blocking")]
+        rc, out = c.cql(1, "ALTER TABLE resources_by_type WITH read_repair = 'NONE';\n")
+        restore["altered"] = True
+        r.log(f"read_repair NONE on resources_by_type: exit {rc} {out.strip()[-120:]}")
+        c.schema_agreement()
+        cases.append(subquorum_case("read-repair-none"))
+        c.cql(1, f"ALTER TABLE resources_by_type WITH read_repair = '{restore['read_repair']}';\n")
+        restore["altered"] = False
+        c.schema_agreement()
+        ok, took = c.repair(1)
+        r.check("repair after the count cases", ok, f"{took} s")
+        for label, tc, live in cases:
+            counts = [h.count(tc, phase="count final")[1] for _ in range(5)]
+            r.check(f"[{label}] after repair, count equals the live count", all(v == live for v in counts),
+                    f"tenant {tc}, live {live}, counts {counts}")
+
+    def body():
+        ftlib.preflight(r, c, h)
+        try:
+            part_a()
+        finally:
+            c.heal_all()
+        if not a.skip_trigger:
+            try:
+                part_b()
+            finally:
+                c.heal_all()
+                if restore.get("altered"):
+                    c.cql(1, f"ALTER TABLE resources_by_type WITH read_repair = '{restore['read_repair']}';\n")
+
+    return ftlib.main_guard(r, body)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,14 @@
+# Expected output of row11_node_down.py --how none (the control run, no fault): one line per check, in the order the script runs them.
+# PASS: the check must pass. INFO: a measurement that must be present and
+# fails nothing (its value is in the row's result.md). make_log.py compares.
+PASS restart and repair at once, within 3 h of the stop
+PASS every request answered as expected in the first 30 s after the none
+PASS every request answered as expected before, during and after the outage
+PASS LWTs continue: If-Match updates answered 200 while the node was down
+PASS every resource reads back as last acknowledged (live at its version, deleted 410)
+PASS resources at ALL equal REST for every live resource
+PASS every acknowledged write reads back by vread with its content
+PASS no intent row left for the tenant (sweeper finished)
+PASS search by each live resource's current identifier returns exactly it
+PASS search by an old or deleted identifier returns nothing
+PASS count equals the live resources, five reads

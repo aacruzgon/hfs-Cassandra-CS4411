@@ -1,0 +1,10 @@
+# Expected output of row04_concurrent_updates.py: one line per check, in the order the script runs them.
+# PASS: the check must pass. INFO: a measurement that must be present and
+# fails nothing (its value is in the row's result.md). make_log.py compares.
+PASS every round kept the invariants (winners, versions, contents)
+PASS no history gap: vread of every version 1..current answers 200
+INFO a 504 was seen (issue #77's answer on RF 3)
+PASS no intent row left for the tenant (sweeper finished)
+PASS search by each live resource's current identifier returns exactly it
+PASS search by an old or deleted identifier returns nothing
+PASS count equals the live resources, five reads

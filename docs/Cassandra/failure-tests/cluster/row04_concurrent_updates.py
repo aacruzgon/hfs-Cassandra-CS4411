@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Row 4, "Concurrent updates" (roadmap section 6), on the three-node cluster.
+
+32 clients update one Patient at the same moment (a barrier), in rounds:
+
+- with If-Match: every client sends the version read before the round.
+  Expected: at most one 200 per round, with the next version; every other
+  writer 409 or 412; on the cluster a 504 is also accepted from any writer
+  (ADR-aacruzgon-0072 decision 4, issue #77), and a 504'd write may have
+  applied. The invariants checked instead: the round moved the version by at
+  most one; the new version holds the 200 winner's content, or a 504'd
+  client's when nobody got 200; every version from 1 to the last reads back
+  (vread), so the history has no gap; no 200 was lost.
+- without If-Match: every 200 has a distinct version and holds its client's
+  content; a 409 only when the retry budget ran out (ADR-aacruzgon-0024), a
+  504 accepted; the versions the round added are exactly the 200s plus the
+  504s that applied, one client each, with no gap.
+
+Then, after the sweeper's wait, the final index state: search by the current
+identifier finds the resource, every older value finds nothing, count is 1,
+and no intent is left. "Final index state equals a fresh extraction" is
+checked through search here; the raw comparison is the in-process test
+crash_tests::concurrent_updates_end_with_the_index_equal_to_a_fresh_extraction.
+
+History (_history) answers 501 on Cassandra, so the history is read by vread.
+"""
+
+import argparse
+import sys
+import threading
+import time
+
+import ftlib
+
+EXPECTED = ("32 clients updating the same resource. With If-Match: exactly one 200 per version, every other writer "
+            "409 or 412. Without it: every PUT succeeds with a distinct version and no history gap; 409 only after "
+            "four definite misses in a row. On the three-node cluster a 504 is also an accepted answer to any writer, "
+            "and the test then checks the invariants: no history gap, one winner per version, no lost write. "
+            "Final index state equals a fresh extraction")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--clients", type=int, default=32)
+    ap.add_argument("--if-match-rounds", type=int, default=5)
+    ap.add_argument("--unconditional-rounds", type=int, default=2)
+    ap.add_argument("--no-accept-504", dest="accept_504", action="store_false",
+                    help="the single node's rule: a 504 fails the round")
+    a = ap.parse_args()
+
+    r = ftlib.Report("row 4", "Concurrent updates, 32 clients, RF 3", a.out, EXPECTED)
+    c, h = ftlib.Cluster(r), ftlib.Hfs(r, timeout=60)
+    ten = ftlib.tenant("row4")
+    allowed_cond = {200, 409, 412} | ({504} if a.accept_504 else set())
+    allowed_uncond = {200, 409} | ({504} if a.accept_504 else set())
+
+    def fire(rid, version, rnd_no, if_match):
+        """All clients at once; [(client, value, status, version)]."""
+        barrier = threading.Barrier(a.clients)
+        results = [None] * a.clients
+
+        def one(k):
+            value = f"{rid}-r{rnd_no}-c{k}"
+            barrier.wait()
+            resp = h.put(ten, rid, value, if_match=version if if_match else None, round=rnd_no, client=k)
+            results[k] = (k, value, resp.status, resp.version)
+
+        threads = [threading.Thread(target=one, args=(k,)) for k in range(a.clients)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return results
+
+    def body():
+        ftlib.preflight(r, c, h)
+        resp, rid = h.create(ten, "row4-r0", phase="setup")
+        if resp.status != 201:
+            raise ftlib.NotReady(f"create answered {resp.status}")
+        written = ["row4-r0"]  # every value the history holds, oldest first
+        version_of = {1: "row4-r0"}
+        statuses_all = []
+        problems = []
+        answered = {}  # every value sent so far -> its status, for a 504 that applies late
+        n = 0
+        for if_match, rounds in ((True, a.if_match_rounds), (False, a.unconditional_rounds)):
+            for _ in range(rounds):
+                n += 1
+                before = h.get(ten, rid, round=n)
+                v0 = before.version
+                res = fire(rid, v0, n, if_match)
+                time.sleep(1)  # an unknown outcome's CAS may still be landing
+                after = h.get(ten, rid, round=n)
+                v1 = after.version
+                st = [s for (_, _, s, _) in res]
+                statuses_all += st
+                hist = ftlib.histogram(st)
+                r.log(f"round {n} ({'If-Match' if if_match else 'unconditional'}): v{v0} -> v{v1}, statuses {hist}")
+                by_value = {value: (k, s, v) for (k, value, s, v) in res}
+                answered.update({value: s for (_, value, s, _) in res})
+                # Read every version the round added.
+                added = {}
+                for v in range(v0 + 1, (v1 or v0) + 1):
+                    vr = h.vread(ten, rid, v, round=n)
+                    added[v] = ftlib.Hfs.ident(vr.json) if vr.status == 200 else f"vread {vr.status}"
+                    version_of[v] = added[v]
+                bad = [s for s in st if s not in (allowed_cond if if_match else allowed_uncond)]
+                if bad:
+                    problems.append(f"round {n}: statuses outside the accepted set: {ftlib.histogram(bad)}")
+                winners = [(k, value, v) for (k, value, s, v) in res if s == 200]
+                for v, value in added.items():
+                    if value not in by_value:
+                        if answered.get(value) == 504:
+                            r.note(f"round {n}: version {v} holds {value!r}, an earlier round's 504 that applied late")
+                        else:
+                            problems.append(f"round {n}: version {v} holds {value!r}, no client of this round's")
+                        continue
+                    k, s, ver = by_value[value]
+                    if s == 200 and ver != v:
+                        problems.append(f"round {n}: client {k} got 200 with v{ver} but its content is at v{v}")
+                    if s not in (200, 504):
+                        problems.append(f"round {n}: client {k} got {s} but its write is at v{v}")
+                for (k, value, v) in winners:
+                    if added.get(v) != value:
+                        problems.append(f"round {n}: client {k}'s 200 at v{v} is lost (v{v} holds {added.get(v)!r})")
+                if len(set(added.values())) != len(added):
+                    problems.append(f"round {n}: one client's content at two versions {added}")
+                if if_match:
+                    if len(winners) > 1:
+                        problems.append(f"round {n}: {len(winners)} clients got 200 for one version")
+                    if (v1 or 0) - v0 > 1:
+                        problems.append(f"round {n}: the version moved from {v0} to {v1} under If-Match {v0}")
+                else:
+                    applied_504 = sum(1 for value in added.values() if answered.get(value) == 504)
+                    if len(added) != len(winners) + applied_504:
+                        problems.append(f"round {n}: {len(added)} versions added, {len(winners)} 200s and "
+                                        f"{applied_504} 504s applied")
+                    if len({v for (_, _, v) in winners}) != len(winners):
+                        problems.append(f"round {n}: two 200s with one version")
+                r.measure(f"round_{n}", {"if_match": if_match, "from": v0, "to": v1, "statuses": hist,
+                                         "504_applied": sum(1 for value in added.values()
+                                                            if by_value.get(value, (0, 0))[1] == 504)})
+                written += [added[v] for v in sorted(added)]
+        r.measure("statuses_all_rounds", ftlib.histogram(statuses_all))
+        r.check("every round kept the invariants (winners, versions, contents)", not problems, "; ".join(problems[:8]))
+        final = h.get(ten, rid, phase="final")
+        gaps = []
+        for v in range(1, final.version + 1):
+            vr = h.vread(ten, rid, v, phase="final")
+            if vr.status != 200:
+                gaps.append((v, vr.status))
+        r.check("no history gap: vread of every version 1..current answers 200", not gaps,
+                f"current v{final.version}; gaps {gaps}")
+        r.check("a 504 was seen (issue #77's answer on RF 3)", 504 in statuses_all,
+                f"{statuses_all.count(504)} of {len(statuses_all)} answers", level="info")
+        cur = ftlib.Hfs.ident(final.json)
+        old = [v for v in written if v != cur]
+        ftlib.check_index_final(r, h, c, ten, {rid: cur}, old_values={rid: old[:1] + old[-12:]})
+
+    return ftlib.main_guard(r, body)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

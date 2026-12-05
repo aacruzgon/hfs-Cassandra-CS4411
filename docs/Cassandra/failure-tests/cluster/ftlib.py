@@ -766,7 +766,17 @@ class Hfs:
         resp = self.vread(tenant, rid, v, **rec)
         while resp.status == 404 and deadline.left() > 0:
             time.sleep(min(2, max(deadline.left(), 0.1)))
-            resp = self.vread(tenant, rid, v, retry=True, **rec)
+            # A retry starts only inside the budget, waits no longer than what
+            # is left of it, and an answer that comes after it does not count:
+            # the 404 stands.
+            left = deadline.left()
+            if left <= 0:
+                break
+            retry = self.request("GET", f"/Patient/{rid}/_history/{v}", tenant, timeout=left,
+                                 op="vread", id=rid, retry=True, **rec)
+            if now() > deadline.until:
+                break
+            resp = retry
         return resp, (round(now() - t0, 1) if now() - t0 > 0.5 else 0)
 
     def delete(self, tenant, rid, **rec):

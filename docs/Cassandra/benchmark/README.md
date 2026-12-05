@@ -252,6 +252,8 @@ Each run of `hotkey`, `hotkey-marker` or `has` reads the node just before and ju
   - `TombstoneOverwhelmingException`'s "Scanned over <n> tombstones …; query aborted".
 
   The container lives across restores, so a run's count is the difference between its two readings.
+
+  Four of the five are logged every time they happen, so their counts are exact. The unlogged-batch warning is not: 5.0.9 logs it through `NoSpamLogger` at most once a minute (`BatchStatement.java:390` at `cassandra-5.0.9`). A non-zero `unlogged_batch_warnings` is a lower bound; zero still means none.
 - **The `batch_metrics` and `tombstones_per_read` virtual tables,** as text in `named-<when>-batch_metrics.txt` and `named-<when>-tombstones_per_read.txt`.
 
 PostgreSQL has none of these, and its readings are empty.
@@ -308,6 +310,8 @@ Run it again with `--backend postgres`, into the same `--out`.
 
   A PUT slower than what is left of its round delays only that client's next PUT. That PUT may then land on a Patient another client has already revived: an update, not a race onto the marker. So choose a round above the p99. `late_puts` and `round_start_lag_max_ms` show whether every client stayed in step. On the Mac at 16 clients and a 500 ms round, no PUT was late and the largest lag was 4 ms.
 
+  `hotkey-marker`'s `throughput_rps` and `ok_rps` are not capacity. The pacing sets them: the clients over `--round-ms`. The window also opens about a second before round 0. The hot key's capacity figures are `hotkey`'s.
+
 **Retries per request.** At `69cb6b312` they are not observable through `hfs`. Its compare-and-swap counters (`CasStats`) are reachable only from Rust, not over HTTP or `/metrics`.
 
 The case records a database-side proxy instead: `cas_writes_per_request`, the node's compare-and-swaps over the requests completed. Nothing else writes to the node during the window. On the Mac's control (one client, 1,000 resources), both variants gave exactly 1.000 compare-and-swaps per PUT. So `extra_cas_writes_per_request` is the mean retries per request. With it come:
@@ -331,10 +335,14 @@ The query is `Patient?_has:Observation:patient:code=<code>&_count=20`. `<code>` 
 
 Latency is in `runs.csv`, and peak `hfs` memory is `hfs_peak_rss_mib`, sampled every 2 s into `memory.csv`.
 
-Pages read and candidates point-read are not observable through `hfs` at `69cb6b312`. The resolver drains the terminal search's pages inside the process. On Cassandra two figures stand in for them:
+Pages read and candidates point-read are not observable through `hfs` at `69cb6b312`. The resolver drains the terminal search's pages inside the process. On Cassandra two figures stand in for them, and neither is exactly what the roadmap names:
 
-- `resources_reads_per_request`, the candidates point-read;
-- `token_index_reads_per_request`, the terminal search's reads of its index.
+- `resources_reads_per_request` counts the point reads of both hops:
+  - the terminal search's candidates, the Observations with the code;
+  - the outer `_id` search's Patients, the distinct Patients those Observations name.
+
+  audit-196 matched it to the dataset: 591 + 18 = 609 per request at 10,000. On the 1,000-resource file it was 95 + 2 = 97. The terminal hop's candidates alone are this figure less the distinct Patients.
+- `token_index_reads_per_request` counts the token engine's slices of its index, not the resolver's pages. At 10,000 it was 7 per request, for what the resolver read as one page of up to 1,000.
 
 ### Mass update (walkthrough G8, ADR-aacruzgon-0027)
 
@@ -423,14 +431,14 @@ It runs untimed, on PostgreSQL (synchronous commit on) and then on Cassandra, fr
 
 ### Batch sizes
 
-Every named run records `batch_size_warn_threshold` and counts the node's batch-size warnings (`batch_size_warnings`, `batch_size_failures` and `unlogged_batch_warnings`) in `named-cases.csv` and `massupdate.csv`. The node logs only batches over the threshold that span more than one mutation, so a count of zero says no batch went over. It does not give their sizes. The `batch_metrics` virtual table's text, in `named-<when>-batch_metrics.txt`, has the node's partitions-per-batch percentiles.
+Every named run records `batch_size_warn_threshold` and counts the node's batch-size warnings (`batch_size_warnings`, `batch_size_failures` and `unlogged_batch_warnings`) in `named-cases.csv` and `massupdate.csv`. The node logs only batches over the threshold that span more than one mutation (`BatchStatement.java:333-335`, "We only warn for batch spanning multiple mutations"), so a count of zero says no batch went over. `unlogged_batch_warnings` is a lower bound, as above. It does not give their sizes. The `batch_metrics` virtual table's text, in `named-<when>-batch_metrics.txt`, has the node's partitions-per-batch percentiles.
 
 ### Not observable at `69cb6b312`
 
 | Not observable | What the cases record instead |
 | --- | --- |
 | Retries per request | The node's compare-and-swaps per request (above). |
-| The pages the `_has` resolver reads, and the candidates it point-reads | The reads of `token_system_code_index` and of `resources` per request. |
+| The pages the `_has` resolver reads, and the candidates it point-reads | The index slices of `token_system_code_index` per request, which are not pages, and the reads of `resources` per request, which cover both hops (above). |
 | The exact number of tombstones each read scanned | Histogram bounds, and the exact count on each read that crossed `tombstone_warn_threshold`, which the node logs. |
 | The size of a batch under 5 KiB | Nothing: the node logs only batches over the threshold. |
 

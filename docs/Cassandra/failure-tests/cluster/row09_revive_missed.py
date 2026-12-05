@@ -166,6 +166,9 @@ def main():
         # Purge on nodes 1 and 2: gc_grace_seconds 0 for one major compaction each.
         # The restore guard is set before the ALTER, so any exit restores it.
         state["gc_grace"] = c.table_option("resources", "gc_grace_seconds")
+        if state["gc_grace"] is None:
+            # No value to put back: stop before the ALTER, as row 12 does.
+            raise ftlib.NotReady("gc_grace_seconds of resources not read (system_schema.tables gave no row)")
         state["altered"] = True
         applied, rc = c.alter_table("resources", "gc_grace_seconds", 0)
         if not applied:

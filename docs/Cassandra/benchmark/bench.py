@@ -2809,6 +2809,8 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
                     args.markers_file = None
                     named_reading(backend, run_dir, "after")
                     metrics["round_ms"] = round_ms(args) if op == "hotkey-marker" else None
+                    if op == "hotkey-marker":
+                        metrics.update(round_lag(run_dir / "k6.log"))
                 collector_errors = run_collectors(args, backend, run_dir)
                 environment["container"] = metrics["container"]
                 status = run_status(metrics)
@@ -4292,6 +4294,33 @@ def named_k6_environment(args: argparse.Namespace, op: str, dataset: "Dataset") 
     return {}
 
 
+def k6_duration_ms(text: str) -> Optional[float]:
+    """A duration as k6's summary prints it (`812µs`, `3.3ms`, `1.05s`, `1m2s`) in milliseconds.
+
+    A bare number is already milliseconds: load.js's `round_start_lag_ms` is a plain Trend of them.
+    """
+    if re.fullmatch(r"[0-9.]+", text):
+        return float(text)
+    total, found = 0.0, False
+    for value, unit in re.findall(r"([0-9.]+)(µs|us|ms|s|m|h)", text):
+        total += float(value) * {"µs": 0.001, "us": 0.001, "ms": 1.0, "s": 1000.0, "m": 60000.0, "h": 3600000.0}[unit]
+        found = True
+    return total if found else None
+
+
+def round_lag(k6_log: Path) -> dict:
+    """hotkey-marker's step: PUTs that started more than --round-ms after their round, and the largest lag.
+
+    From the summary k6 prints at the end of the run (load.js's `late_puts` and `round_start_lag_ms`).
+    Empty when k6 printed no summary.
+    """
+    text = read_text(k6_log)
+    late = re.search(r"late_puts\.*: ([0-9]+)", text)
+    lag = re.search(r"round_start_lag_ms\.*: avg=\S+\s+min=\S+\s+med=\S+\s+max=(\S+)", text)
+    return {"late_puts": int(late.group(1)) if late else None,
+            "round_start_lag_max_ms": k6_duration_ms(lag.group(1)) if lag else None}
+
+
 def make_markers(args: argparse.Namespace, hfs: "Hfs", run_dir: Path) -> Path:
     """hotkey-marker's delete markers for one measured run: per round, one Patient created, then deleted.
 
@@ -4515,6 +4544,7 @@ NAMED_FIELDS = [
     "label", "backend", "profile", "size", "op", "concurrency", "mode", "run", "status", "round_ms",
     "completed", "throughput_rps", "success_rate_pct", "p50_ms", "p99_ms", "p50_ok_ms", "p99_ok_ms", "max_ms",
     "s200", "s201", "s409", "s412", "s503", "s504", "s4xx_other", "s5xx_other", "s_other", "statuses",
+    "late_puts", "round_start_lag_max_ms",
     "hfs_peak_rss_mib", "paxos_variant", "cas_contention_timeout",
     "cas_write_requests", "cas_write_condition_not_met", "cas_write_contention", "cas_write_timeouts",
     "cas_write_unknown_result", "cas_write_failures", "cas_write_unavailables", "cas_read_requests", "cas_read_timeouts",

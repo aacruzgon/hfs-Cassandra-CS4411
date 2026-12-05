@@ -24,6 +24,7 @@ import http from 'k6/http';
 import exec from 'k6/execution';
 import { sleep } from 'k6';
 import { SharedArray } from 'k6/data';
+import { Counter, Trend } from 'k6/metrics';
 
 const OP = __ENV.OP;
 const BASE = __ENV.BASE_URL;
@@ -91,6 +92,11 @@ const queries = SEARCH_OPS.includes(OP)
   : NAMED_SEARCH_OPS.includes(OP)
     ? new SharedArray('queries', () => JSON.parse(open(__ENV.NAMED_SEARCH_FILE))[OP])
     : null;
+// hotkey-marker: whether the clients stayed in step. Each PUT's lag behind its round's scheduled
+// start, and how many started more than ROUND_MS late (bench.py reads both from k6's summary).
+// Created for hotkey-marker only, so no other operation's summary changes.
+const roundLag = OP === 'hotkey-marker' ? new Trend('round_start_lag_ms') : null;
+const latePuts = OP === 'hotkey-marker' ? new Counter('late_puts') : null;
 // hotkey-marker: the measured run's markers, made by bench.py (open() works only here, in init).
 const presetMarkers =
   OP === 'hotkey-marker' && __ENV.MARKERS_FILE ? JSON.parse(open(__ENV.MARKERS_FILE)) : null;
@@ -186,6 +192,9 @@ export default function (data) {
       return;
     }
     const id = data.markers[round];
+    const lag = Math.max(0, Date.now() - (data.start + round * ROUND_MS));
+    roundLag.add(lag);
+    latePuts.add(lag > ROUND_MS ? 1 : 0);
     http.put(`${BASE}/Patient/${id}`, JSON.stringify(hotPatient(id)), params);
   } else if (NAMED_SEARCH_OPS.includes(OP)) {
     http.get(`${BASE}/${pick(queries, n)}`, params);

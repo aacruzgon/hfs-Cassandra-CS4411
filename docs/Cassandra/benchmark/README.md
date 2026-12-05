@@ -270,6 +270,11 @@ That node's startup line naming `tombstone_warn_threshold` counted nothing. A ba
 `bench.py run` writes `named-cases.csv` beside `runs.csv`, one row per named run; `bench.py named-summary OUT` rewrites it. A run's own figures keep their `runs.csv` names. Its other columns are:
 
 - **Settings:** `round_ms` (`hotkey-marker`'s round, empty otherwise), `paxos_variant`, `cas_contention_timeout` and `batch_size_warn_threshold`, as the node reports them.
+- **Whether `hotkey-marker`'s clients stayed in step:**
+  - `late_puts` counts the PUTs that started more than `--round-ms` after their round's scheduled start;
+  - `round_start_lag_max_ms` is the largest lag of any PUT behind its round's start.
+
+  Both come from k6's summary at the end of the run (load.js's `late_puts` and `round_start_lag_ms`), and both are empty for the other operations.
 - **Status counts and success rate:** `success_rate_pct` is 2xx over completed requests. `s200`, `s201`, `s409`, `s412`, `s503` and `s504` count each status, and `s_other` the rest (`runs.csv`'s `statuses` has them all).
 - **Compare-and-swap counters,** the window's differences in the coordinator's metrics:
   - `cas_write_requests`: compare-and-swaps coordinated, whether their condition held or not (`CASWrite` `Latency`'s count);
@@ -301,7 +306,7 @@ Run it again with `--backend postgres`, into the same `--out`.
 
   The warm-up makes its own markers in `setup()`.
 
-  A round longer than `--round-ms` delays the next round, so choose a round above the p99. The round is in `round_ms`.
+  A PUT slower than what is left of its round delays only that client's next PUT. That PUT may then land on a Patient another client has already revived: an update, not a race onto the marker. So choose a round above the p99. `late_puts` and `round_start_lag_max_ms` show whether every client stayed in step. On the Mac at 16 clients and a 500 ms round, no PUT was late and the largest lag was 4 ms.
 
 **Retries per request.** At `69cb6b312` they are not observable through `hfs`. Its compare-and-swap counters (`CasStats`) are reachable only from Rust, not over HTTP or `/metrics`.
 

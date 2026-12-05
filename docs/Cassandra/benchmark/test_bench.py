@@ -1945,6 +1945,24 @@ class NamedOpsTests(unittest.TestCase):
         self.assertEqual((run.require_hfs_sha256, run.keep_snapshots, run.round_ms), (None, False, 250))
 
 
+class RoundLagTests(unittest.TestCase):
+    """hotkey-marker's step, from k6's end-of-run summary (audit-196, N3)."""
+
+    def test_durations_as_k6_prints_them(self):
+        for text, ms in (("812µs", 0.812), ("3.3ms", 3.3), ("1.05s", 1050.0), ("1m2s", 62000.0), ("0s", 0.0)):
+            self.assertAlmostEqual(bench.k6_duration_ms(text), ms)
+        self.assertIsNone(bench.k6_duration_ms("n/a"))
+
+    def test_late_puts_and_the_largest_lag(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "k6.log"
+            path.write_text("    CUSTOM\n    late_puts............: 3      0.1/s\n"
+                            "    round_start_lag_ms...: avg=1.2    min=0     med=0.5   max=612.4 p(90)=2   p(95)=3\n")
+            self.assertEqual(bench.round_lag(path), {"late_puts": 3, "round_start_lag_max_ms": 612.4})
+            path.write_text("no summary")
+            self.assertEqual(bench.round_lag(path), {"late_puts": None, "round_start_lag_max_ms": None})
+
+
 class RequiredBinaryTests(unittest.TestCase):
     """--require-hfs-sha256: tonight's runs refuse any hfs but the matrix's (brief: refuse a wrong binary)."""
 

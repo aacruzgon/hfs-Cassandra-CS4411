@@ -42,7 +42,8 @@ import urllib.request
 
 PROJECT = os.environ.get("FT_PROJECT") or os.environ.get("THREE_NODE_PROJECT") or "hfs-ft-cluster"
 SUBNET = os.environ.get("FT_SUBNET_PREFIX") or os.environ.get("CASSANDRA_CLUSTER_SUBNET_PREFIX") or "10.59.143"
-HFS_URL = (os.environ.get("HFS_URL") or "http://127.0.0.1:29645").rstrip("/")
+# start-hfs.sh listens on FT_HFS_PORT; the rows follow it unless HFS_URL is set.
+HFS_URL = (os.environ.get("HFS_URL") or f"http://127.0.0.1:{os.environ.get('FT_HFS_PORT') or 29645}").rstrip("/")
 SWEEPER_WAIT_S = float(os.environ.get("FT_SWEEPER_WAIT_S") or 45)
 RUN_ID = os.environ.get("FT_RUN_ID") or time.strftime("%m%d%H%M%S")
 IDENT_SYSTEM = "urn:hfs-failure-tests"

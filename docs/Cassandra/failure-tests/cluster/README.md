@@ -81,7 +81,7 @@ cargo build -p helios-hfs --bin hfs --features cassandra     # on Linux for cont
 
 ft=docs/Cassandra/failure-tests/cluster
 $ft/cluster.sh up                                            # project hfs-ft-cluster, 10.59.143.0/24
-$ft/start-hfs.sh start                                       # hfs on 127.0.0.1:29645
+$ft/start-hfs.sh start                                       # hfs on 127.0.0.1:29645 (FT_HFS_PORT; the rows follow it)
 $ft/run-all.sh "$PWD/ft-out"                                 # every row, about 27 minutes
 $ft/start-hfs.sh stop
 $ft/cluster.sh down                                          # down -v of hfs-ft-cluster only
@@ -112,7 +112,7 @@ gh workflow run cassandra-three-node.yml --repo aacruzgon/hfs-Cassandra-CS4411 \
 | --- | --- | --- |
 | `FT_PROJECT` | `THREE_NODE_PROJECT`, else `hfs-ft-cluster` | The cluster's Compose project. Containers are `<project>-cassandra-N-1`, the network `<project>_cluster`. |
 | `FT_SUBNET_PREFIX` | `CASSANDRA_CLUSTER_SUBNET_PREFIX`, else `10.59.143` | The cluster network's `/24`. Nodes are `.11` to `.13`. |
-| `HFS_URL` | `http://127.0.0.1:29645` | The `hfs` under test. |
+| `HFS_URL` | `http://127.0.0.1:<FT_HFS_PORT>` (29645) | The `hfs` under test. Without it, the rows follow `FT_HFS_PORT`, the port `start-hfs.sh` listens on, so `FT_HFS_PORT=29646` alone moves both. |
 | `FT_HFS_MODE` | `container` | `start-hfs.sh`: `container` or `host`. |
 | `FT_HFS_BIN`, `FT_HFS_PORT`, `FT_HFS_DATA_DIR`, `FT_HFS_IMAGE`, `FT_CONTACT_POINTS`, `FT_HFS_CPUS` | `target/debug/hfs`, 29645, `<repo>/data`, node 1's image, the three nodes, 4 | `start-hfs.sh`. Without `data/`, `hfs` serves only `_id`, `_lastUpdated` and the common parameters, and ignores `identifier=` with a warning. Every row's preflight refuses to start then. |
 | `FT_SWEEPER_WAIT_S` | 45 | The sweeper's poll (5 s) plus its grace (30 s) plus a margin. `hfs` runs with its own defaults. |

@@ -179,27 +179,39 @@ def main():
 
         rt = threading.Thread(target=reader, daemon=True)
         r.event("load started")
-        load.start()
-        rt.start()
-        time.sleep(a.before)
-        r.event("partition: nodes 2 and 3 off the network")
-        ok = c.disconnect(2) and c.disconnect(3)
-        if not ok:
-            raise RuntimeError("docker network disconnect failed")
-        # The partition's writes are those sent from here, once both
-        # disconnects have succeeded, until the heal starts; each is judged by
-        # its own answer, even one that comes after the heal began.
-        t_iso = r.event("isolated: both disconnects done")
-        time.sleep(a.partition)
-        t_heal = r.event("heal: nodes 2 and 3 back at their addresses")
-        c.connect(2)
-        c.connect(3)
-        un = c.wait_all_un(views=ftlib.NODES, timeout=180)
-        t_un = r.event("three UN from every node", after_s=un)
-        time.sleep(a.after)
-        load.stop()
-        stop_reads.set()
-        ftlib.stop_threads([rt], timeout=60)
+        # Whatever ends the partition, the load and the reader stop before the
+        # row goes on, and so before its report closes (as row 11 does). A
+        # stop that fails after an error is logged, not raised over it.
+        ended = False
+        try:
+            load.start()
+            rt.start()
+            time.sleep(a.before)
+            r.event("partition: nodes 2 and 3 off the network")
+            ok = c.disconnect(2) and c.disconnect(3)
+            if not ok:
+                raise RuntimeError("docker network disconnect failed")
+            # The partition's writes are those sent from here, once both
+            # disconnects have succeeded, until the heal starts; each is judged by
+            # its own answer, even one that comes after the heal began.
+            t_iso = r.event("isolated: both disconnects done")
+            time.sleep(a.partition)
+            t_heal = r.event("heal: nodes 2 and 3 back at their addresses")
+            c.connect(2)
+            c.connect(3)
+            un = c.wait_all_un(views=ftlib.NODES, timeout=180)
+            t_un = r.event("three UN from every node", after_s=un)
+            time.sleep(a.after)
+            ended = True
+        finally:
+            stop_reads.set()
+            try:
+                load.stop()
+                ftlib.stop_threads([t for t in (rt,) if t.ident is not None], timeout=60)
+            except Exception as e:  # noqa: BLE001 - see above
+                if ended:
+                    raise
+                r.log(f"stopping the load after the row's error: {type(e).__name__}: {e}")
         t_stop = r.event("load stopped")
         ok, took = c.repair(1)
         r.check("nodetool repair after the heal", ok, f"{took} s")

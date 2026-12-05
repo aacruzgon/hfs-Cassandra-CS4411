@@ -253,9 +253,11 @@ def main():
                                          "504_applied": sum(1 for value in added.values()
                                                             if by_value.get(value, (0, 0))[1] == 504)})
                 written += [added[v] for v in sorted(added)]
-        # Versions after the last round's read, before the final checks.
-        last = h.get(ten, rid, phase="final")
-        between(last.version, ftlib.SettleDeadline(0 if gave_up else None), "after the last round")
+        # One final read is the boundary for everything after it: every version
+        # up to it is attributed (the late-504 rules included) before the
+        # verdict, and the history check reads the same versions.
+        final = h.get(ten, rid, phase="final")
+        between(final.version, ftlib.SettleDeadline(0 if gave_up else None), "after the last round")
         r.measure("statuses_all_rounds", ftlib.histogram(statuses_all))
         r.check("every round kept the invariants (winners, versions, contents)", not problems, "; ".join(problems[:8]))
         r.check("a 412 only when the version moved (no 412 in a round that added no version)", not false_412,
@@ -264,7 +266,6 @@ def main():
         r.measure("vread_404_until_the_sweep", settled)
         r.check("every round had a 200 (a round without one is allowed on RF 3 when a 504 answered)", not no_winner,
                 f"rounds with no 200: {len(no_winner)} of {n} {no_winner}", level="info")
-        final = h.get(ten, rid, phase="final")
         final_deadline = ftlib.SettleDeadline(0 if gave_up else None)  # one wait for the whole check
         gaps = []
         for v in range(1, final.version + 1):

@@ -23,6 +23,12 @@ Two loads run across the same kill:
 
 No exact count is asserted right after a failed write (section 6's preamble);
 count is checked only after repair and the sweeper.
+
+The kill must have hit a CQL batch in flight: one sent before it and answered
+after it or never, or one that answered ConnectionShutdown (the driver had it
+on the coordinator's connection when that connection closed; batches are not
+retried). Without one, the mid-batch fault was not exercised: the row records
+every check and ends as not run, never as passed.
 """
 
 import argparse
@@ -176,10 +182,16 @@ def main():
         kill_at = r.t0 + t_kill
         in_flight = sorted(b for b in sent if sent_at[b] < kill_at and answered_at.get(b, kill_at) >= kill_at)
         after_kill_errors = sum(1 for b in errors if sent_at.get(b, 0) >= kill_at)
+        # On the coordinator's connection when it closed: the kill hit them,
+        # whatever the clocks say (the kill event is stamped before docker
+        # kill runs, so CI's are all "sent after" it).
+        shutdown = sorted(b for b, e in errors.items() if e.split()[:1] == ["ConnectionShutdown"])
         r.measure("cql_batches_in_flight_at_the_kill", {"sent_before_answered_after_or_never": len(in_flight),
-                                                         "errors_on_batches_sent_after_the_kill": after_kill_errors})
+                                                         "errors_on_batches_sent_after_the_kill": after_kill_errors,
+                                                         "answered_connection_shutdown": len(shutdown)})
         r.check("the kill hit batches in flight on the coordinator (sent before it, answered after it or never)",
-                bool(in_flight), f"{len(in_flight)} in flight, e.g. {in_flight[:5]}; {len(sent)} sent, "
+                bool(in_flight or shutdown), f"{len(in_flight)} in flight, e.g. {in_flight[:5]}; {len(shutdown)} "
+                                 f"answered ConnectionShutdown, e.g. {shutdown[:5]}; {len(sent)} sent, "
                                  f"{len(acked)} acknowledged, {len(errors)} answered with an error "
                                  f"({after_kill_errors} of them sent after the kill)", level="info")
         r.check("every batch has both rows or neither, at ALL, before any repair", not half,
@@ -216,6 +228,11 @@ def main():
         r.check("no acknowledged update lost (current version >= last 200)", not lost, f"{lost}")
         live = {rid: cur[1] for rid, cur in current.items()}
         ftlib.check_index_final(r, h, c, ten, live, old_values=load.old_values(live))
+        # Every check is recorded; without a batch the kill hit, the row's
+        # scenario did not happen, so it ends as not run, never as passed.
+        if not (in_flight or shutdown):
+            raise ftlib.NotReady("the kill hit no CQL batch in flight (none sent before it and answered after it or "
+                                 "never, none answered ConnectionShutdown): the mid-batch fault was not exercised")
 
     return ftlib.main_guard(r, body)
 

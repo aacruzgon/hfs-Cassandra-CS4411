@@ -12,8 +12,9 @@
 # LOCAL_QUORUM to HOST alone (WhiteListRoundRobinPolicy), so HOST is the
 # coordinator of every batch, with INFLIGHT batches in flight at once and no
 # driver retry, at most RATE batches a second (so the stream lasts its
-# DURATION_S and MAX is only a bound). Prints one line per batch: "SENT i", then "ACK i" or
-# "ERR i <error>", each with seconds since the epoch; "DONE" at the end.
+# DURATION_S and MAX is only a bound). Prints one line per batch: "SENT i" once the
+# driver has taken it (execute_async returned), and "ACK i" or "ERR i <error>",
+# each with seconds since the epoch, in either order; "DONE" at the end.
 #
 # readall: every row of TENANT's two partitions at ALL, as one JSON line
 # {"Patient": [ids], "Observation": [ids]}.
@@ -99,12 +100,18 @@ if mode == "stream":
         batch.add(insert, (tenant, "Observation", lu, f"b{i}"))
         with out_lock:
             outstanding[0] += 1
-        say("SENT", i, f"{time.time():.3f}")
+        # SENT is stamped once execute_async has returned: the driver has put
+        # the batch on the coordinator's connection by then. A line written
+        # before the call would date a batch that a stall kept from being sent
+        # until after the kill. An answer can print before its SENT line.
         try:
             future = session.execute_async(batch)
-            future.add_callbacks(lambda _, i=i: done(i), lambda e, i=i: done(i, e))
         except Exception as e:  # noqa: BLE001 - no host left: the batch was not sent
+            say("SENT", i, f"{time.time():.3f}")
             done(i, e)
+        else:
+            say("SENT", i, f"{time.time():.3f}")
+            future.add_callbacks(lambda _, i=i: done(i), lambda e, i=i: done(i, e))
         i += 1
     wait_start = time.time()
     while outstanding[0] > 0 and time.time() - wait_start < 30:

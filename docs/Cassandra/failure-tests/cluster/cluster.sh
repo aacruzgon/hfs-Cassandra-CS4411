@@ -62,10 +62,13 @@ case "${1:-}" in
     # versions:" section counts; it ends at the next unindented line ("Stats
     # for all nodes:"), and Cassandra 5.0.9 prints a blank line after each
     # version inside it (DescribeCluster.java).
+    # A probe that fails (nodetool exits non-zero, pipefail) is tried again
+    # in the same loop; its partial output never counts as agreement.
     for _ in $(seq 1 60); do
       versions=$(docker exec -e MAX_HEAP_SIZE=128m "$n1" nodetool describecluster 2>/dev/null \
         | awk '/Schema versions:/ {f = 1; next} f && /^[^ \t]/ {f = 0} f && /\[/ {c++; if (/UNREACHABLE/) u++; n = split($0, a, ",")}
-               END {print (c == 1 && !u && n == 3) ? "agreed" : (c + 0) " versions, " (u + 0) " unreachable, " (n + 0) " nodes in the last"}')
+               END {print (c == 1 && !u && n == 3) ? "agreed" : (c + 0) " versions, " (u + 0) " unreachable, " (n + 0) " nodes in the last"}') \
+        || versions="nodetool describecluster failed"
       [ "$versions" = agreed ] && break
       sleep 2
     done

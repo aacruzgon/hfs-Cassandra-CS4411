@@ -2041,10 +2041,23 @@ class NamedReadingTests(unittest.TestCase):
     def test_cqlsh_rows_leave_out_the_header(self):
         self.assertEqual(bench.parse_cqlsh_rows(" a | b\n---+---\n 1 | 2\n\n(1 rows)\n"), [["1", "2"]])
 
+    def test_each_log_pattern_counts_its_own_line_and_not_the_config_line(self):
+        with tempfile.TemporaryDirectory() as root:
+            counts = bench.cassandra_log_counts(FakeCassandraExec(SYSTEM_LOG), Path(root) / "tail.txt")
+            self.assertEqual(counts, {"batch_size_warnings": 1, "batch_size_failures": 1, "unlogged_batch_warnings": 1,
+                                      "tombstone_warnings": 1, "tombstone_failures": 1})
+            self.assertEqual(len((Path(root) / "tail.txt").read_text().splitlines()), 5)
+
+    def test_an_empty_log_counts_zero(self):
+        with tempfile.TemporaryDirectory() as root:
+            counts = bench.cassandra_log_counts(FakeCassandraExec(""), Path(root) / "tail.txt")
+            self.assertEqual(set(counts.values()), {0})
+
     def test_a_failing_step_is_named_and_the_reading_goes_on(self):
         with tempfile.TemporaryDirectory() as root, mock.patch.object(bench, "log"):
             reading = bench.named_reading(FakeCassandraExec(SYSTEM_LOG, mxdump="no json here"), Path(root), "before")
             self.assertEqual(reading["settings"]["paxos_variant"], "v2")
+            self.assertEqual(reading["log_counts"]["batch_size_warnings"], 1)
             self.assertTrue(any(error.startswith("client_requests") for error in reading["errors"]))
             self.assertTrue((Path(root) / "named-before.json").exists())
 
@@ -2062,11 +2075,11 @@ class NamedSummaryTests(unittest.TestCase):
             "label": "t", "backend": "cassandra", "profile": "16g", "size": 10000, "op": op, "concurrency": 4,
             "mode": "closed", "run": 1, "status": "ok", "round_ms": 250, "completed": 308, "s2xx": 308,
             "statuses": "200:231;201:77", "p50_ms": 48.2, "p99_ms": 100.2, "hfs_peak_rss_mib": 68.1}))
-        before = {"settings": {}, "errors": [],
+        before = {"settings": {}, "log_counts": {name: 3 for name, _ in bench.LOG_PATTERNS}, "errors": [],
                   "client_requests": {"CASWrite.Latency": {"Count": 100}, "CASWrite.ConditionNotMet": {"Count": 10},
                                       "CASRead.Latency": {"Count": 5}}}
         after = {"settings": {"paxos_variant": "v2", "cas_contention_timeout": "1000ms", "batch_size_warn_threshold": "5KiB"},
-                 "errors": ["x: y"],
+                 "log_counts": dict(before["log_counts"], batch_size_warnings=5), "errors": ["x: y"],
                  "client_requests": {"CASWrite.Latency": {"Count": 870}, "CASWrite.ConditionNotMet": {"Count": 472},
                                      "CASRead.Latency": {"Count": 5}}}
         (run_dir / "named-before.json").write_text(json.dumps(before))
@@ -2092,9 +2105,12 @@ class NamedSummaryTests(unittest.TestCase):
             self.assertEqual((row["cas_writes_per_request"], row["extra_cas_writes_per_request"]), ("2.500", "1.500"))
             self.assertEqual((row["resources_reads"], row["resources_reads_per_request"]), ("1540.000", "5.000"))
             self.assertEqual(row["serial_reads_per_request"], "0.000")
+            self.assertEqual((row["batch_size_warnings"], row["batch_size_failures"], row["batch_size_warn_threshold"]),
+                             ("2", "0", "5KiB"))
             self.assertEqual(row["named_errors"], "x: y")
 
     def test_a_rotated_log_or_a_restarted_node_gives_no_count(self):
+        self.assertIsNone(bench.log_delta({"log_counts": {"a": 5}}, {"log_counts": {"a": 2}}, "a"))
         self.assertIsNone(bench.counter_delta({"k": {"Count": 9}}, {"k": {"Count": 1}}, "k"))
         self.assertIsNone(bench.counter_delta({}, {"k": {"Count": 1}}, "k"))
 

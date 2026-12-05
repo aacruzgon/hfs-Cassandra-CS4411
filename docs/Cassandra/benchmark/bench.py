@@ -4327,11 +4327,46 @@ def number(text: Optional[str]) -> Optional[float]:
     return None if math.isnan(value) else value
 
 
-NAMED_SETTINGS = ("paxos_variant", "cas_contention_timeout")
+NAMED_SETTINGS = ("paxos_variant", "cas_contention_timeout", "batch_size_warn_threshold", "batch_size_fail_threshold",
+                  "unlogged_batch_across_partitions_warn_threshold", "tombstone_warn_threshold",
+                  "tombstone_failure_threshold")
+CASSANDRA_SYSTEM_LOG = "/opt/cassandra/logs/system.log"
+# The node's own warnings, counted in system.log (extended regular expressions, grep -E). The batch lines
+# are BatchStatement's "Batch for [<tables>] is of size <n>, exceeding specified threshold of <t> by <d>.",
+# a WARN above batch_size_warn_threshold and an ERROR (the batch refused) above batch_size_fail_threshold,
+# and "Unlogged batch covering <n> partitions detected …"; the tombstone lines are ReadCommand's
+# "Read <n> live rows and <m> tombstone cells … (see tombstone_warn_threshold)" above tombstone_warn_threshold
+# and "Scanned over <n> tombstones …; query aborted" above tombstone_failure_threshold. The texts are those of
+# the 5.0.9 jar (BatchStatement, ReadCommand$1MetricRecording, TombstoneOverwhelmingException).
+LOG_PATTERNS = (
+    ("batch_size_warnings", r"^WARN .*Batch for .* is of size"),
+    ("batch_size_failures", r"^ERROR .*Batch for .* is of size"),
+    ("unlogged_batch_warnings", r"Unlogged batch covering [0-9]+ partitions"),
+    ("tombstone_warnings", r"live rows and [0-9]+ tombstone cells"),
+    ("tombstone_failures", r"Scanned over [0-9]+ tombstones"),
+)
+LOG_TAIL_LINES = 200
+
+
 def cassandra_named_settings(backend: "Backend") -> Dict[str, str]:
     names = ",".join(f"'{name}'" for name in NAMED_SETTINGS)
     text = backend.exec_("cqlsh", "-e", f"SELECT name, value FROM system_views.settings WHERE name IN ({names});").stdout
     return {row[0]: row[1] for row in parse_cqlsh_rows(text) if len(row) == 2}
+
+
+def cassandra_log_counts(backend: "Backend", tail_path: Path) -> Dict[str, int]:
+    """How many lines of system.log match each LOG_PATTERNS entry; the last matching lines go to tail_path."""
+    script = ('f=$1; shift; all=$1; shift; for p in "$@"; do grep -cE -- "$p" "$f"; done; '
+              f'echo "== matches"; grep -E -- "$all" "$f" | tail -n {LOG_TAIL_LINES}')
+    patterns = [pattern for _, pattern in LOG_PATTERNS]
+    result = backend.exec_("sh", "-c", script, "sh", CASSANDRA_SYSTEM_LOG, "|".join(f"({p})" for p in patterns),
+                           *patterns, check=False, timeout=300)
+    head, _, matches = result.stdout.partition("== matches\n")
+    counts = [int(line) for line in head.split() if line.isdigit()]
+    if len(counts) != len(LOG_PATTERNS):
+        raise Failure(f"grep of {CASSANDRA_SYSTEM_LOG} gave {head!r}: {result.stderr[-200:]}")
+    tail_path.write_text(matches, encoding="utf-8")
+    return {name: count for (name, _), count in zip(LOG_PATTERNS, counts)}
 
 
 def parse_mxdump(text: str) -> Dict[str, dict]:
@@ -4362,19 +4397,27 @@ def cassandra_client_requests(backend: "Backend") -> Dict[str, dict]:
 def named_reading(backend: "Backend", run_dir: Path, when: str) -> dict:
     """The named cases' readings of the node, report-only: what fails is named in `errors`, the run goes on.
 
-    Cassandra: the settings the cases name and the ClientRequest metrics. PostgreSQL has none of these:
-    its reading is empty.
+    Cassandra: the settings the cases name, system.log's batch and tombstone warnings (counts, and the
+    last matching lines in named-<when>-log.txt), the ClientRequest metrics, and the batch_metrics
+    virtual table as text. PostgreSQL has none of these: its reading is empty.
     """
     reading: dict = {"when": when, "backend": backend.label, "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                      "errors": []}
     if backend.name == "cassandra":
         steps = (("settings", lambda: cassandra_named_settings(backend)),
+                 ("log_counts", lambda: cassandra_log_counts(backend, run_dir / f"named-{when}-log.txt")),
                  ("client_requests", lambda: cassandra_client_requests(backend)))
         for name, step in steps:
             try:
                 reading[name] = step()
             except Exception as error:  # Report-only, as run_collectors.
                 reading["errors"].append(f"{name}: {type(error).__name__}: {str(error)[:200]}")
+        for table in ("batch_metrics",):
+            try:
+                result = backend.exec_("cqlsh", "-e", f"SELECT * FROM system_views.{table};", check=False)
+                (run_dir / f"named-{when}-{table}.txt").write_text(result.stdout + result.stderr, encoding="utf-8")
+            except Exception as error:
+                reading["errors"].append(f"{table}: {type(error).__name__}: {str(error)[:200]}")
     for error in reading["errors"]:
         log(f"warning: named reading {when}: {error}")
     (run_dir / f"named-{when}.json").write_text(json.dumps(reading, indent=1, sort_keys=True), encoding="utf-8")
@@ -4405,6 +4448,13 @@ def counter_delta(before: dict, after: dict, key: str, field: str = "Count") -> 
     return last - first
 
 
+def log_delta(before: dict, after: dict, name: str) -> Optional[int]:
+    first, last = (before.get("log_counts") or {}).get(name), (after.get("log_counts") or {}).get(name)
+    if first is None or last is None or last < first:  # A rotated log is not a negative count.
+        return None
+    return last - first
+
+
 def per(value: Optional[float], count: Optional[float]) -> Optional[float]:
     return value / count if value is not None and count else None
 
@@ -4431,7 +4481,8 @@ NAMED_FIELDS = [
     "cas_write_unknown_result", "cas_write_failures", "cas_write_unavailables", "cas_read_requests", "cas_read_timeouts",
     "cas_writes_per_request", "extra_cas_writes_per_request", "serial_reads_per_request",
     "resources_reads", "token_index_reads", "resources_reads_per_request", "token_index_reads_per_request",
-    "named_errors",
+    "batch_size_warn_threshold", "batch_size_warnings", "batch_size_failures", "unlogged_batch_warnings",
+    "tombstone_warnings", "tombstone_failures", "named_errors",
     "hfs_commit", "hfs_binary_sha256", "dataset_sha256", "dataset_verified", "measure_started_utc",
 ]
 
@@ -4446,7 +4497,7 @@ def named_row(record: dict, run_dir: Path) -> dict:
     row["success_rate_pct"] = 100.0 * (record.get("s2xx") or 0) / completed if completed else None
     before, after = read_json(run_dir / "named-before.json"), read_json(run_dir / "named-after.json")
     settings = after.get("settings") or before.get("settings") or {}
-    for name in ("paxos_variant", "cas_contention_timeout"):
+    for name in ("paxos_variant", "cas_contention_timeout", "batch_size_warn_threshold"):
         row[name] = settings.get(name)
     requests_before, requests_after = before.get("client_requests") or {}, after.get("client_requests") or {}
     for column, key in (("cas_write_requests", "CASWrite.Latency"), ("cas_write_condition_not_met", "CASWrite.ConditionNotMet"),
@@ -4465,6 +4516,8 @@ def named_row(record: dict, run_dir: Path) -> dict:
         row["token_index_reads"] = table_reads(before_text, after_text, "token_system_code_index")
         row["resources_reads_per_request"] = per(row["resources_reads"], completed)
         row["token_index_reads_per_request"] = per(row["token_index_reads"], completed)
+    for name, _ in LOG_PATTERNS:
+        row[name] = log_delta(before, after, name)
     row["named_errors"] = "; ".join(before.get("errors", []) + after.get("errors", []))
     return row
 

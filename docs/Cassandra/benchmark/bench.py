@@ -74,8 +74,14 @@ K6_ASSETS = {
 }
 
 OPS = ("create", "read", "update", "token", "date", "uri")
-EXTRA_OPS = ("hotkey",)
+EXTRA_OPS = ("hotkey", "hotkey-marker")
 SEARCH_OPS = ("token", "date", "uri")
+# The named cases of roadmap row 8.4 that run as k6 operations (README "Named cases"): none is in OPS,
+# so the matrix never runs one. Their runs also take the named readings (named_reading).
+NAMED_OPS = ("hotkey", "hotkey-marker")
+# hotkey-marker paces itself in rounds: a closed loop of N virtual users, never an arrival rate.
+CLOSED_ONLY_OPS = ("hotkey-marker",)
+DEFAULT_ROUND_MS = 250
 
 SNAPSHOT_MARKER = ".hfsbench-snapshot-complete"
 # The index tables every Observation of the dataset writes to (code, effective date, profile),
@@ -2336,6 +2342,7 @@ def k6_command(args: argparse.Namespace, op: str, base: str, vus: int, mode: str
         "DURATION": f"{seconds}s", "IDS_FILE": dataset.ids_file,
         "BODIES_FILE": dataset.path, "SEARCH_FILE": dataset.search_file,
     }
+    environment.update(named_k6_environment(args, op, dataset))
     for key, value in environment.items():
         command += ["--env", f"{key}={value}"]
     return command + [str(HERE / "load.js")]
@@ -2741,6 +2748,7 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
             try:
                 timing: dict = {}
                 early_db: Optional[dict] = None
+                args.markers_file = None  # Not a failed run's: the warm-up's markers come from load.js's setup().
                 if fresh:
                     dataset.check_before_load()
                     log(f"{backend.label} {cell_id(dataset.size, op, vus)} run {number}: reset")
@@ -2780,12 +2788,22 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
                 record.update(host_fields(timing.get("host")))
                 backend_settings = backend.settings()
                 (run_dir / "db-settings.json").write_text(json.dumps(backend_settings, indent=1), encoding="utf-8")
+                if op == "hotkey-marker":
+                    # The measured run's markers, made before the window's readings so their own writes
+                    # stay out of it; the warm-up's are made by load.js's setup().
+                    args.markers_file = make_markers(args, hfs, run_dir)
                 backend.before_measure(run_dir)
+                if op in NAMED_OPS:
+                    named_reading(backend, run_dir, "before")
                 # When, on the wall clock: legs of one cell measured far apart may meet a different host.
                 record["measure_started_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 log(f"{backend.label} {cell_id(dataset.size, op, vus)} run {number}: measure ({args.mode}, rate {rate}, {args.duration} s)")
                 metrics = measure(args, backend, hfs, op, vus, args.mode, rate, args.duration, dataset, run_dir,
                                   early_db=early_db)
+                if op in NAMED_OPS:
+                    args.markers_file = None
+                    named_reading(backend, run_dir, "after")
+                    metrics["round_ms"] = round_ms(args) if op == "hotkey-marker" else None
                 collector_errors = run_collectors(args, backend, run_dir)
                 environment["container"] = metrics["container"]
                 status = run_status(metrics)
@@ -2897,6 +2915,9 @@ def run_plan(args: argparse.Namespace) -> Tuple[Path, bool]:
     prepared = out_root / "prepared"
     rates = load_rates(args.rates) if args.rates else {}
     ops = expand_ops(args.ops)
+    for op in ops:
+        if op in CLOSED_ONLY_OPS and args.mode != "closed":
+            raise Failure(f"{op} paces itself in rounds of --concurrency clients: run it with --mode closed")
     args.built_snapshots = []
     # Every rate is looked up before anything starts, so a gap can't stop a long matrix halfway.
     planned = {(size, op, vus): pick_rate(args, rates, size, op, vus)
@@ -2914,6 +2935,7 @@ def run_plan(args: argparse.Namespace) -> Tuple[Path, bool]:
     environment = environment_record(args, backend)
     args.hfs_commit = environment["hfs_commit"]
     args.hfs_binary_sha256 = environment["hfs_binary_sha256"]
+    check_hfs_binary(args, environment)
     if f"v{K6_VERSION}" not in environment["k6"]:
         raise Failure(f"k6 is not the pinned v{K6_VERSION}: {environment['k6']}; see fetch-k6")
     environment_path = out_root / f"environment-{backend.label}.json"
@@ -2936,6 +2958,8 @@ def run_plan(args: argparse.Namespace) -> Tuple[Path, bool]:
                 backend.drop_snapshots(args.built_snapshots)
             environment_path.write_text(json.dumps(environment, indent=1, sort_keys=True), encoding="utf-8")
             summarize(out_root)
+            if any(op in NAMED_OPS for op in ops):
+                summarize_named(out_root)
             CLEANUP["plans"].pop(id(args), None)
     return out_root, all_ok
 
@@ -3151,6 +3175,9 @@ def add_run_arguments(parser: argparse.ArgumentParser, out_required: bool = True
                              "off is for the overhead control (default: %(default)s)")
     parser.add_argument("--skip-collectors", default="",
                         help="with --extra-metrics on, turn off some of: %s (diagnostic, for the overhead control)" % ",".join(COLLECTORS))
+    parser.add_argument("--require-hfs-sha256", metavar="HEX",
+                        help="refuse to start unless the hfs binary's SHA-256 begins with this (12 hex digits or more); "
+                             "off unless given")
     parser.add_argument("--max-vus-factor", type=int, default=1,
                         help="open loop: k6's maxVUs is the concurrency times this; 1 is row 0.6's rule "
                              "(an open question for Alan, see README \"Saturated runs\") (default: %(default)s)")
@@ -4208,6 +4235,269 @@ def cmd_fetch_k6(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- the named cases of roadmap row 8.4 --------------------------------------------
+# README "Named cases". None of this runs for the matrix's operations: the k6 operations
+# hotkey and hotkey-marker go through run_plan and run_cell like any other, and add
+# the named readings below.
+
+
+def round_ms(args: argparse.Namespace) -> int:
+    return int(getattr(args, "round_ms", None) or DEFAULT_ROUND_MS)
+
+
+def named_k6_environment(args: argparse.Namespace, op: str, dataset: "Dataset") -> Dict[str, object]:
+    """The k6 variables only the named operations read; none for the matrix's."""
+    if op == "hotkey-marker":
+        markers = getattr(args, "markers_file", None)
+        return {"ROUND_MS": round_ms(args), **({"MARKERS_FILE": markers} if markers else {})}
+    return {}
+
+
+def make_markers(args: argparse.Namespace, hfs: "Hfs", run_dir: Path) -> Path:
+    """hotkey-marker's delete markers for one measured run: per round, one Patient created, then deleted.
+
+    One round every --round-ms over --duration, and two more. Sequential and uncontended; written to
+    markers.json, which load.js reads (MARKERS_FILE). Made before the window's readings, so their writes
+    are not in its counters.
+    """
+    rounds = math.ceil(args.duration * 1000 / round_ms(args)) + 2
+    stamp = int(time.time() * 1000)
+    started = time.monotonic()
+    markers = []
+    for index in range(rounds):
+        marker = f"bench-hot-{stamp}-m{index}"
+        body = json.dumps({"resourceType": "Patient", "id": marker, "active": True, "birthDate": "1980-01-01"}).encode()
+        created = fetch(f"{hfs.base}/Patient/{marker}", "PUT", body)[0]
+        deleted = fetch(f"{hfs.base}/Patient/{marker}", "DELETE")[0]
+        if created != 201 or deleted not in (200, 204):
+            raise Failure(f"marker {marker}: PUT answered {created}, DELETE {deleted}")
+        markers.append(marker)
+    path = run_dir / "markers.json"
+    path.write_text(json.dumps(markers), encoding="utf-8")
+    log(f"  {len(markers)} delete markers made in {time.monotonic() - started:.1f} s")
+    return path
+
+
+def check_hfs_binary(args: argparse.Namespace, environment: dict) -> None:
+    """Refuse an hfs binary other than the one --require-hfs-sha256 names (off unless given)."""
+    wanted = (getattr(args, "require_hfs_sha256", None) or "").strip().lower()
+    if not wanted:
+        return
+    if len(wanted) < 12 or not re.fullmatch(r"[0-9a-f]+", wanted):
+        raise Failure(f"--require-hfs-sha256 {wanted!r}: give 12 hex digits or more")
+    actual = environment.get("hfs_binary_sha256", "")
+    if not actual.startswith(wanted):
+        raise Failure(f"refusing {args.hfs_bin}: its SHA-256 is {actual or 'unknown (no such file)'}, "
+                      f"and --require-hfs-sha256 asks for {wanted}")
+
+
+def parse_cqlsh_rows(text: str) -> List[List[str]]:
+    """The rows of a cqlsh table, each a list of its cells, without the header and the row count."""
+    rows = []
+    lines = [line for line in text.splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        if "|" not in line or line.strip().startswith("-"):
+            continue
+        if index + 1 < len(lines) and set(lines[index + 1].strip()) <= set("-+"):
+            continue  # the header
+        rows.append([cell.strip() for cell in line.split("|")])
+    return rows
+
+
+def parse_tablestats(text: str) -> Dict[str, Dict[str, str]]:
+    """`nodetool tablestats`: table name -> {field: value} (the value as printed)."""
+    tables: Dict[str, Dict[str, str]] = {}
+    current: Optional[Dict[str, str]] = None
+    for line in text.splitlines():
+        field, _, value = line.strip().partition(": ")
+        if field == "Table":
+            current = tables.setdefault(value.strip(), {})
+        elif field == "Keyspace":
+            current = None
+        elif current is not None and value:
+            current[field] = value.strip()
+    return tables
+
+
+def number(text: Optional[str]) -> Optional[float]:
+    try:
+        value = float(str(text).split()[0])
+    except (ValueError, IndexError, TypeError):
+        return None
+    return None if math.isnan(value) else value
+
+
+NAMED_SETTINGS = ("paxos_variant", "cas_contention_timeout")
+def cassandra_named_settings(backend: "Backend") -> Dict[str, str]:
+    names = ",".join(f"'{name}'" for name in NAMED_SETTINGS)
+    text = backend.exec_("cqlsh", "-e", f"SELECT name, value FROM system_views.settings WHERE name IN ({names});").stdout
+    return {row[0]: row[1] for row in parse_cqlsh_rows(text) if len(row) == 2}
+
+
+def parse_mxdump(text: str) -> Dict[str, dict]:
+    """`nodetool sjk mxdump` of the ClientRequest metrics: "<scope>.<name>" -> {Count, and Mean, Max for a histogram}."""
+    document = json.loads(text[text.index("{"):])
+    metrics: Dict[str, dict] = {}
+    for bean in document.get("beans", []):
+        parts = dict(part.split("=", 1) for part in bean.get("name", "").split(":", 1)[-1].split(",") if "=" in part)
+        if "scope" not in parts or "name" not in parts:
+            continue
+        metrics[f"{parts['scope']}.{parts['name']}"] = {
+            key: bean[key] for key in ("Count", "Mean", "Max", "99thPercentile") if isinstance(bean.get(key), (int, float))}
+    return metrics
+
+
+def cassandra_client_requests(backend: "Backend") -> Dict[str, dict]:
+    """The coordinator's ClientRequest metrics over JMX (nodetool's bundled sjk), since the node started.
+
+    CASWrite.Latency's Count is one per compare-and-swap the node coordinated, whether its
+    condition held or not, ConditionNotMet one per condition that failed, and CASRead.Latency
+    one per SERIAL or LOCAL_SERIAL read. 5.0.9 has no virtual table for them.
+    """
+    result = backend.exec_("nodetool", "sjk", "mxdump", "-q", "org.apache.cassandra.metrics:type=ClientRequest,*",
+                           timeout=180)
+    return parse_mxdump(result.stdout)
+
+
+def named_reading(backend: "Backend", run_dir: Path, when: str) -> dict:
+    """The named cases' readings of the node, report-only: what fails is named in `errors`, the run goes on.
+
+    Cassandra: the settings the cases name and the ClientRequest metrics. PostgreSQL has none of these:
+    its reading is empty.
+    """
+    reading: dict = {"when": when, "backend": backend.label, "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     "errors": []}
+    if backend.name == "cassandra":
+        steps = (("settings", lambda: cassandra_named_settings(backend)),
+                 ("client_requests", lambda: cassandra_client_requests(backend)))
+        for name, step in steps:
+            try:
+                reading[name] = step()
+            except Exception as error:  # Report-only, as run_collectors.
+                reading["errors"].append(f"{name}: {type(error).__name__}: {str(error)[:200]}")
+    for error in reading["errors"]:
+        log(f"warning: named reading {when}: {error}")
+    (run_dir / f"named-{when}.json").write_text(json.dumps(reading, indent=1, sort_keys=True), encoding="utf-8")
+    return reading
+
+
+def read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def parse_statuses(text: Optional[str]) -> Dict[str, int]:
+    """runs.csv's `statuses` ("200:5;409:1") as a dict."""
+    counts: Dict[str, int] = {}
+    for item in (text or "").split(";"):
+        status, _, count = item.partition(":")
+        if status and count.isdigit():
+            counts[status] = int(count)
+    return counts
+
+
+def counter_delta(before: dict, after: dict, key: str, field: str = "Count") -> Optional[float]:
+    first, last = (before.get(key) or {}).get(field), (after.get(key) or {}).get(field)
+    if not isinstance(first, (int, float)) or not isinstance(last, (int, float)) or last < first:
+        return None
+    return last - first
+
+
+def per(value: Optional[float], count: Optional[float]) -> Optional[float]:
+    return value / count if value is not None and count else None
+
+
+def table_reads(before_text: str, after_text: str, table: str) -> Optional[float]:
+    first = number(parse_tablestats(before_text).get(table, {}).get("Local read count"))
+    last = number(parse_tablestats(after_text).get(table, {}).get("Local read count"))
+    return last - first if first is not None and last is not None else None
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+NAMED_FIELDS = [
+    "label", "backend", "profile", "size", "op", "concurrency", "mode", "run", "status", "round_ms",
+    "completed", "throughput_rps", "success_rate_pct", "p50_ms", "p99_ms", "p50_ok_ms", "p99_ok_ms", "max_ms",
+    "s200", "s201", "s409", "s412", "s503", "s504", "s4xx_other", "s5xx_other", "s_other", "statuses",
+    "hfs_peak_rss_mib", "paxos_variant", "cas_contention_timeout",
+    "cas_write_requests", "cas_write_condition_not_met", "cas_write_contention", "cas_write_timeouts",
+    "cas_write_unknown_result", "cas_write_failures", "cas_write_unavailables", "cas_read_requests", "cas_read_timeouts",
+    "cas_writes_per_request", "extra_cas_writes_per_request", "serial_reads_per_request",
+    "resources_reads", "token_index_reads", "resources_reads_per_request", "token_index_reads_per_request",
+    "named_errors",
+    "hfs_commit", "hfs_binary_sha256", "dataset_sha256", "dataset_verified", "measure_started_utc",
+]
+
+
+def named_row(record: dict, run_dir: Path) -> dict:
+    """One row of named-cases.csv: the run's own figures and the named readings' window."""
+    row = {field: record.get(field) for field in NAMED_FIELDS}
+    statuses = parse_statuses(record.get("statuses"))
+    for status in ("200", "201", "409", "412", "503", "504"):
+        row[f"s{status}"] = statuses.get(status, 0)
+    completed = record.get("completed") or 0
+    row["success_rate_pct"] = 100.0 * (record.get("s2xx") or 0) / completed if completed else None
+    before, after = read_json(run_dir / "named-before.json"), read_json(run_dir / "named-after.json")
+    settings = after.get("settings") or before.get("settings") or {}
+    for name in ("paxos_variant", "cas_contention_timeout"):
+        row[name] = settings.get(name)
+    requests_before, requests_after = before.get("client_requests") or {}, after.get("client_requests") or {}
+    for column, key in (("cas_write_requests", "CASWrite.Latency"), ("cas_write_condition_not_met", "CASWrite.ConditionNotMet"),
+                        ("cas_write_contention", "CASWrite.ContentionHistogram"), ("cas_write_timeouts", "CASWrite.Timeouts"),
+                        ("cas_write_unknown_result", "CASWrite.UnknownResult"), ("cas_write_failures", "CASWrite.Failures"),
+                        ("cas_write_unavailables", "CASWrite.Unavailables"), ("cas_read_requests", "CASRead.Latency"),
+                        ("cas_read_timeouts", "CASRead.Timeouts")):
+        row[column] = counter_delta(requests_before, requests_after, key)
+    row["cas_writes_per_request"] = per(row["cas_write_requests"], completed)
+    row["extra_cas_writes_per_request"] = (row["cas_writes_per_request"] - 1.0
+                                           if row["cas_writes_per_request"] is not None else None)
+    row["serial_reads_per_request"] = per(row["cas_read_requests"], completed)
+    if record.get("backend") == "cassandra":
+        before_text, after_text = read_text(run_dir / "tablestats-before.txt"), read_text(run_dir / "tablestats.txt")
+        row["resources_reads"] = table_reads(before_text, after_text, "resources")
+        row["token_index_reads"] = table_reads(before_text, after_text, "token_system_code_index")
+        row["resources_reads_per_request"] = per(row["resources_reads"], completed)
+        row["token_index_reads_per_request"] = per(row["token_index_reads"], completed)
+    row["named_errors"] = "; ".join(before.get("errors", []) + after.get("errors", []))
+    return row
+
+
+def summarize_named(out_root: Path) -> None:
+    """named-cases.csv: one row per run of a named k6 operation under out_root."""
+    rows = []
+    for path in sorted(out_root.rglob("run.json")):
+        record = read_json(path)
+        if record.get("op") in NAMED_OPS:
+            rows.append(named_row(record, path.parent))
+    rows.sort(key=lambda r: (r.get("op") or "", r.get("backend") or "", r.get("size") or 0, r.get("concurrency") or 0,
+                             r.get("run") or 0))
+    with (out_root / "named-cases.csv").open("w", encoding="utf-8", newline="") as sink:
+        writer = csv.writer(sink)
+        writer.writerow(NAMED_FIELDS)
+        for row in rows:
+            writer.writerow([fmt(row.get(field)) for field in NAMED_FIELDS])
+    log(f"wrote {out_root / 'named-cases.csv'}")
+
+
+def cmd_named_summary(args: argparse.Namespace) -> int:
+    out_root = args.out.resolve()
+    summarize_named(out_root)
+    return 0
+
+
+def add_named_parsers(commands) -> None:
+    named_parser = commands.add_parser("named-summary", help="rewrite named-cases.csv from the run records")
+    named_parser.add_argument("out", type=Path)
+    named_parser.set_defaults(handler=cmd_named_summary)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -4224,6 +4514,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--resume", action="store_true", help="skip runs already recorded in --out")
     run_parser.add_argument("--unverified-dataset", action="store_true",
                             help="development only, with --profile 3g: run a file that is not the published one; its runs are marked dataset_verified False")
+    run_parser.add_argument("--keep-snapshots", action="store_true",
+                            help="keep the snapshots this command builds, for the next command of a series; remove them by "
+                                 "hand afterwards (README \"Named cases\")")
+    run_parser.add_argument("--round-ms", type=int, default=DEFAULT_ROUND_MS,
+                            help="hotkey-marker: milliseconds between rounds (default: %(default)s)")
     run_parser.set_defaults(handler=cmd_run)
 
     calibrate_parser = commands.add_parser("calibrate", help="measure PostgreSQL capacity closed-loop and write the 80% rates")
@@ -4254,6 +4549,8 @@ def build_parser() -> argparse.ArgumentParser:
     # --profile: 3g on macOS, 5g elsewhere; --docker-budget-gib: 8.3 on macOS, none elsewhere.
     overnight_parser.set_defaults(handler=cmd_overnight, docker_budget_gib=None, profile=None,
                                   backend="postgres", baseline="on")
+
+    add_named_parsers(commands)
 
     summarize_parser = commands.add_parser("summarize", help="rewrite runs.csv and summary.csv from the run records")
     summarize_parser.add_argument("out", type=Path)

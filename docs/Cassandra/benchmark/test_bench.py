@@ -1855,5 +1855,249 @@ class CollectorTests(unittest.TestCase):
         self.assertIn("collector_errors", bench.RUN_FIELDS)
 
 
+# --- the named cases (roadmap row 8.4) -----------------------------------------------
+
+def named_dataset(root, token="Observation?code=http%3A%2F%2Floinc.org%7C72514-3&_count=20"):
+    """A Dataset stand-in: a search.json with the matrix's three lists, and two Observations and a Patient."""
+    root = Path(root)
+    search = root / "search.json"
+    search.write_text(json.dumps({"token": [token, "Observation?code=x%7Cy&_count=20"],
+                                  "date": ["Observation?date=ge2020-01-01&_count=20"],
+                                  "uri": ["Observation?_profile=http%3A%2F%2Fa&_count=20"]}))
+    bodies = root / "patient-observation-3.ndjson"
+    bodies.write_text("\n".join(json.dumps(r) for r in (
+        {"resourceType": "Patient", "id": "p1"},
+        {"resourceType": "Observation", "id": "o1", "subject": {"reference": "Patient/p1"}},
+        {"resourceType": "Observation", "id": "o2", "subject": {"reference": "Patient/p1"}})) + "\n")
+    return argparse.Namespace(size=3, root=root, path=bodies, ids_file=bodies, search_file=search, sha256="ab" * 32,
+                              verified=False, check_before_load=lambda: None)
+
+
+def k6_env(command):
+    return dict(part.split("=", 1) for flag, part in zip(command, command[1:]) if flag == "--env")
+
+
+class NamedOpsTests(unittest.TestCase):
+    """The named cases add operations and commands, and leave the matrix's as they were (brief: Frozen)."""
+
+    def test_the_matrix_operations_and_resume_keys_are_unchanged(self):
+        self.assertEqual(bench.OPS, ("create", "read", "update", "token", "date", "uri"))
+        self.assertEqual(bench.SEARCH_OPS, ("token", "date", "uri"))
+        self.assertEqual(bench.RESUME_KEYS, ("duration_s", "warmup_s", "target_rate", "mode", "profile", "max_vus",
+                                             "hfs_commit", "hfs_binary_sha256"))
+        self.assertEqual(bench.expand_ops("all"), list(bench.OPS))
+        self.assertFalse(set(bench.NAMED_OPS) & set(bench.OPS))
+        self.assertEqual(bench.expand_ops("hotkey,hotkey-marker"), ["hotkey", "hotkey-marker"])
+
+    def test_a_matrix_operation_gets_no_named_variable(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = named_dataset(root)
+            args = argparse.Namespace(k6=Path("k6"), max_vus_factor=1, round_ms=250, markers_file=Path("/m.json"))
+            for op in bench.OPS + ("hotkey",):
+                env = k6_env(bench.k6_command(args, op, "http://h", 4, "closed", 0, 10, dataset, None))
+                self.assertEqual(set(env), {"OP", "BASE_URL", "VUS", "MAX_VUS", "MODE", "RATE", "DURATION", "IDS_FILE",
+                                            "BODIES_FILE", "SEARCH_FILE"}, op)
+            self.assertFalse((Path(root) / "named-search.json").exists())
+
+    def test_hotkey_marker_gets_its_round_and_markers(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = named_dataset(root)
+            args = argparse.Namespace(k6=Path("k6"), max_vus_factor=1, round_ms=300, markers_file=None)
+            env = k6_env(bench.k6_command(args, "hotkey-marker", "http://h", 4, "closed", 0, 10, dataset, None))
+            self.assertEqual((env["ROUND_MS"], "MARKERS_FILE" in env), ("300", False))
+            args.markers_file = Path(root) / "markers.json"
+            env = k6_env(bench.k6_command(args, "hotkey-marker", "http://h", 4, "closed", 0, 10, dataset, None))
+            self.assertEqual(env["MARKERS_FILE"], str(args.markers_file))
+
+    def test_hotkey_marker_is_closed_loop_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = cell_args(ops="hotkey-marker", mode="open", out=Path(root), rates=None, backend="cassandra",
+                             k6=Path("/bin/true"))
+            with mock.patch.object(bench, "require_free_port"), mock.patch.object(bench, "require_tool"), \
+                    self.assertRaisesRegex(bench.Failure, "--mode closed"):
+                bench.run_plan(args)
+
+    def test_the_new_commands_parse(self):
+        parser = bench.build_parser()
+        run = parser.parse_args(["run", "--backend", "cassandra", "--dataset-dir", "/d", "--out", "/o"])
+        self.assertEqual((run.require_hfs_sha256, run.keep_snapshots, run.round_ms), (None, False, 250))
+
+
+class RequiredBinaryTests(unittest.TestCase):
+    """--require-hfs-sha256: tonight's runs refuse any hfs but the matrix's (brief: refuse a wrong binary)."""
+
+    def check(self, wanted, actual="3e27f6387fedcb074446edfc0c08ab3854de07"):
+        args = argparse.Namespace(require_hfs_sha256=wanted, hfs_bin=Path("/x/hfs"))
+        bench.check_hfs_binary(args, {"hfs_binary_sha256": actual})
+
+    def test_off_unless_given(self):
+        self.check(None)
+        self.check("")
+
+    def test_a_matching_prefix_passes(self):
+        self.check("3E27F6387FED")
+
+    def test_another_binary_is_refused(self):
+        with self.assertRaisesRegex(bench.Failure, "refusing /x/hfs: its SHA-256 is 7f51"):
+            self.check("3e27f6387fed", actual="7f5114e810334eae6ee3fa8e")
+
+    def test_a_missing_binary_is_refused(self):
+        with self.assertRaisesRegex(bench.Failure, "unknown"):
+            self.check("3e27f6387fed", actual="")
+
+    def test_a_short_or_non_hex_value_is_refused(self):
+        for wanted in ("3e27f638", "3e27f6387fez"):
+            with self.assertRaisesRegex(bench.Failure, "12 hex digits"):
+                self.check(wanted)
+
+    def test_run_plan_refuses_before_any_container_starts(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = cell_args(ops="read", mode="closed", out=Path(root), rates=None, backend="postgres", k6=Path("/bin/true"),
+                             concurrency=[1], sizes=[], unverified_dataset=False, require_hfs_sha256="3e27f6387fed")
+            started = []
+            with mock.patch.object(bench, "require_free_port"), mock.patch.object(bench, "require_tool"), \
+                    mock.patch.object(bench, "environment_record", return_value={"hfs_commit": "x", "k6": "k6 v2.3.0",
+                                                                                 "hfs_binary_sha256": "7f51" * 16}), \
+                    mock.patch.object(bench.Postgres, "reset", side_effect=lambda *a: started.append(1)), \
+                    self.assertRaisesRegex(bench.Failure, "refusing"):
+                bench.run_plan(args)
+            self.assertEqual(started, [])
+
+
+TABLESTATS = """Total number of tables: 2
+----------------
+Keyspace : helios
+\tRead Count: 10
+\t\tTable: resources
+\t\tLocal read count: 1200
+\t\tAverage tombstones per slice (last five minutes): 0.0
+\t\tTable: resources_by_type
+\t\tLocal read count: 7
+\t\tAverage tombstones per slice (last five minutes): 222.6
+\t\tMaximum tombstones per slice (last five minutes): 1109
+\t\tTable: token_system_code_index
+\t\tLocal read count: 40
+"""
+
+MXDUMP = """{"beans": [
+ {"name": "org.apache.cassandra.metrics:type=ClientRequest,scope=CASWrite,name=Latency", "Count": 934, "Mean": 1.5},
+ {"name": "org.apache.cassandra.metrics:type=ClientRequest,scope=CASWrite,name=ConditionNotMet", "Count": 462},
+ {"name": "org.apache.cassandra.metrics:type=ClientRequest,scope=CASRead,name=Latency", "Count": 0},
+ {"name": "org.apache.cassandra.metrics:type=ClientRequest,scope=Read,name=Timeouts", "Count": 0, "OneMinuteRate": 0.0},
+ {"name": "org.apache.cassandra.metrics:type=Other,name=NoScope", "Count": 5}
+]}"""
+
+
+class FakeCassandraExec:
+    """A backend whose exec_ answers like 5.0.9: name, label and canned output per command."""
+    name, label = "cassandra", "cassandra"
+
+    def __init__(self, log_text="", mxdump=MXDUMP):
+        self.log_text, self.mxdump = log_text, mxdump
+
+    def exec_(self, *arguments, check=True, timeout=600):
+        if arguments[0] == "sh":
+            # Run the grep script on a local copy of the log, as the container would.
+            with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as handle:
+                handle.write(self.log_text)
+            try:
+                return subprocess.run(["sh", "-c", arguments[2], "sh", handle.name, *arguments[5:]],
+                                      capture_output=True, text=True, check=False)
+            finally:
+                os.unlink(handle.name)
+        if arguments[0] == "nodetool":
+            return subprocess.CompletedProcess(arguments, 0, self.mxdump, "")
+        text = arguments[-1]
+        if "system_views.settings" in text:
+            out = (" name                   | value\n------------------------+-------\n"
+                   " cas_contention_timeout | 1000ms\n          paxos_variant |     v2\n"
+                   " batch_size_warn_threshold | 5KiB\n\n(3 rows)\n")
+            return subprocess.CompletedProcess(arguments, 0, out, "")
+        return subprocess.CompletedProcess(arguments, 0, "", "")
+
+
+SYSTEM_LOG = """INFO  [main] 2026-12-05 Config.java:1 - tombstone_warn_threshold=1000; batch_size_warn_threshold=5KiB
+WARN  [ReadStage-13] 2026-12-05 ReadCommand.java:644 - Read 0 live rows and 1500 tombstone cells for query SELECT x; token 1 (see tombstone_warn_threshold)
+WARN  [Native-Transport-Requests-1] 2026-12-05 BatchStatement.java:362 - Batch for [ctl.t] is of size 7.145KiB, exceeding specified threshold of 5.000KiB by 2.145KiB.
+ERROR [Native-Transport-Requests-2] 2026-12-05 BatchStatement.java:370 - Batch for [ctl.t] is of size 52.1KiB, exceeding specified threshold of 50.000KiB by 2.1KiB. (see batch_size_fail_threshold)
+WARN  [Native-Transport-Requests-8] 2026-12-05 NoSpamLogger.java:107 - Unlogged batch covering 11 partitions detected against table [ctl.t].
+ERROR [ReadStage-2] 2026-12-05 Scanned over 100001 tombstones during query 'SELECT y' (last scanned row token was 3); query aborted
+"""
+
+
+class NamedReadingTests(unittest.TestCase):
+    def test_tablestats_by_table(self):
+        tables = bench.parse_tablestats(TABLESTATS)
+        self.assertEqual(tables["resources_by_type"]["Maximum tombstones per slice (last five minutes)"], "1109")
+        self.assertEqual(tables["resources"]["Local read count"], "1200")
+        self.assertNotIn("Read Count", tables["resources"])
+
+    def test_mxdump_by_scope_and_name(self):
+        metrics = bench.parse_mxdump("Picked up JAVA_TOOL_OPTIONS\n" + MXDUMP)
+        self.assertEqual(metrics["CASWrite.Latency"], {"Count": 934, "Mean": 1.5})
+        self.assertEqual(metrics["CASWrite.ConditionNotMet"], {"Count": 462})
+        self.assertNotIn("Other.NoScope", metrics)
+
+    def test_cqlsh_rows_leave_out_the_header(self):
+        self.assertEqual(bench.parse_cqlsh_rows(" a | b\n---+---\n 1 | 2\n\n(1 rows)\n"), [["1", "2"]])
+
+    def test_a_failing_step_is_named_and_the_reading_goes_on(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(bench, "log"):
+            reading = bench.named_reading(FakeCassandraExec(SYSTEM_LOG, mxdump="no json here"), Path(root), "before")
+            self.assertEqual(reading["settings"]["paxos_variant"], "v2")
+            self.assertTrue(any(error.startswith("client_requests") for error in reading["errors"]))
+            self.assertTrue((Path(root) / "named-before.json").exists())
+
+    def test_postgres_reads_nothing(self):
+        backend = argparse.Namespace(name="postgres", label="postgres-sync-on")
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(bench.named_reading(backend, Path(root), "after")["errors"], [])
+
+
+class NamedSummaryTests(unittest.TestCase):
+    def write_run(self, root, op="hotkey-marker"):
+        run_dir = Path(root) / "cassandra" / "10000" / op / "c4" / "run1"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run.json").write_text(json.dumps({
+            "label": "t", "backend": "cassandra", "profile": "16g", "size": 10000, "op": op, "concurrency": 4,
+            "mode": "closed", "run": 1, "status": "ok", "round_ms": 250, "completed": 308, "s2xx": 308,
+            "statuses": "200:231;201:77", "p50_ms": 48.2, "p99_ms": 100.2, "hfs_peak_rss_mib": 68.1}))
+        before = {"settings": {}, "errors": [],
+                  "client_requests": {"CASWrite.Latency": {"Count": 100}, "CASWrite.ConditionNotMet": {"Count": 10},
+                                      "CASRead.Latency": {"Count": 5}}}
+        after = {"settings": {"paxos_variant": "v2", "cas_contention_timeout": "1000ms", "batch_size_warn_threshold": "5KiB"},
+                 "errors": ["x: y"],
+                 "client_requests": {"CASWrite.Latency": {"Count": 870}, "CASWrite.ConditionNotMet": {"Count": 472},
+                                     "CASRead.Latency": {"Count": 5}}}
+        (run_dir / "named-before.json").write_text(json.dumps(before))
+        (run_dir / "named-after.json").write_text(json.dumps(after))
+        (run_dir / "tablestats-before.txt").write_text(TABLESTATS)
+        (run_dir / "tablestats.txt").write_text(TABLESTATS.replace("1200", "2740").replace(": 40", ": 40"))
+        return run_dir
+
+    def test_named_cases_csv(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(bench, "log"):
+            self.write_run(root)
+            self.write_run(root, op="read")  # A matrix run beside it is not a named case.
+            bench.summarize_named(Path(root))
+            with (Path(root) / "named-cases.csv").open() as handle:
+                rows = list(csv.DictReader(handle))
+                self.assertEqual(list(rows[0]), bench.NAMED_FIELDS)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual((row["s200"], row["s201"], row["s409"], row["success_rate_pct"]), ("231", "77", "0", "100.000"))
+            self.assertEqual((row["paxos_variant"], row["cas_contention_timeout"]), ("v2", "1000ms"))
+            self.assertEqual((row["cas_write_requests"], row["cas_write_condition_not_met"], row["cas_read_requests"]),
+                             ("770", "462", "0"))
+            self.assertEqual((row["cas_writes_per_request"], row["extra_cas_writes_per_request"]), ("2.500", "1.500"))
+            self.assertEqual((row["resources_reads"], row["resources_reads_per_request"]), ("1540.000", "5.000"))
+            self.assertEqual(row["serial_reads_per_request"], "0.000")
+            self.assertEqual(row["named_errors"], "x: y")
+
+    def test_a_rotated_log_or_a_restarted_node_gives_no_count(self):
+        self.assertIsNone(bench.counter_delta({"k": {"Count": 9}}, {"k": {"Count": 1}}, "k"))
+        self.assertIsNone(bench.counter_delta({}, {"k": {"Count": 1}}, "k"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

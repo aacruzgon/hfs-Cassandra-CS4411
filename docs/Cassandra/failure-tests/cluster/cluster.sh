@@ -13,7 +13,8 @@
 # Settings (defaults in brackets):
 #   FT_PROJECT [hfs-ft-cluster]       Compose project; never hfs-cassandra-3n
 #                                     on a runner host, which the CI job owns
-#   FT_SUBNET_PREFIX [10.59.143]      the cluster network's /24
+#   FT_SUBNET_PREFIX [CASSANDRA_CLUSTER_SUBNET_PREFIX, else 10.59.143]
+#                                     the cluster network's /24
 #   FT_HOST_PORT_1..3 [59352..59354]  published CQL ports on 127.0.0.1
 #   FT_COMPOSE_OVERRIDE [docker/cassandra/docker-compose.cluster.heap512m.yml]
 #                                     a second -f file (empty: the base file's
@@ -32,7 +33,9 @@ if [ "$FT_PROJECT" = hfs-cassandra-3n ]; then
   echo "FT_PROJECT=hfs-cassandra-3n is the three-node CI job's own Compose project; use another (default hfs-ft-cluster)" >&2
   exit 64
 fi
-export CASSANDRA_CLUSTER_SUBNET_PREFIX=${FT_SUBNET_PREFIX:-10.59.143}
+# The same order as start-hfs.sh and ftlib.py: FT_SUBNET_PREFIX, then
+# CASSANDRA_CLUSTER_SUBNET_PREFIX, then 10.59.143.
+export CASSANDRA_CLUSTER_SUBNET_PREFIX=${FT_SUBNET_PREFIX:-${CASSANDRA_CLUSTER_SUBNET_PREFIX:-10.59.143}}
 export CASSANDRA_CLUSTER_HOST_PORT_1=${FT_HOST_PORT_1:-59352}
 export CASSANDRA_CLUSTER_HOST_PORT_2=${FT_HOST_PORT_2:-59353}
 export CASSANDRA_CLUSTER_HOST_PORT_3=${FT_HOST_PORT_3:-59354}

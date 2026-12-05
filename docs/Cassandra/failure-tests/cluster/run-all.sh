@@ -57,10 +57,13 @@ row_spec() {
 status=0
 # The invocation's manifest, written before any row runs: make_log.py reports
 # these rows and no other, and one with no status yet, because a timeout cut
-# the run off before it finished or started, as not run.
+# the run off before it finished or started, as not run. An earlier run's
+# result in OUT is removed for every selected row now, not when the row
+# starts, so a row the cut never reached cannot be reported from it.
 for row in "${rows[@]}"; do
   if row_spec "$row"; then
     printf '%s\t%s\n' "$row" "$dir" >> "$out/selected.tsv"
+    rm -f "$out/$dir/result.json" "$out/$dir/result.md"
   else
     echo "unknown row $row" >&2
     status=1
@@ -74,9 +77,6 @@ for row in "${rows[@]}"; do
     printf '%s\tnot-run\t0\t%s\n' "$row" "$healed" >> "$out/statuses.tsv"
     continue
   fi
-  # A row that stops before its report starts must not leave an earlier
-  # run's result behind to be read as its own.
-  rm -f "$out/$dir/result.json" "$out/$dir/result.md"
   cmd=("$here/$script" ${extra[@]+"${extra[@]}"} --out "$out/$dir")  # bash 3.2: an empty array is unbound under -u
   echo "=== row $row: ${cmd[*]}"
   started=$(date +%s)

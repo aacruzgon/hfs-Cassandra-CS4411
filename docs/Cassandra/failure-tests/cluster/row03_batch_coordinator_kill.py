@@ -28,7 +28,8 @@ The kill must have hit a CQL batch in flight: one sent before it and answered
 after it or never, or one that answered ConnectionShutdown (the driver had it
 on the coordinator's connection when that connection closed; batches are not
 retried). Without one, the mid-batch fault was not exercised: the row records
-every check and ends as not run, never as passed.
+every check and ends as not run, never as passed, or as failed when a check
+failed.
 """
 
 import argparse
@@ -230,7 +231,11 @@ def main():
         ftlib.check_index_final(r, h, c, ten, live, old_values=load.old_values(live))
         # Every check is recorded; without a batch the kill hit, the row's
         # scenario did not happen, so it ends as not run, never as passed.
-        if not (in_flight or shutdown):
+        # A check that failed still fails the row: not run must not hide it.
+        if not (in_flight or shutdown) and any(x["status"] == "FAIL" for x in r.checks):
+            r.note("the kill hit no CQL batch in flight: the mid-batch fault was not exercised, and the row "
+                   "FAILED on the checks above")
+        elif not (in_flight or shutdown):
             raise ftlib.NotReady("the kill hit no CQL batch in flight (none sent before it and answered after it or "
                                  "never, none answered ConnectionShutdown): the mid-batch fault was not exercised")
 

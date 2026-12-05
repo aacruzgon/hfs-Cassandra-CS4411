@@ -103,7 +103,13 @@ case "${1:-}" in
     ;;
   stop)
     if [ "$mode" = container ]; then
-      docker logs "$name" > "$out/hfs.log" 2>&1 || true
+      # Replace hfs.log only with a log docker gave: after a failed start the
+      # container is gone, and its saved startup log must stay.
+      if docker logs "$name" > "$out/hfs.log.tmp" 2>&1; then
+        mv "$out/hfs.log.tmp" "$out/hfs.log"
+      else
+        rm -f "$out/hfs.log.tmp"
+      fi
       docker rm -f "$name" >/dev/null 2>&1 || true
     elif [ -f "$out/hfs.pid" ]; then
       kill "$(cat "$out/hfs.pid")" 2>/dev/null || true

@@ -641,7 +641,9 @@ jobs:
           # may be gone, which make_log.py says), or say the tests did not start.
           if [ "$FAILURE_TESTS" != off ] && [ ! -s "$ft_out/failure-test-log.md" ]; then
             mkdir -p "$ft_out"
-            if [ -s "$ft_out/selected.tsv" ] && python3 "$THREE_NODE_JOB_FILES/docs/Cassandra/failure-tests/cluster/make_log.py" "$ft_out" \
+            # FT_COMMIT was exported in the failure-test step only: name the tested commit here too.
+            if [ -s "$ft_out/selected.tsv" ] && FT_COMMIT="$CI_REPORT_COMMIT" \
+                python3 "$THREE_NODE_JOB_FILES/docs/Cassandra/failure-tests/cluster/make_log.py" "$ft_out" \
                 > "$ft_out/failure-test-log.md.tmp"; then
               { echo "**The failure-test step did not finish (outcome: $FT_STEP_OUTCOME); this log was written after it.**"
                 echo; cat "$ft_out/failure-test-log.md.tmp"; } > "$ft_out/failure-test-log.md"

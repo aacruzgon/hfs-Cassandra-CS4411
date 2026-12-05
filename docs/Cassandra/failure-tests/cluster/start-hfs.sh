@@ -94,8 +94,11 @@ case "${1:-}" in
       HFS_LOG_LEVEL="${HFS_LOG_LEVEL:-info}" nohup "$bin" > "$out/hfs.log" 2>&1 &
       echo $! > "$out/hfs.pid"
       echo "hfs pid $(cat "$out/hfs.pid") on the host, contact points $contacts"
-      # Not ready: stop the process this start began (its log stays).
-      wait_ready || { tail -n 80 "$out/hfs.log" >&2; kill "$(cat "$out/hfs.pid")" 2>/dev/null; rm -f "$out/hfs.pid"; exit 1; }
+      # Not ready: stop the process this start began (its log stays). It may
+      # have exited already, and the pidfile goes either way: a later stop
+      # must not signal a process that reused the PID.
+      wait_ready || { tail -n 80 "$out/hfs.log" >&2; kill "$(cat "$out/hfs.pid")" 2>/dev/null || true
+                      rm -f "$out/hfs.pid"; exit 1; }
     fi
     ;;
   stop)

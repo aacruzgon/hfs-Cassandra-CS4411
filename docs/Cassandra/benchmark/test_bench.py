@@ -2249,5 +2249,16 @@ class MassUpdateFiguresTests(unittest.TestCase):
             self.assertEqual((Path(root) / "massupdate.csv").read_text().splitlines()[0].split(","), bench.MASSUPDATE_FIELDS)
 
 
+class NamedReadmeTests(unittest.TestCase):
+    def test_every_named_column_is_in_the_readme(self):
+        import re
+        readme = (bench.HERE / "README.md").read_text(encoding="utf-8")
+        names = set(re.findall(r"`([a-z0-9_]+)`", readme))
+        for fields in (bench.NAMED_FIELDS, bench.MASSUPDATE_FIELDS, bench.EQUIVALENCE_FIELDS):
+            shared = set(bench.RUN_FIELDS) | {"label", "backend", "profile", "size", "op", "run", "status"}
+            self.assertEqual([c for c in fields if c not in names and c not in shared], [])
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

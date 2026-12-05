@@ -950,18 +950,51 @@ def classify_leftover_intents(report, cluster, ten, rows):
         else:
             known.append((entry, i1_lines))
     # hfs's I1 timeout line names no resource, and a round's writes start
-    # together: one line may excuse one leftover at most. When two leftovers
-    # could each claim the same line, neither is excused (re-audit 5, F5-1).
+    # together, so one line may fit several leftovers by time. Leftovers that
+    # share a line form a group, and the group is excused only when each of
+    # them can be given a line of its own (a matching that covers the group:
+    # at least as many distinct lines as leftovers, in every part of it);
+    # otherwise the whole group fails. Two same-round O1s with a line each
+    # pass; two leftovers with one line between them fail (re-audit 5 F5-1,
+    # re-audit 6 F6-2).
     excused = []
-    for entry, lines in known:
-        rivals = [e["id"] for e, ls in known if e is not entry and ls & lines]
-        if rivals:
-            entry["not_the_known_gap"] = (f"the I1 timeout line it matches could also be claimed by {rivals}: "
-                                          "a line excuses one leftover at most")
+    for group in _line_groups(known):
+        if _lines_cover(group):
+            excused += [e for e, _ in group]
+            continue
+        for entry, _lines in group:
+            others = [e["id"] for e, _ in group if e is not entry]
+            entry["not_the_known_gap"] = (f"it and {others} fit {len(set().union(*(ls for _, ls in group)))} I1 timeout "
+                                          "line(s) in hfs's log, too few to give each its own")
             other.append(entry)
-        else:
-            excused.append(entry)
     return excused, other
+
+
+def _line_groups(known):
+    """[(entry, lines)] split into groups that share I1 timeout lines."""
+    groups = []
+    for item in known:
+        joined = [g for g in groups if any(item[1] & ls for _, ls in g)]
+        merged = [x for x in known if x is item or any(x is y for g in joined for y in g)]  # input order
+        groups = [g for g in groups if g not in joined] + [merged]
+    return groups
+
+
+def _lines_cover(group):
+    """Whether every leftover of the group can be given a distinct line it
+    fits (a bipartite matching of the whole group; Hall's condition)."""
+    owner = {}
+
+    def take(k, seen):
+        for line in group[k][1]:
+            if line not in seen:
+                seen.add(line)
+                if line not in owner or take(owner[line], seen):
+                    owner[line] = k
+                    return True
+        return False
+
+    return all(take(k, set()) for k in range(len(group)))
 
 
 def check_no_intents(report, cluster, ten, known_gap=False):

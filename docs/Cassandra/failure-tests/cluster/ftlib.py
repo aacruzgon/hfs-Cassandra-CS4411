@@ -888,6 +888,13 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _I1_TIMEOUT = re.compile(r'Cassandra timed out operation="intent row" error=(.*)$')
 _DEADLINE_MS = re.compile(r"request deadline of (\d+) ms")
 _CAS_UNKNOWN = re.compile(r"compare-and-swap outcome unknown.* id=(\S+)")
+# write.rs run_cas (ADR-aacruzgon-0098): a request held up since its intent was
+# stamped writes a fresh intent before its CAS, and the earlier one stays.
+_RESTAMP = re.compile(r"request held up since its intent was stamped.* id=(\S+)")
+# The fresh intent is stamped just after that line; an earlier intent was
+# stamped at least the hold before it (hfs's grace minus its request timeout,
+# which config.rs keeps at or above the request timeout, 10 s by default).
+RESTAMP_GAP_S = 0.05
 
 
 def read_hfs_log():
@@ -928,11 +935,26 @@ def parse_hfs_log(text):
     return i1, cas
 
 
+def parse_hfs_restamps(text):
+    """[(epoch s, id)] of hfs's "request held up since its intent was stamped"
+    lines: each wrote a fresh intent for that id, after the earlier one."""
+    found = []
+    for line in (text or "").splitlines():
+        line = _ANSI.sub("", line)
+        m, e = _HFS_LOG_TIME.match(line), _RESTAMP.search(line)
+        if m and e:
+            t = (datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)  # noqa: UP017 - Python 3.9
+                 .timestamp() + float("0." + (m.group(2) or "0")))
+            found.append((t, e.group(1).strip('"')))
+    return found
+
+
 def classify_leftover_intents(report, cluster, ten, rows):
     """(known gap, other) of leftover intent rows; see the note above."""
     known, other, wids = [], [], {}
     text, where = read_hfs_log()
     i1, cas = parse_hfs_log(text)
+    restamps = parse_hfs_restamps(text)
     for row in rows:
         key = (row.get("resource_type"), row.get("id"))
         if key not in wids:
@@ -942,7 +964,7 @@ def classify_leftover_intents(report, cluster, ten, rows):
         owners = [w for w in report.writes if w["tenant"] == ten and w["id"] == row.get("id")
                   and w["t0"] - KNOWN_GAP_SKEW_S <= enq <= w["t1"] + KNOWN_GAP_SKEW_S]
         owner = owners[0] if len(owners) == 1 else None
-        i1_end, i1_lines, cas_seen = None, set(), []
+        i1_end, i1_lines, cas_seen, later = None, set(), [], []
         if owner:
             for k, (t, deadline) in enumerate(i1):
                 near_answer = enq - KNOWN_GAP_SKEW_S <= t and \
@@ -953,12 +975,19 @@ def classify_leftover_intents(report, cluster, ten, rows):
                     i1_lines.add(k)
             cas_seen = [t for t, rid in cas if rid == row.get("id")
                         and owner["t0"] - KNOWN_GAP_SKEW_S <= t <= owner["t1"] + KNOWN_GAP_SKEW_S]
+            # A fresh intent written after this one, in the same request: this
+            # intent's I1 was acknowledged, and the I1 that timed out (if any)
+            # was the fresh one's. The line names the id, so this is exact.
+            later = [t for t, rid in restamps if rid == row.get("id")
+                     and enq + RESTAMP_GAP_S < t <= owner["t1"] + KNOWN_GAP_SKEW_S]
         why = ("hfs's log not read: " + where if text is None
                else "its write applied" if applied
                else "no write_id" if not row.get("write_id")
                else f"{len(owners)} of this row's writes in flight at its stamp, not one" if owner is None
                else f"its request answered {owner['status']}, not 504" if owner["status"] != 504
                else "an unknown CAS outcome for it in hfs's log during its request" if cas_seen
+               else ("hfs wrote a fresh intent for it after this one, in the same request (a held request, "
+                     "ADR-aacruzgon-0098): this intent's I1 was acknowledged") if later
                else "no I1 timeout in hfs's log that ended its request" if i1_end is None
                else None)
         entry = {"id": row.get("id"), "version_id": row.get("version_id"), "write_id": row.get("write_id"),

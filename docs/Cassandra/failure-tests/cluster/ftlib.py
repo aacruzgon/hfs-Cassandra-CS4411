@@ -737,18 +737,6 @@ class Hfs:
     def get(self, tenant, rid, **rec):
         return self.request("GET", f"/Patient/{rid}", tenant, op="read", id=rid, **rec)
 
-    def history(self, tenant, rid, **rec):
-        """(response, [(version, method)]) of the instance's history, newest
-        first: method is the history entry's request.method (DELETE for a
-        delete marker), version its response.etag."""
-        resp = self.request("GET", f"/Patient/{rid}/_history?_count=500", tenant, op="history", id=rid, **rec)
-        out = []
-        for e in (resp.json or {}).get("entry", []) if resp.status == 200 else []:
-            m = re.match(r'W/"(\d+)"', (e.get("response") or {}).get("etag") or "")
-            if m:
-                out.append((int(m.group(1)), (e.get("request") or {}).get("method")))
-        return resp, out
-
     def vread(self, tenant, rid, v, **rec):
         return self.request("GET", f"/Patient/{rid}/_history/{v}", tenant, op="vread", id=rid, **rec)
 

@@ -19,7 +19,8 @@ restart and repair at once, within 3 h of the stop; no data loss."
 Checked: every request answered as it should, in each phase (the first 30 s
 after the fault reported apart); a write that answered 504 retires its id and
 must have settled, applied or not, after the sweeper's wait; every
-acknowledged delete left its marker in the history; after repair, resources at ALL equal what
+acknowledged delete left its marker (vread of the version after the last one
+the worker saw answers 410); after repair, resources at ALL equal what
 REST reads, and every acknowledged version reads back by vread; after the
 sweeper's wait, no intent left, search finds every live resource by its
 current identifier and nothing by an old one, and count equals the live
@@ -288,19 +289,19 @@ def main():
                 lost.append((rid, v, value, vr.status))
         r.check("every acknowledged write reads back by vread with its content", not lost,
                 f"{len(acked)} acknowledged; lost: {lost[:5]}")
-        # The marker's version comes from the resource's history (the DELETE
-        # entry after the last version the worker saw), not from that version + 1.
+        # A delete is a version: the marker of a delete acknowledged after
+        # version N is N + 1, and vread of it answers 410. N is exact: an id
+        # whose write answered 504 is retired, so an id the worker deletes had
+        # only acknowledged writes. (hfs on Cassandra answers _history with 501:
+        # instance history is not implemented, stubs.rs.)
         deleted = [x for w in workers for x in w.deleted]
         no_marker = []
         for rid, seen in deleted:
-            hr, hist = h.history(ten, rid, phase="final")
-            marker = min((v for v, m in hist if m == "DELETE" and v > seen), default=None)
-            vr = h.vread(ten, rid, marker, phase="final") if marker else None
-            if vr is None or vr.status != 410:
-                no_marker.append((rid, seen, marker, hr.status, vr.status if vr else None))
-        r.check("every acknowledged delete left its marker: a DELETE in its history, and vread of it answers 410",
-                not no_marker, f"{len(deleted)} acknowledged deletes; without a marker (id, last seen, marker, "
-                               f"history, vread): {no_marker[:5]}")
+            vr = h.vread(ten, rid, seen + 1, phase="final")
+            if vr.status != 410:
+                no_marker.append((rid, seen + 1, vr.status))
+        r.check("every acknowledged delete left its marker: vread of the version after it answers 410", not no_marker,
+                f"{len(deleted)} acknowledged deletes; without a marker (id, marker version, vread): {no_marker[:5]}")
         olds = {}
         for rid, _v, value in acked:
             if rid in live and value != live[rid][1]:

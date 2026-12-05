@@ -15,7 +15,8 @@ Environment (README.md, "Settings"):
                       else hfs-ft-cluster. Containers are <project>-cassandra-N-1.
   FT_SUBNET_PREFIX    The cluster network's /24 prefix. Default:
                       CASSANDRA_CLUSTER_SUBNET_PREFIX, else 10.59.143.
-  HFS_URL             The hfs under test. Default http://127.0.0.1:29645.
+  HFS_URL             The hfs under test. Default http://127.0.0.1:<FT_HFS_PORT>
+                      (29645 when FT_HFS_PORT is unset).
   FT_SWEEPER_WAIT_S   How long a row waits for the sweeper to finish what a
                       fault left (poll + grace + margin). Default 45, for hfs's
                       defaults (poll 5 s, grace 30 s).

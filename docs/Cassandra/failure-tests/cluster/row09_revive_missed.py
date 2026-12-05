@@ -112,10 +112,15 @@ def main():
                   f"USING TIMESTAMP {t1};\n", "control row, deleted")
 
         # Node 3 down. A probe with handoff on: the harness must see its hint.
+        # The fault must have happened, as in row 11: a stop that failed, or a
+        # node never seen DN, ends the row as not run.
         r.event("stop", node=3)
-        c.docker("stop", 3)
+        if not c.docker("stop", 3):
+            raise ftlib.NotReady("docker stop of node 3 failed: the fault was not made")
         down = c.wait_state(3, "DN", from_n=1, timeout=120)
         r.log(f"node 1 sees node 3 DN after {down} s")
+        if down is None:
+            raise ftlib.NotReady("node 1 did not see node 3 DN within 120 s")
         marks = {n: c.log_mark(n) for n in (1, 2)}
         h0 = {n: c.total_hints(n) for n in (1, 2)}
         cql_ok(1, f"CONSISTENCY QUORUM;\nINSERT INTO resources (tenant_id, resource_type, id, version_id, deleted_at, "
@@ -226,8 +231,12 @@ def main():
 
         # Node 2 down, so every quorum includes node 3.
         r.event("stop", node=2)
-        c.docker("stop", 2)
-        r.log(f"node 1 sees node 2 DN after {c.wait_state(2, 'DN', from_n=1, timeout=120)} s")
+        if not c.docker("stop", 2):
+            raise ftlib.NotReady("docker stop of node 2 failed: a quorum need not include node 3")
+        down2 = c.wait_state(2, "DN", from_n=1, timeout=120)
+        r.log(f"node 1 sees node 2 DN after {down2} s")
+        if down2 is None:
+            raise ftlib.NotReady("node 1 did not see node 2 DN within 120 s: a quorum need not include node 3")
         reads = [h.get(ten, rid, phase="nodes 1 and 3") for _ in range(10)]
         summary = [(x.status, x.version, ftlib.Hfs.ident(x.json) if x.status == 200 else None) for x in reads]
         r.check("read returns the live revived resource, 10 of 10, from nodes 1 and 3",

@@ -65,6 +65,9 @@ case "${1:-}" in
     [ -x "$bin" ] || { echo "no hfs binary at $bin" >&2; exit 1; }
     # Only start needs the data; stop must work without it.
     [ -f "$data_dir/search-parameters-r4.json" ] || { echo "no search-parameters-r4.json in $data_dir" >&2; exit 1; }
+    # Absolute, as bin below: docker run reads a relative -v source such as
+    # "data" as a named volume, not the directory just checked.
+    data_dir=$(cd "$data_dir" && pwd)
     bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
     # The port must be free: only a refused connection counts (demo/README.md).
     rc=0; curl -s -m 2 -o /dev/null "http://127.0.0.1:$port/metadata" || rc=$?

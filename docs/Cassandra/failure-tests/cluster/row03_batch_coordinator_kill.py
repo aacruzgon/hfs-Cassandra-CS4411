@@ -92,10 +92,11 @@ def main():
                 stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True)
             proc.stdin.write(script)
             proc.stdin.close()
-            r.event("load started", hfs_writers=a.writers, cql_inflight=a.inflight, cql_coordinator=victim)
-            load.start()
             stream_rc = None
+            # Armed as soon as the stream runs: hfs's load starting is inside it.
             try:
+                r.event("load started", hfs_writers=a.writers, cql_inflight=a.inflight, cql_coordinator=victim)
+                load.start()
                 time.sleep(a.kill_after)
                 t_kill = r.event("kill", node=victim)
                 # The fault must have happened: a kill that failed leaves the
@@ -109,12 +110,16 @@ def main():
                 if not up:
                     raise ftlib.NotReady(f"node {victim} did not come back UN")
             finally:
-                # Whatever ended the fault: hfs's load stops and the CQL stream
-                # is reaped before the row goes on or ends; a cleanup error is
+                # Whatever ended the fault: hfs's load stops (the threads that
+                # started) and the CQL stream is reaped before the row goes on
+                # or ends, each whatever the other did; a cleanup error is
                 # logged and does not hide the row's own reason.
                 try:
                     load.stop()
                     r.event("hfs load stopped", searches=load.searches)
+                except Exception as e:  # noqa: BLE001 - see above
+                    r.log(f"stopping hfs's load after the fault: {type(e).__name__}: {e}")
+                try:
                     try:
                         stream_rc = proc.wait(timeout=120)
                     except subprocess.TimeoutExpired:
@@ -122,7 +127,7 @@ def main():
                         stream_rc = proc.wait(timeout=30)
                         r.log("the CQL stream did not end in 120 s; killed")
                 except Exception as e:  # noqa: BLE001 - see above
-                    r.log(f"cleanup after the fault: {type(e).__name__}: {e}")
+                    r.log(f"reaping the CQL stream after the fault: {type(e).__name__}: {e}")
         if any(t.is_alive() for t in load.threads):
             raise RuntimeError("hfs's load threads were still running after the stop (see the timeline)")
         r.log(f"waiting {a.replay_wait} s for the batchlog replay")

@@ -1131,7 +1131,7 @@ class UpdateLoad:
         self.unknown = {rid: [] for rid in self.ids}  # gens answered 503/504/none
         self.stale, self.searches = [], 0
         self.stop_ev = threading.Event()
-        self.threads = []
+        self.threads, self.started = [], []
         self._lock = threading.Lock()
         owned = [self.ids[i::writers] for i in range(writers)]
         for k in range(writers):
@@ -1141,12 +1141,15 @@ class UpdateLoad:
             self.threads.append(threading.Thread(target=self._searcher, args=(k,), daemon=True))
 
     def start(self):
+        """Starts every thread; one that cannot start raises, and stop() then
+        joins only those that did (a thread never started cannot be joined)."""
         for t in self.threads:
             t.start()
+            self.started.append(t)
 
     def stop(self):
         self.stop_ev.set()
-        stop_threads(self.threads)
+        stop_threads(self.started)
 
     def _writer(self, mine):
         i = 0

@@ -116,8 +116,23 @@ def main():
         problems, progress, false_412, no_winner, settled = [], [], [], [], []
         gave_up = False  # a round's vread still 404 after the sweeper's wait
         answered = {}  # every value sent so far -> its status, for a 504 that applies late
+        cond = {}  # every value sent so far -> the If-Match version it named, or None (unconditional)
         first_at = {"row4-r0": 1}  # each stored content -> the first version that held it, across all rounds
         read_to = 1  # every version up to this one has been read and its content attributed
+
+        def late_ok(value, v):
+            """A 504'd write may apply late, but only as its request allowed:
+            a conditional one at the version after its If-Match (anything else
+            would be the 412 the condition demands), an unconditional one at
+            any version."""
+            return answered.get(value) == 504 and (cond.get(value) is None or cond[value] + 1 == v)
+
+        def not_late(value, v):
+            if value not in answered:
+                return "which no client sent"
+            if answered[value] == 504:
+                return f"a 504'd write with If-Match {cond[value]}, which may apply only at v{cond[value] + 1}"
+            return f"which answered {answered[value]}"
 
         def first_store(v, value, where):
             """A client's content is stored at one version only, whatever round reads it."""
@@ -138,11 +153,10 @@ def main():
                     continue
                 value = ftlib.Hfs.ident(vr.json)
                 version_of[v] = value
-                if answered.get(value) == 504:
+                if late_ok(value, v):
                     r.note(f"{where}: version {v} holds {value!r}, a 504 that applied late, between rounds")
                 else:
-                    problems.append(f"{where}: v{v} appeared between rounds holding {value!r}, which "
-                                    + ("no client sent" if value not in answered else f"answered {answered[value]}"))
+                    problems.append(f"{where}: v{v} appeared between rounds holding {value!r}, {not_late(value, v)}")
                 first_store(v, value, where)
                 written.append(value)
             read_to = max(read_to, v0 or 0)
@@ -175,6 +189,7 @@ def main():
                 r.log(f"round {n} ({'If-Match' if if_match else 'unconditional'}): v{v0} -> v{v1}, statuses {hist}")
                 by_value = {value: (k, s, v) for (k, value, s, v) in res}
                 answered.update({value: s for (_, value, s, _) in res})
+                cond.update({value: (v0 if if_match else None) for (_, value, _, _) in res})
                 # Read every version the round added.
                 added = {}
                 # One sweeper wait for the whole round; none once a round has
@@ -197,16 +212,19 @@ def main():
                 winners = [(k, value, v) for (k, value, s, v) in res if s == 200]
                 for v, value in added.items():
                     if value not in by_value:
-                        if answered.get(value) == 504:
+                        if late_ok(value, v):
                             r.note(f"round {n}: version {v} holds {value!r}, an earlier round's 504 that applied late")
                         else:
-                            problems.append(f"round {n}: version {v} holds {value!r}, no client of this round's")
+                            problems.append(f"round {n}: version {v} holds {value!r}, no client of this round's, "
+                                            f"{not_late(value, v)}")
                         continue
                     k, s, ver = by_value[value]
                     if s == 200 and ver != v:
                         problems.append(f"round {n}: client {k} got 200 with v{ver} but its content is at v{v}")
                     if s not in (200, 504):
                         problems.append(f"round {n}: client {k} got {s} but its write is at v{v}")
+                    if s == 504 and not late_ok(value, v):
+                        problems.append(f"round {n}: client {k}'s 504'd write is at v{v}, {not_late(value, v)}")
                 for (k, value, v) in winners:
                     if added.get(v) != value:
                         problems.append(f"round {n}: client {k}'s 200 at v{v} is lost (v{v} holds {added.get(v)!r})")

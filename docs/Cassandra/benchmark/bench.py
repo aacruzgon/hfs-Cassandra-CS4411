@@ -74,11 +74,12 @@ K6_ASSETS = {
 }
 
 OPS = ("create", "read", "update", "token", "date", "uri")
-EXTRA_OPS = ("hotkey", "hotkey-marker")
+EXTRA_OPS = ("hotkey", "hotkey-marker", "has")
 SEARCH_OPS = ("token", "date", "uri")
 # The named cases of roadmap row 8.4 that run as k6 operations (README "Named cases"): none is in OPS,
 # so the matrix never runs one. Their runs also take the named readings (named_reading).
-NAMED_OPS = ("hotkey", "hotkey-marker")
+NAMED_OPS = ("hotkey", "hotkey-marker", "has")
+NAMED_SEARCH_OPS = ("has",)
 # hotkey-marker paces itself in rounds: a closed loop of N virtual users, never an arrival rate.
 CLOSED_ONLY_OPS = ("hotkey-marker",)
 DEFAULT_ROUND_MS = 250
@@ -2545,7 +2546,10 @@ def write_run(run_dir: Path, record: dict) -> None:
 
 
 def search_probe(hfs: Hfs, op: str, dataset: Dataset) -> Tuple[int, str, Optional[int]]:
-    queries = json.loads(dataset.search_file.read_text(encoding="utf-8"))[op]
+    if op in NAMED_SEARCH_OPS:
+        queries = named_queries(dataset)[op]
+    else:
+        queries = json.loads(dataset.search_file.read_text(encoding="utf-8"))[op]
     return search_once(f"{hfs.base}/{queries[0]}")
 
 
@@ -2753,7 +2757,7 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
                     dataset.check_before_load()
                     log(f"{backend.label} {cell_id(dataset.size, op, vus)} run {number}: reset")
                     timing.update(bring_up(run_dir))
-                    if op in SEARCH_OPS:
+                    if op in SEARCH_OPS or op in NAMED_SEARCH_OPS:
                         code, body, _ = search_probe(hfs, op, dataset)
                         if code >= 500 and code != 501:
                             raise Failure(f"search probe answered {code}: {body}")
@@ -2771,7 +2775,7 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
                         timing["load"] = load_dataset(hfs.base, dataset)
                         timing["settle_after_load"] = backend.settle(flush=True)
                         timing["load_checks"] = backend.verify_loaded()
-                    if op in SEARCH_OPS:
+                    if op in SEARCH_OPS or op in NAMED_SEARCH_OPS:
                         # After the settle, once PostgreSQL has statistics. A query
                         # that matches nothing would measure an empty answer.
                         code, _, entries = search_probe(hfs, op, dataset)
@@ -4237,7 +4241,7 @@ def cmd_fetch_k6(args: argparse.Namespace) -> int:
 
 # --- the named cases of roadmap row 8.4 --------------------------------------------
 # README "Named cases". None of this runs for the matrix's operations: the k6 operations
-# hotkey and hotkey-marker go through run_plan and run_cell like any other, and add
+# hotkey, hotkey-marker and has go through run_plan and run_cell like any other, and add
 # the named readings below.
 
 
@@ -4245,8 +4249,30 @@ def round_ms(args: argparse.Namespace) -> int:
     return int(getattr(args, "round_ms", None) or DEFAULT_ROUND_MS)
 
 
+def named_queries(dataset: "Dataset") -> Dict[str, List[str]]:
+    """The named search's queries: the broad `_has` of roadmap Step 8 (coverage.md C7).
+
+    Its terminal is the token operation's first query, the dataset's most frequent
+    Observation code, so both backends and every machine run the same request.
+    """
+    token = json.loads(dataset.search_file.read_text(encoding="utf-8"))["token"][0]
+    code = token.split("code=", 1)[1].split("&", 1)[0]
+    return {"has": [f"Patient?_has:Observation:patient:code={code}&_count=20"]}
+
+
+def named_search_file(dataset: "Dataset") -> Path:
+    """named-search.json beside the derived files, outside their manifest, so the matrix's files never change."""
+    path = dataset.root / "named-search.json"
+    text = json.dumps(named_queries(dataset), indent=1)
+    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+        path.write_text(text, encoding="utf-8")
+    return path
+
+
 def named_k6_environment(args: argparse.Namespace, op: str, dataset: "Dataset") -> Dict[str, object]:
     """The k6 variables only the named operations read; none for the matrix's."""
+    if op in NAMED_SEARCH_OPS:
+        return {"NAMED_SEARCH_FILE": named_search_file(dataset)}
     if op == "hotkey-marker":
         markers = getattr(args, "markers_file", None)
         return {"ROUND_MS": round_ms(args), **({"MARKERS_FILE": markers} if markers else {})}

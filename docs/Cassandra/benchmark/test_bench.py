@@ -1887,7 +1887,7 @@ class NamedOpsTests(unittest.TestCase):
                                              "hfs_commit", "hfs_binary_sha256"))
         self.assertEqual(bench.expand_ops("all"), list(bench.OPS))
         self.assertFalse(set(bench.NAMED_OPS) & set(bench.OPS))
-        self.assertEqual(bench.expand_ops("hotkey,hotkey-marker"), ["hotkey", "hotkey-marker"])
+        self.assertEqual(bench.expand_ops("hotkey,hotkey-marker,has"), ["hotkey", "hotkey-marker", "has"])
 
     def test_a_matrix_operation_gets_no_named_variable(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1898,6 +1898,15 @@ class NamedOpsTests(unittest.TestCase):
                 self.assertEqual(set(env), {"OP", "BASE_URL", "VUS", "MAX_VUS", "MODE", "RATE", "DURATION", "IDS_FILE",
                                             "BODIES_FILE", "SEARCH_FILE"}, op)
             self.assertFalse((Path(root) / "named-search.json").exists())
+
+    def test_has_reads_its_query_from_named_search_json(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = named_dataset(root)
+            env = k6_env(bench.k6_command(argparse.Namespace(k6=Path("k6"), max_vus_factor=1), "has", "http://h", 1,
+                                          "closed", 0, 10, dataset, None))
+            self.assertEqual(json.loads(Path(env["NAMED_SEARCH_FILE"]).read_text()),
+                             {"has": ["Patient?_has:Observation:patient:code=http%3A%2F%2Floinc.org%7C72514-3&_count=20"]})
+            self.assertEqual(Path(env["NAMED_SEARCH_FILE"]).parent, Path(root))
 
     def test_hotkey_marker_gets_its_round_and_markers(self):
         with tempfile.TemporaryDirectory() as root:

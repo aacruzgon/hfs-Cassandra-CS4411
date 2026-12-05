@@ -17,6 +17,7 @@
 // - hotkey-marker: rounds of PUTs racing onto a fresh delete marker. Its measured run reads
 //   its markers from MARKERS_FILE, made by bench.py before the window; only the warm-up makes
 //   its own in setup(), and the warm-up is not analysed.
+// - has: a broad _has search.
 
 import http from 'k6/http';
 import exec from 'k6/execution';
@@ -33,6 +34,8 @@ const DURATION = __ENV.DURATION;
 const MODE = __ENV.MODE || 'open';
 const RATE = Number(__ENV.RATE || 0);
 const SEARCH_OPS = ['token', 'date', 'uri'];
+// The named cases' search: its queries come from bench.py's named-search.json.
+const NAMED_SEARCH_OPS = ['has'];
 // hotkey-marker: one round every ROUND_MS; each round's VUs PUT onto one fresh delete marker.
 const ROUND_MS = Number(__ENV.ROUND_MS || 250);
 
@@ -75,7 +78,9 @@ const ids = OP === 'read' ? LINES('ids', __ENV.IDS_FILE) : null;
 const bodies = OP === 'create' || OP === 'update' ? LINES('bodies', __ENV.BODIES_FILE) : null;
 const queries = SEARCH_OPS.includes(OP)
   ? new SharedArray('queries', () => JSON.parse(open(__ENV.SEARCH_FILE))[OP])
-  : null;
+  : NAMED_SEARCH_OPS.includes(OP)
+    ? new SharedArray('queries', () => JSON.parse(open(__ENV.NAMED_SEARCH_FILE))[OP])
+    : null;
 // hotkey-marker: the measured run's markers, made by bench.py (open() works only here, in init).
 const presetMarkers =
   OP === 'hotkey-marker' && __ENV.MARKERS_FILE ? JSON.parse(open(__ENV.MARKERS_FILE)) : null;
@@ -164,6 +169,8 @@ export default function (data) {
     }
     const id = data.markers[round];
     http.put(`${BASE}/Patient/${id}`, JSON.stringify(hotPatient(id)), params);
+  } else if (NAMED_SEARCH_OPS.includes(OP)) {
+    http.get(`${BASE}/${pick(queries, n)}`, params);
   } else {
     exec.test.abort(`unknown operation ${OP}`);
   }

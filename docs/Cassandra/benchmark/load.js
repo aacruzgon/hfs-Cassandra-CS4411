@@ -18,6 +18,7 @@
 //   its markers from MARKERS_FILE, made by bench.py before the window; only the warm-up makes
 //   its own in setup(), and the warm-up is not analysed.
 // - has: a broad _has search.
+// - massupdate: every Observation PUT once (shared-iterations).
 
 import http from 'k6/http';
 import exec from 'k6/execution';
@@ -44,7 +45,16 @@ const ROUND_MS = Number(__ENV.ROUND_MS || 250);
 const GRACEFUL_STOP = '10s';
 
 const scenario =
-  MODE === 'open'
+  OP === 'massupdate'
+    ? {
+        // Every Observation exactly once, on VUS virtual users, as fast as they answer.
+        executor: 'shared-iterations',
+        vus: VUS,
+        iterations: Number(__ENV.ITERATIONS),
+        maxDuration: DURATION,
+        gracefulStop: GRACEFUL_STOP,
+      }
+    : MODE === 'open'
     ? {
         executor: 'constant-arrival-rate',
         rate: RATE,
@@ -84,6 +94,14 @@ const queries = SEARCH_OPS.includes(OP)
 // hotkey-marker: the measured run's markers, made by bench.py (open() works only here, in init).
 const presetMarkers =
   OP === 'hotkey-marker' && __ENV.MARKERS_FILE ? JSON.parse(open(__ENV.MARKERS_FILE)) : null;
+const observations =
+  OP === 'massupdate'
+    ? new SharedArray('observations', () =>
+        open(__ENV.BODIES_FILE)
+          .split('\n')
+          .filter((line) => line.length > 0 && JSON.parse(line).resourceType === 'Observation'),
+      )
+    : null;
 
 // A prime step visits the array in a scattered but fixed order, so both
 // backends see the same sequence and no two requests touch one id before the
@@ -171,6 +189,19 @@ export default function (data) {
     http.put(`${BASE}/Patient/${id}`, JSON.stringify(hotPatient(id)), params);
   } else if (NAMED_SEARCH_OPS.includes(OP)) {
     http.get(`${BASE}/${pick(queries, n)}`, params);
+  } else if (OP === 'massupdate') {
+    // Each Observation once, in the dataset's order. New narrative, so no search index row changes;
+    // its resources_by_type row moves to the new last_updated and leaves a tombstone (walkthrough G8).
+    const resource = JSON.parse(observations[n]);
+    resource.text = {
+      status: 'generated',
+      div: `<div xmlns="http://www.w3.org/1999/xhtml">mass update ${n}</div>`,
+    };
+    http.put(
+      `${BASE}/${resource.resourceType}/${resource.id}`,
+      JSON.stringify(resource),
+      params,
+    );
   } else {
     exec.test.abort(`unknown operation ${OP}`);
   }

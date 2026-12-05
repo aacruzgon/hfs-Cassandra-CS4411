@@ -1918,6 +1918,13 @@ class NamedOpsTests(unittest.TestCase):
             env = k6_env(bench.k6_command(args, "hotkey-marker", "http://h", 4, "closed", 0, 10, dataset, None))
             self.assertEqual(env["MARKERS_FILE"], str(args.markers_file))
 
+    def test_massupdate_iterates_once_per_observation(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = named_dataset(root)
+            env = k6_env(bench.k6_command(argparse.Namespace(k6=Path("k6"), max_vus_factor=1), "massupdate", "http://h", 32,
+                                          "closed", 0, 3600, dataset, None))
+            self.assertEqual(env["ITERATIONS"], "2")
+
     def test_hotkey_marker_is_closed_loop_only(self):
         with tempfile.TemporaryDirectory() as root:
             args = cell_args(ops="hotkey-marker", mode="open", out=Path(root), rates=None, backend="cassandra",
@@ -1928,6 +1935,10 @@ class NamedOpsTests(unittest.TestCase):
 
     def test_the_new_commands_parse(self):
         parser = bench.build_parser()
+        massupdate = parser.parse_args(["massupdate", "--backend", "cassandra", "--dataset-dir", "/d", "--out", "/o"])
+        self.assertEqual((massupdate.sizes, massupdate.update_vus, massupdate.page_count, massupdate.runs),
+                         ([10000, 100000], 32, 100, 1))
+        self.assertIs(massupdate.handler, bench.cmd_massupdate)
         run = parser.parse_args(["run", "--backend", "cassandra", "--dataset-dir", "/d", "--out", "/o"])
         self.assertEqual((run.require_hfs_sha256, run.keep_snapshots, run.round_ms), (None, False, 250))
 
@@ -2122,6 +2133,90 @@ class NamedSummaryTests(unittest.TestCase):
         self.assertIsNone(bench.log_delta({"log_counts": {"a": 5}}, {"log_counts": {"a": 2}}, "a"))
         self.assertIsNone(bench.counter_delta({"k": {"Count": 9}}, {"k": {"Count": 1}}, "k"))
         self.assertIsNone(bench.counter_delta({}, {"k": {"Count": 1}}, "k"))
+
+
+class PageThroughTests(unittest.TestCase):
+    """The pager behind massupdate and equivalence follows `next` to the last page, and stops on an error or a loop."""
+
+    def serve(self, pages):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, body = pages.get(self.path, (404, {"resourceType": "OperationOutcome"}))
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/fhir+json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    @staticmethod
+    def bundle(ids, following=None):
+        body = {"resourceType": "Bundle", "type": "searchset",
+                "entry": [{"resource": {"resourceType": "Observation", "id": i}, "search": {"mode": "match"}} for i in ids]
+                + [{"resource": {"resourceType": "OperationOutcome", "id": "w"}, "search": {"mode": "outcome"}}]}
+        if following:
+            body["link"] = [{"relation": "self", "url": "x"}, {"relation": "next", "url": following}]
+        return body
+
+    def test_every_page_to_the_last(self):
+        base = self.serve({"/Observation?_count=2": (200, self.bundle(["a", "b"], "Observation?_count=2&p=2")),
+                           "/Observation?_count=2&p=2": (200, self.bundle(["c"]))})
+        pages, ids, complete = bench.page_through(base, f"{base}/Observation?_count=2", 10)
+        self.assertEqual((ids, complete, [p["entries"] for p in pages]), (["Observation/a", "Observation/b", "Observation/c"],
+                                                                         True, [2, 1]))
+
+    def test_an_error_page_stops_and_is_recorded(self):
+        base = self.serve({"/O?a": (200, self.bundle(["a"], "/O?b")), "/O?b": (500, {"resourceType": "OperationOutcome"})})
+        pages, ids, complete = bench.page_through(base, f"{base}/O?a", 10)
+        self.assertEqual(([p["status"] for p in pages], ids, complete), ([200, 500], ["Observation/a"], False))
+        self.assertIn("OperationOutcome", pages[-1]["error"])
+
+    def test_a_loop_and_the_page_cap_are_incomplete(self):
+        base = self.serve({"/O?a": (200, self.bundle(["a"], "/O?a"))})
+        pages, _, complete = bench.page_through(base, f"{base}/O?a", 10)
+        self.assertEqual((complete, pages[-1]["error"]), (False, "a next link seen before"))
+        base = self.serve({"/O?a": (200, self.bundle(["a"], "/O?b")), "/O?b": (200, self.bundle(["b"], "/O?c"))})
+        self.assertFalse(bench.page_through(base, f"{base}/O?a", 2)[2])
+
+
+class MassUpdateFiguresTests(unittest.TestCase):
+    def test_tombstones_and_reads_per_phase(self):
+        rbt = lambda avg, mx, reads: {"resources_by_type": {"Average tombstones per slice (last five minutes)": avg,
+                                                            "Maximum tombstones per slice (last five minutes)": mx,
+                                                            "Local read count": reads}}
+        phases = {"0-before-update": dict(rbt("NaN", "0", "0"), log_counts={"tombstone_warnings": 2}, errors=[],
+                                          settings={"tombstone_warn_threshold": "1000"}),
+                  "1-after-update": rbt("1.0", "1", "0"), "2-after-count": rbt("222.6", "1109", "1"),
+                  "3-after-scan": dict(rbt("139.5", "1109", "20"), log_counts={"tombstone_warnings": 3}, errors=["e"])}
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "named-3-after-scan-tombstones_per_read.txt").write_text(
+                " keyspace_name | table_name | count | max | p50th | p99th\n---+---+---+---+---+---\n"
+                "        helios | resources_by_type | 20 | 1109 | 103 | 1109\n\n(1 rows)\n")
+            figures = bench.massupdate_figures(phases, Path(root))
+        self.assertEqual((figures["rbt_tombstones_max_after_count"], figures["rbt_reads_count"], figures["rbt_reads_scan"]),
+                         (1109.0, 1.0, 19.0))
+        self.assertEqual((figures["rbt_tombstones_per_read_max"], figures["tombstone_warnings"]), (1109.0, 1))
+        self.assertEqual((figures["tombstone_warn_threshold"], figures["named_errors"]), ("1000", "e"))
+
+    def test_the_largest_tombstone_count_logged(self):
+        self.assertEqual(bench.tombstones_logged(SYSTEM_LOG), 100001)
+        self.assertIsNone(bench.tombstones_logged("INFO nothing"))
+
+    def test_the_csv_header(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(bench, "log"):
+            bench.write_massupdate_csv(Path(root))
+            self.assertEqual((Path(root) / "massupdate.csv").read_text().splitlines()[0].split(","), bench.MASSUPDATE_FIELDS)
 
 
 if __name__ == "__main__":

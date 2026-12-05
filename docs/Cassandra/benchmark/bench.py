@@ -4243,7 +4243,7 @@ def cmd_fetch_k6(args: argparse.Namespace) -> int:
 # --- the named cases of roadmap row 8.4 --------------------------------------------
 # README "Named cases". None of this runs for the matrix's operations: the k6 operations
 # hotkey, hotkey-marker and has go through run_plan and run_cell like any other, and add
-# the named readings below; massupdate is a command of its own.
+# the named readings below; massupdate and equivalence are commands of their own.
 
 
 def round_ms(args: argparse.Namespace) -> int:
@@ -4635,10 +4635,11 @@ def write_pages(path: Path, pages: Sequence[dict]) -> None:
 
 
 def named_backend(args: argparse.Namespace, name: str) -> Tuple["Backend", argparse.Namespace]:
-    """A backend and its own copy of the options."""
+    """A backend and its own copy of the options: `--project P` gives P-cassandra and P-postgres."""
     plan = argparse.Namespace(**vars(args))
     plan.backend = name
     plan.baseline = "on"
+    plan.project = f"{args.project}-{name}" if getattr(args, "project", None) and getattr(args, "both_backends", False) else args.project
     plan.built_snapshots = []
     return (Cassandra(plan) if name == "cassandra" else Postgres(plan)), plan
 
@@ -4966,6 +4967,112 @@ def cmd_massupdate(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+# --- equivalence: B1, the matrix's searches on both backends, untimed -------------
+
+EQUIVALENCE_FIELDS = [
+    "size", "op", "query", "same", "count_postgres", "count_cassandra", "only_in_postgres", "only_in_cassandra",
+    "duplicates_postgres", "duplicates_cassandra", "pages_postgres", "pages_cassandra",
+    "complete_postgres", "complete_cassandra", "statuses_postgres", "statuses_cassandra",
+    "only_in_postgres_sample", "only_in_cassandra_sample", "first_error_postgres", "first_error_cassandra",
+]
+EQUIVALENCE_LEGS = ("postgres", "cassandra")
+SAMPLE_IDS = 10
+
+
+def equivalence_queries(dataset: "Dataset") -> List[Tuple[str, str]]:
+    """Every search the matrix runs (token, date, uri), then the named `_has`, as (operation, query)."""
+    queries = json.loads(dataset.search_file.read_text(encoding="utf-8"))
+    listed = [(op, query) for op in SEARCH_OPS for query in queries[op]]
+    return listed + [(op, query) for op in NAMED_SEARCH_OPS for query in named_queries(dataset)[op]]
+
+
+def compare_results(size: int, op: str, query: str, results: Dict[str, dict]) -> dict:
+    """One row of equivalence.csv: each leg's ids as a set, and what only one of them returned."""
+    row: dict = {"size": size, "op": op, "query": query}
+    sets = {}
+    for leg in EQUIVALENCE_LEGS:
+        result = results.get(leg) or {"ids": [], "pages": [], "complete": False}
+        ids = result["ids"]
+        sets[leg] = set(ids)
+        statuses = collections.Counter(str(page["status"]) for page in result["pages"])
+        row[f"count_{leg}"] = len(sets[leg])
+        row[f"duplicates_{leg}"] = len(ids) - len(sets[leg])
+        row[f"pages_{leg}"] = len(result["pages"])
+        row[f"complete_{leg}"] = result["complete"]
+        row[f"statuses_{leg}"] = ";".join(f"{k}:{statuses[k]}" for k in sorted(statuses))
+        row[f"first_error_{leg}"] = next((page["error"] for page in result["pages"] if page["status"] != 200), "")
+    only_postgres = sorted(sets["postgres"] - sets["cassandra"])
+    only_cassandra = sorted(sets["cassandra"] - sets["postgres"])
+    row.update(only_in_postgres=len(only_postgres), only_in_cassandra=len(only_cassandra),
+               only_in_postgres_sample=" ".join(only_postgres[:SAMPLE_IDS]),
+               only_in_cassandra_sample=" ".join(only_cassandra[:SAMPLE_IDS]))
+    row["same"] = (not only_postgres and not only_cassandra
+                   and all(row[f"complete_{leg}"] and not row[f"duplicates_{leg}"] for leg in EQUIVALENCE_LEGS))
+    return row
+
+
+@stops_cleanly
+def cmd_equivalence(args: argparse.Namespace) -> int:
+    """B1: every search the matrix runs, and the named `_has`, on PostgreSQL and Cassandra; every page; the ids compared."""
+    args.both_backends = True
+    require_no_reaper([named_backend(args, leg)[0].project for leg in EQUIVALENCE_LEGS], [args.out])
+    require_named_tools(args)
+    out_root = args.out.resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    datasets = named_datasets(args, out_root)
+    rows: List[dict] = []
+    differences: List[dict] = []
+    all_complete = True
+    try:
+        for size in args.sizes:
+            dataset = datasets[size]
+            queries = equivalence_queries(dataset)
+            results: Dict[Tuple[str, str], Dict[str, dict]] = collections.defaultdict(dict)
+            for leg in EQUIVALENCE_LEGS:
+                backend, plan = named_backend(args, leg)
+                environment = named_environment(plan, backend, out_root)
+                leg_dir = out_root / backend.label / str(size) / "equivalence"
+                leg_dir.mkdir(parents=True, exist_ok=True)
+                CLEANUP["plans"][id(plan)] = (backend, plan, out_root, [])
+                hfs: Optional[Hfs] = None
+                try:
+                    log(f"{backend.label} {size}/equivalence: reset")
+                    hfs, timing = named_bring_up(plan, backend, dataset, leg_dir, environment)
+                    (leg_dir / "timing.json").write_text(json.dumps(timing, indent=1, sort_keys=True), encoding="utf-8")
+                    found = {}
+                    for op, query in queries:
+                        pages, ids, complete = page_through(hfs.base, f"{hfs.base}/{query}", args.max_pages,
+                                                            timeout=args.read_timeout)
+                        results[(op, query)][leg] = {"ids": ids, "pages": pages, "complete": complete}
+                        found[query] = {"op": op, "ids": ids, "complete": complete,
+                                        "pages": [{k: page[k] for k in ("status", "entries", "error")} for page in pages]}
+                        all_complete = all_complete and complete
+                        log(f"  {op} {query}: {len(ids)} ids in {len(pages)} pages{'' if complete else ', INCOMPLETE'}")
+                    (leg_dir / "ids.json").write_text(json.dumps(found, indent=1, sort_keys=True), encoding="utf-8")
+                finally:
+                    if hfs is not None:
+                        with cleanup_shield():
+                            hfs.stop()
+                    finish_backend(backend, plan)
+            for op, query in queries:
+                row = compare_results(size, op, query, results[(op, query)])
+                rows.append(row)
+                if not row["same"]:
+                    differences.append({key: row[key] for key in EQUIVALENCE_FIELDS} | {
+                        "request": f"GET /{query}",
+                        "only_in_postgres_ids": sorted(set(results[(op, query)]["postgres"]["ids"]) - set(results[(op, query)]["cassandra"]["ids"])),
+                        "only_in_cassandra_ids": sorted(set(results[(op, query)]["cassandra"]["ids"]) - set(results[(op, query)]["postgres"]["ids"]))})
+    finally:
+        with (out_root / "equivalence.csv").open("w", encoding="utf-8", newline="") as sink:
+            writer = csv.writer(sink)
+            writer.writerow(EQUIVALENCE_FIELDS)
+            for row in rows:
+                writer.writerow([fmt(row.get(field)) for field in EQUIVALENCE_FIELDS])
+        (out_root / "equivalence-differences.json").write_text(json.dumps(differences, indent=1), encoding="utf-8")
+        log(f"wrote {out_root / 'equivalence.csv'}: {len(rows)} queries, {len(differences)} differ")
+    return 0 if all_complete else 1
+
+
 def cmd_named_summary(args: argparse.Namespace) -> int:
     out_root = args.out.resolve()
     summarize_named(out_root)
@@ -4989,6 +5096,15 @@ def add_named_parsers(commands) -> None:
     massupdate_parser.add_argument("--keep-snapshots", action="store_true")
     massupdate_parser.add_argument("--unverified-dataset", action="store_true")
     massupdate_parser.set_defaults(handler=cmd_massupdate, sizes=[10000, 100000])
+
+    equivalence_parser = commands.add_parser("equivalence", help="B1: the matrix's searches and the named _has on both "
+                                                                  "backends, every page, ids compared (untimed)")
+    add_run_arguments(equivalence_parser)
+    equivalence_parser.add_argument("--max-pages", type=int, default=100000)
+    equivalence_parser.add_argument("--read-timeout", type=float, default=300)
+    equivalence_parser.add_argument("--keep-snapshots", action="store_true")
+    equivalence_parser.add_argument("--unverified-dataset", action="store_true")
+    equivalence_parser.set_defaults(handler=cmd_equivalence)
 
     named_parser = commands.add_parser("named-summary", help="rewrite named-cases.csv and massupdate.csv from the records")
     named_parser.add_argument("out", type=Path)

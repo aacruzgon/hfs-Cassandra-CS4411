@@ -1939,6 +1939,8 @@ class NamedOpsTests(unittest.TestCase):
         self.assertEqual((massupdate.sizes, massupdate.update_vus, massupdate.page_count, massupdate.runs),
                          ([10000, 100000], 32, 100, 1))
         self.assertIs(massupdate.handler, bench.cmd_massupdate)
+        equivalence = parser.parse_args(["equivalence", "--dataset-dir", "/d", "--out", "/o", "--sizes", "10000"])
+        self.assertIs(equivalence.handler, bench.cmd_equivalence)
         run = parser.parse_args(["run", "--backend", "cassandra", "--dataset-dir", "/d", "--out", "/o"])
         self.assertEqual((run.require_hfs_sha256, run.keep_snapshots, run.round_ms), (None, False, 250))
 
@@ -2188,6 +2190,34 @@ class PageThroughTests(unittest.TestCase):
         self.assertEqual((complete, pages[-1]["error"]), (False, "a next link seen before"))
         base = self.serve({"/O?a": (200, self.bundle(["a"], "/O?b")), "/O?b": (200, self.bundle(["b"], "/O?c"))})
         self.assertFalse(bench.page_through(base, f"{base}/O?a", 2)[2])
+
+
+class EquivalenceTests(unittest.TestCase):
+    def result(self, ids, complete=True):
+        return {"ids": ids, "complete": complete, "pages": [{"status": 200, "entries": len(ids), "error": ""}]}
+
+    def test_the_matrix_searches_then_has(self):
+        with tempfile.TemporaryDirectory() as root:
+            queries = bench.equivalence_queries(named_dataset(root))
+        self.assertEqual([op for op, _ in queries], ["token", "token", "date", "uri", "has"])
+
+    def test_the_same_set_in_another_order_is_the_same(self):
+        row = bench.compare_results(10000, "token", "q", {"postgres": self.result(["a", "b"]),
+                                                          "cassandra": self.result(["b", "a"])})
+        self.assertTrue(row["same"])
+        self.assertEqual((row["count_postgres"], row["only_in_cassandra"]), (2, 0))
+
+    def test_a_difference_names_its_ids(self):
+        row = bench.compare_results(10000, "date", "q", {"postgres": self.result(["a", "b"]),
+                                                         "cassandra": self.result(["b", "c", "d"])})
+        self.assertFalse(row["same"])
+        self.assertEqual((row["only_in_postgres_sample"], row["only_in_cassandra_sample"]), ("a", "c d"))
+
+    def test_duplicates_or_an_unfinished_scan_are_not_the_same(self):
+        self.assertFalse(bench.compare_results(1, "uri", "q", {"postgres": self.result(["a"]),
+                                                               "cassandra": self.result(["a", "a"])})["same"])
+        self.assertFalse(bench.compare_results(1, "uri", "q", {"postgres": self.result(["a"]),
+                                                               "cassandra": self.result(["a"], complete=False)})["same"])
 
 
 class MassUpdateFiguresTests(unittest.TestCase):

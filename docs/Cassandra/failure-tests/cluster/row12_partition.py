@@ -358,10 +358,13 @@ def main():
             for n in ftlib.NODES:
                 after_views[n], after_local[n] = c.own_live(n, held_q,
                                                             save_to=f"{a.out}/{label}-node{n}-own-copy-after.txt")
-            late = [(ts, ip) for (ts, ip, _) in c.hint_deliveries(1, mark, include_partial=True)
-                    if ip in (c.ip(2), c.ip(3)) and ts >= t_off]
+            # A log that could not be read is no proof that nothing was delivered.
+            reached = c.hint_deliveries(1, mark, include_partial=True)
+            late = [(ts, ip) for (ts, ip, _) in reached or [] if ip in (c.ip(2), c.ip(3)) and ts >= t_off]
             r.check(f"[{label}] setup: no hint file opened after handoff went off was delivered to nodes 2 and 3 "
-                    f"(node 1's log)", not late, f"handoff off at {t_off} ms; late deliveries {late}")
+                    f"(node 1's log)", reached is not None and not late,
+                    f"handoff off at {t_off} ms; late deliveries {late}" if reached is not None
+                    else "node 1's system.log could not be read")
             if label == "read-repair-none":
                 r.check(f"[{label}] the count reads did no read repair: nodes 2 and 3 still lack the row after them "
                         f"(each node's own copy, traced)",

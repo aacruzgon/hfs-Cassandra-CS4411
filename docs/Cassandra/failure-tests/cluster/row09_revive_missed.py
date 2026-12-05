@@ -197,7 +197,7 @@ def main():
         deliveries, t_wait = {}, ftlib.now()
         while ftlib.now() - t_wait < 90:
             deliveries = {n: c.hint_deliveries(n, marks[n]) for n in (1, 2)}
-            if any(ip == c.ip(3) for (_, ip, _) in deliveries[1]):
+            if any(ip == c.ip(3) for (_, ip, _) in deliveries[1] or []):
                 break
             time.sleep(5)
         time.sleep(15)  # one more dispatch period (10 s) for anything else queued
@@ -205,10 +205,14 @@ def main():
         reached = {n: c.hint_deliveries(n, marks[n], include_partial=True) for n in (1, 2)}
         r.measure("hint_deliveries_since_node3_stopped", deliveries)
         r.check("control: the probe's hint is delivered to node 3 once it is back (node 1's log)",
-                any(ip == c.ip(3) and ts < t_off for (ts, ip, _) in deliveries[1]), f"{deliveries[1]}")
-        late = [(n, ts, ip) for n in (1, 2) for (ts, ip, _) in reached[n] if ip == c.ip(3) and ts >= t_off]
+                any(ip == c.ip(3) and ts < t_off for (ts, ip, _) in deliveries[1] or []),
+                f"{deliveries[1]}" if deliveries[1] is not None else "node 1's log could not be read")
+        # A log that could not be read is no proof that nothing was delivered.
+        unread = [n for n in (1, 2) if reached[n] is None]
+        late = [(n, ts, ip) for n in (1, 2) for (ts, ip, _) in reached[n] or [] if ip == c.ip(3) and ts >= t_off]
         r.check("no hint file opened after handoff was turned off was delivered to node 3 (nodes 1 and 2's logs)",
-                not late, f"handoff off at {t_off} ms; late deliveries {late}")
+                not unread and not late, f"handoff off at {t_off} ms; late deliveries {late}"
+                + (f"; system.log not read on node(s) {unread}" if unread else ""))
         own_probe, local_probe = own(3, ctl, probe_id, "probe")
         r.check("control: node 3's own copy holds the probe (delivered by hint; read on node 3 itself, traced)",
                 local_probe and bool(own_probe), f"{own_probe}, served by node 3 itself: {local_probe}")

@@ -529,8 +529,16 @@ class Cluster:
         return int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
 
     def log_since(self, n, mark, needle):
+        """Lines of node n's system.log after mark that hold needle; [] when
+        none does (grep's exit 1), None when the log could not be read (docker
+        exec failed, no readable file, or grep's exit 2), which a caller must
+        not take for "no line"."""
         rc, out = run(["docker", "exec", self.node(n), "sh", "-c",
-                       f"tail -n +{mark + 1} /opt/cassandra/logs/system.log | grep -F '{needle}' || true"], timeout=60)
+                       'f=/opt/cassandra/logs/system.log; [ -r "$f" ] || exit 3; '
+                       f"tail -n +{mark + 1} \"$f\" | grep -F '{needle}'; s=$?; [ \"$s\" -le 1 ] || exit \"$s\""],
+                      timeout=60)
+        if rc != 0:
+            return None
         return [ln.strip() for ln in out.splitlines() if ln.strip()]
 
     _DELIVERY = re.compile(r"hinted handoff of file [0-9a-f-]{36}-(\d+)-\d+\.hints to endpoint /([0-9.]+)")
@@ -542,9 +550,13 @@ class Cluster:
         and ", partially" at the end (HintsDispatchExecutor, 5.0.9): that is
         not a delivery, and the file is dispatched again later. With
         include_partial, those count too: for "nothing was delivered", any
-        hint that reached the target counts."""
+        hint that reached the target counts. None when node n's log could not
+        be read: unknown, never "no delivery"."""
+        lines = self.log_since(n, mark, "hinted handoff of file")
+        if lines is None:
+            return None
         found = []
-        for line in self.log_since(n, mark, "hinted handoff of file"):
+        for line in lines:
             m = self._DELIVERY.search(line)
             if m and (include_partial or not line.rstrip().endswith(", partially")):
                 found.append((int(m.group(1)), m.group(2), line[:300]))

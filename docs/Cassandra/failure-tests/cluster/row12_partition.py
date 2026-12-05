@@ -208,7 +208,7 @@ def main():
             try:
                 load.stop()
                 ftlib.stop_threads([t for t in (rt,) if t.ident is not None], timeout=60)
-            except Exception as e:  # noqa: BLE001 - see above
+            except Exception as e:  # see above: raised again on the normal path
                 if ended:
                     raise
                 r.log(f"stopping the load after the row's error: {type(e).__name__}: {e}")

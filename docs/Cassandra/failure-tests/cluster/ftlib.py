@@ -534,10 +534,9 @@ class Cluster:
         none does (grep's exit 1), None when the log could not be read (docker
         exec failed, no readable file, or grep's exit 2), which a caller must
         not take for "no line"."""
-        rc, out = run(["docker", "exec", self.node(n), "sh", "-c",
-                       'f=/opt/cassandra/logs/system.log; [ -r "$f" ] || exit 3; '
-                       f"tail -n +{mark + 1} \"$f\" | grep -F '{needle}'; s=$?; [ \"$s\" -le 1 ] || exit \"$s\""],
-                      timeout=60)
+        script = ('f=/opt/cassandra/logs/system.log; [ -r "$f" ] || exit 3; '
+                  f"tail -n +{mark + 1} \"$f\" | grep -F '{needle}'; s=$?; [ \"$s\" -le 1 ] || exit \"$s\"")
+        rc, out = run(["docker", "exec", self.node(n), "sh", "-c", script], timeout=60)
         if rc != 0:
             return None
         return [ln.strip() for ln in out.splitlines() if ln.strip()]

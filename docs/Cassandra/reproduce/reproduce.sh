@@ -36,7 +36,8 @@
 # they were not there before the run), -h.
 #
 # The databases run in Compose projects named hfs-repro-*, removed with their
-# volumes when a stage ends and on exit; Ctrl-C stops the run. Two containers
+# volumes when a stage ends and on exit; Ctrl-C stops the run. One run with a
+# Docker stage at a time (the lock /tmp/hfs-repro.lock): a second one exits 2. Two containers
 # are plain docker run ones, removed the same way: the Inferno kit's run
 # (--rm) and the three-node rows' hfs-repro-cluster-hfs. Nothing outside the
 # checkout and Docker is written: builds go to cargo's target directory,
@@ -48,7 +49,8 @@
 # three-node rows (hfs runs on the host, which has no route to the nodes).
 #
 # Exit status: 0 when every selected stage passed, 1 when one failed, 2 when
-# a prerequisite is missing or the arguments are wrong.
+# a prerequisite is missing, the arguments are wrong, or another run with a
+# Docker stage is running (one at a time on a Docker host).
 #
 # Portable to the macOS bash 3.2.
 set -uo pipefail
@@ -119,6 +121,11 @@ done
 stages=("${ordered[@]}")
 want() { local s; for s in "${stages[@]}"; do [ "$s" = "$1" ] && return 0; done; return 1; }
 
+# hfs reads every HFS_* variable, and warns about the ones it does not know;
+# the failure tests read FT_* and let the shell's values win over a row's own.
+# Start from none, so a developer's shell cannot change what is reproduced.
+# Before the ports below: FT_CQL_PORT and FT_HFS_PORT are the script's own.
+for v in $(compgen -e | grep -E '^(HFS_|FT_|RUST_LOG$|OTEL_)' || true); do unset "$v"; done
 if ! [[ $port_base =~ ^[1-9][0-9]*$ ]] || [ $((port_base + 10)) -ge 32768 ]; then
 	echo "reproduce.sh: --port-base must be a whole number with N+10 below 32768 (Linux's ephemeral range)" >&2
 	exit 2
@@ -138,10 +145,6 @@ out=$(cd "$out" && pwd)
 cache=$repo/target/reproduce/cache
 mkdir -p "$cache" "$out/logs" "$out/bin"
 
-# hfs reads every HFS_* variable, and warns about the ones it does not know;
-# the failure tests read FT_* and let the shell's values win over a row's own.
-# Start from none, so a developer's shell cannot change what is reproduced.
-for v in $(compgen -e | grep -E '^(HFS_|FT_|RUST_LOG$|OTEL_)' || true); do unset "$v"; done
 # The project's CI budget (ADR-aacruzgon-0088): at most 4 rustc processes and
 # line-tables-only debug info, unless the caller says otherwise.
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
@@ -179,31 +182,35 @@ compose_down() {
 	local IFS=:
 	for f in $files; do args+=(-f "$f"); done
 	unset IFS
-	docker compose -p "$project" "${args[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+	docker compose -p "$project" "${args[@]}" down -v --remove-orphans >/dev/null 2>&1
 }
+# A project whose teardown fails (Docker unavailable) stays in the record, so
+# the clean-up on exit tries it again.
 cleanup_all() {
-	local pid project files
+	local pid project files left=$projects_file.left
 	if [ -s "$pids_file" ]; then
 		while read -r pid; do [ -n "$pid" ] && stop_pid "$pid"; done <"$pids_file"
 		: >"$pids_file"
 	fi
 	if [ -s "$projects_file" ]; then
+		: >"$left"
 		if grep -q "^$P_CLUSTER " "$projects_file"; then
 			FT_PROJECT=$P_CLUSTER FT_OUT=$out/failure/cluster \
 				bash docs/Cassandra/failure-tests/cluster/start-hfs.sh stop >/dev/null 2>&1 || true
 			docker rm -f "$P_CLUSTER-hfs" >/dev/null 2>&1 || true
 			FT_PROJECT=$P_CLUSTER FT_SUBNET_PREFIX=$CL_SUBNET \
-				bash docs/Cassandra/failure-tests/cluster/cluster.sh down >/dev/null 2>&1 || true
+				bash docs/Cassandra/failure-tests/cluster/cluster.sh down >/dev/null 2>&1 ||
+				grep "^$P_CLUSTER " "$projects_file" | head -1 >>"$left"
 		fi
 		sort -u "$projects_file" | while read -r project files; do
 			[ "$project" = "$P_CLUSTER" ] && continue
-			compose_down "$project" "$files"
+			compose_down "$project" "$files" || { echo "$project $files" >>"$left"; continue; }
 			# The benchmark harness's snapshot volumes, labelled with its project.
 			for v in $(docker volume ls -q --filter "label=hfsbench.project=$project" 2>/dev/null); do
 				docker volume rm "$v" >/dev/null 2>&1 || true
 			done
 		done
-		: >"$projects_file"
+		mv "$left" "$projects_file"
 	fi
 }
 
@@ -231,12 +238,25 @@ remove_new_images() {
 	done
 }
 
+# One run at a time on a Docker host: the Compose projects, the containers'
+# names and the cluster's subnet are fixed, so a second run's reset (down -v)
+# or clean-up would remove the first run's databases, whatever its --out and
+# --port-base. A run with a Docker stage holds this lock (below) while it runs.
+lock=/tmp/hfs-repro.lock
+lock_held=no
+
 main_exit() {
 	local rc=$?
 	trap - EXIT INT TERM
 	cleanup_all
+	if [ -s "$projects_file" ]; then
+		say "Could not remove these Compose projects (is Docker running?); remove them with docker compose -p NAME down -v:"
+		sed 's/ .*//; s/^/  /' "$projects_file"
+		[ "$rc" -ne 0 ] || rc=1
+	fi
 	remove_new_images
 	rm -f "$pids_file" "$projects_file" "$images_before"
+	[ "$lock_held" = yes ] && rm -rf "$lock"
 	exit "$rc"
 }
 trap main_exit EXIT
@@ -289,6 +309,9 @@ check_prerequisites() {
 		[ "$4" -gt "$mem_needed" ] && mem_needed=$4
 		disk_needed=$((disk_needed + $5))
 	done
+	# --cluster runs the three-node rows whatever Docker has: they need 7,200
+	# MiB of room (stage_failure), more than the single-node tests.
+	if want failure && [ "$cluster" = yes ] && [ "$mem_needed" -lt 7200 ]; then mem_needed=7200; fi
 	# Builds share target/, so the disk the stages need does not add up.
 	[ "$disk_needed" -gt 40 ] && disk_needed=40
 
@@ -542,15 +565,24 @@ start_hfs() {
 	tail -20 "$log"
 	return 1
 }
-stop_hfs() { [ -n "$hfs_pid" ] && stop_pid "$hfs_pid"; hfs_pid=; }
+# Stops the stage's hfs and drops its pid from the record, so the clean-up on
+# exit never signals a process that was given the same pid since.
+stop_hfs() {
+	[ -n "$hfs_pid" ] || return 0
+	stop_pid "$hfs_pid"
+	grep -vx "$hfs_pid" "$pids_file" >"$pids_file.tmp"
+	mv "$pids_file.tmp" "$pids_file"
+	hfs_pid=
+}
 
 # The schema check of the required job: re-applying schema.cql is silent, the
 # keyspace holds ten tables, and system_schema matches expected-schema.txt
 # (ADR-aacruzgon-0026). Through cqlsh inside the node, so no cqlsh on the host.
 schema_check() {
-	local dir=$1 again tables
-	again=$(cass exec -T cassandra cqlsh -k helios -f /tmp/schema.cql 2>&1 | grep -v 'cqlsh was built against' || true)
-	if [ -n "$again" ]; then say "re-applying schema.cql printed: $again"; return 1; fi
+	local dir=$1 again rc=0 tables
+	again=$(cass exec -T cassandra cqlsh -k helios -f /tmp/schema.cql 2>&1) || rc=$?
+	again=$(printf '%s\n' "$again" | grep -v 'cqlsh was built against' || true)
+	if [ "$rc" -ne 0 ] || [ -n "$again" ]; then say "re-applying schema.cql exited $rc and printed: $again"; return 1; fi
 	tables=$(cass exec -T cassandra cqlsh -e \
 		"SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'helios'" 2>/dev/null |
 		awk 'NF == 1 && $1 !~ /^(table_name|-+)$/')
@@ -715,6 +747,18 @@ stage_tests() {
 		run_test "$t" exact env HFS_TEST_CASSANDRA_URL=$url \
 			cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact "$t" || ok=1
 	done
+	# The job's two report-only steps, which still fail it when a test fails:
+	# the boot-time report and the latency report (backend, then REST). Before
+	# the sweep and the audit check, so they cover these tests' writes.
+	run_test boot_time_report exact env HFS_TEST_CASSANDRA_URL=$url "HFS_TEST_BOOT_REPORT=$out/tests/boot-time" \
+		cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- \
+		--exact boot_time_report --nocapture || ok=1
+	run_test cassandra_latency_report exact env HFS_TEST_CASSANDRA_URL=$url "HFS_TEST_LATENCY_REPORT=$out/tests/latency" \
+		cargo test -p helios-persistence --features cassandra --test cassandra_tests -- \
+		--exact latency_report::cassandra_latency_report --nocapture || ok=1
+	run_test rest_latency_report exact env HFS_TEST_CASSANDRA_URL=$url "HFS_TEST_LATENCY_REPORT=$out/tests/latency" \
+		cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- \
+		--exact rest_latency_report --nocapture || ok=1
 	run_test post-suite-sweep-and-check exact env HFS_TEST_POST_SUITE_STRICT=1 HFS_TEST_POST_SUITE_URL=$url \
 		cargo test -p helios-persistence --features cassandra --lib -- \
 		--ignored --exact backends::cassandra::sweeper::post_suite::post_suite_sweep_and_check --nocapture || ok=1
@@ -862,7 +906,7 @@ fetch_k6() {
 }
 
 stage_bench_smoke() {
-	local dir=$out/bench-smoke k6 ok=0 backend project
+	local dir=$out/bench-smoke k6 ok=0 backend project rc
 	fresh_dir "$dir"
 	if ! (cd "$cache/datasets" 2>/dev/null && sha256_check "$repo/docs/Cassandra/datasets/SHA256SUMS" >/dev/null 2>&1); then
 		say "The smoke run needs the datasets: running the datasets stage first."
@@ -881,7 +925,10 @@ stage_bench_smoke() {
 			--profile 3g --ops create,read --concurrency 8 --sizes 10000 --runs 2 --duration 20 --warmup 5 --rate 50 \
 			--project "$project" --db-port "$BENCH_DB_PORT" --hfs-port "$BENCH_HFS_PORT" \
 			--hfs-bin "$out/bin/hfs-release" --build-profile release --label reproduce-smoke \
-			--k6 "$k6" --dataset-dir "$cache/datasets" --out "$dir" || ok=1
+			--k6 "$k6" --dataset-dir "$cache/datasets" --out "$dir" || {
+			# 130: bench.py was interrupted and cleaned up; stop, as for Ctrl-C.
+			rc=$?; [ "$rc" -eq 130 ] && exit 130; ok=1
+		}
 	done
 	python3 - "$dir/runs.csv" <<'PY' || ok=1
 import collections, csv, sys
@@ -910,15 +957,16 @@ database held to 4 CPUs and 5 GiB (ADR-aacruzgon-0002, 0120, 0122). Laptop
 numbers never go in the report. To run it, from this checkout:
 
   cargo build --locked --release -p helios-hfs --features cassandra,postgres
+  HFS_BIN=\$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release/hfs
   K6=\$(python3 docs/Cassandra/benchmark/bench.py fetch-k6 --dest $cache/k6 | tail -1)
   $0 --datasets        # or: python3 docs/Cassandra/datasets/generate_datasets.py --out-dir $data
-  python3 docs/Cassandra/benchmark/bench.py overnight --hours 20 --dataset-dir $data --k6 $k6 --out $o
+  python3 docs/Cassandra/benchmark/bench.py overnight --hours 20 --hfs-bin \$HFS_BIN --dataset-dir $data --k6 $k6 --out $o
 
 or the matrix's legs one by one, with the committed rates.json:
 
-  python3 docs/Cassandra/benchmark/bench.py run --backend cassandra --k6 $k6 --dataset-dir $data --out $o/matrix
-  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline on --k6 $k6 --dataset-dir $data --out $o/matrix
-  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline off --ops create,update --k6 $k6 --dataset-dir $data --out $o/matrix
+  python3 docs/Cassandra/benchmark/bench.py run --backend cassandra --hfs-bin \$HFS_BIN --k6 $k6 --dataset-dir $data --out $o/matrix
+  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline on --hfs-bin \$HFS_BIN --k6 $k6 --dataset-dir $data --out $o/matrix
+  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline off --ops create,update --hfs-bin \$HFS_BIN --k6 $k6 --dataset-dir $data --out $o/matrix
 
 The exact command of every part Step 8 ran (the three repetitions, B2, B3,
 LWT steady state and the named cases) is in the README inside the release
@@ -1008,8 +1056,30 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 say "Prerequisites: all present."
 BASH_VERSION_STR=$BASH_VERSION record_environment | sed 's/^/Environment: /'
+[ "${PIPESTATUS[0]}" -eq 0 ] || { say "could not write $out/environment.json"; exit 2; }
 say "Environment record: $out/environment.json"
 [ "$check_only" = yes ] && exit 0
+
+# The lock (see main_exit): a second run with a Docker stage stops here, before
+# it resets or removes anything. A lock whose run has ended is taken over.
+for s in "${stages[@]}"; do
+	case "$(stage_needs "$s")" in docker*) ;; *) continue ;; esac
+	if ! mkdir "$lock" 2>/dev/null; then
+		holder=$(cat "$lock/pid" 2>/dev/null) || { sleep 2; holder=$(cat "$lock/pid" 2>/dev/null); }
+		if [ -n "$holder" ] && ps -p "$holder" >/dev/null 2>&1; then
+			say "Another reproduce.sh run (pid $holder, output $(cat "$lock/out" 2>/dev/null)) is using Docker."
+			say "Its databases have the same names as this run's; run again when it has finished."
+			remove_images=no
+			exit 2
+		fi
+		rm -rf "$lock"
+		mkdir "$lock" 2>/dev/null || { say "Could not take the lock $lock; is another run starting?"; remove_images=no; exit 2; }
+	fi
+	echo $$ >"$lock/pid"
+	echo "$out" >"$lock/out"
+	lock_held=yes
+	break
+done
 
 results=()
 overall=0
@@ -1028,7 +1098,8 @@ for stage in "${stages[@]}"; do
 		trap 'exit 130' INT TERM
 		"$fn"
 	) 2>&1 | tee "$out/logs/$stage.log"
-	rc=${PIPESTATUS[0]}
+	pst=("${PIPESTATUS[@]}")
+	rc=${pst[0]}
 	# 130: interrupted; 141: the subshell wrote to a tee that Ctrl-C had
 	# killed. Either way the run stops here, and main_exit cleans up.
 	if [ "$rc" -eq 130 ] || [ "$rc" -eq 141 ]; then
@@ -1036,8 +1107,13 @@ for stage in "${stages[@]}"; do
 		echo "Interrupted during $stage: stopping hfs and removing the hfs-repro-* containers"
 		exit 130
 	fi
+	# The stage's log is part of its record: a log tee could not write fails it.
+	if [ "${pst[1]}" -ne 0 ]; then
+		say "could not write $out/logs/$stage.log (tee exited ${pst[1]})"
+		rc=1
+	fi
 	secs=$(($(now) - t0))
-	case "$stage" in bench-full) status=PRINTED ;; *) if [ "$rc" -eq 0 ]; then status=PASS; else status=FAIL; overall=1; fi ;; esac
+	case "$stage" in bench-full) if [ "$rc" -eq 0 ]; then status=PRINTED; else status=FAIL; overall=1; fi ;; *) if [ "$rc" -eq 0 ]; then status=PASS; else status=FAIL; overall=1; fi ;; esac
 	results+=("$stage|$status|$secs")
 	say "STAGE $stage: $status in $((secs / 60)) min $((secs % 60)) s"
 done
@@ -1056,8 +1132,8 @@ say "SUMMARY ($out/summary.md)"
 		details=$(sed 's/|/\\|/g' "$out/logs/$s.notes" 2>/dev/null | paste -sd ';' - | sed 's/;/; /g')
 		echo "| $s | $st | $((secs / 60)) min $((secs % 60)) s | $details |"
 	done
-} >"$out/summary.md"
-python3 - "$out/summary.json" "${results[@]}" <<'PY'
+} >"$out/summary.md" || { say "could not write $out/summary.md"; overall=1; }
+python3 - "$out/summary.json" "${results[@]}" <<'PY' || { say "could not write $out/summary.json"; overall=1; }
 import json, sys
 json.dump([dict(zip(("stage", "result", "seconds"), (s, r, int(t)))) for s, r, t in (x.split("|") for x in sys.argv[2:])],
           open(sys.argv[1], "w"), indent=2)

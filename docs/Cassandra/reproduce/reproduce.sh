@@ -566,7 +566,11 @@ stage_inferno() {
 	mkdir -p "$dir"
 	cargo_build_hfs_release || { note "build failed"; return 1; }
 	say "Building the kit's image (Ruby 3.3.6 and inferno_core 1.4.4, pinned)"
-	(cd utils/inferno-test-kit && docker compose build inferno) || { note "the kit's image did not build"; return 1; }
+	# The image docker-compose.yml's inferno service builds (context ./, tag
+	# hfs-inferno-kit:local), with plain docker build: `docker compose build`
+	# needs buildx 0.17 or later, which an older Docker Engine (26.1 on
+	# Debian 13) lacks. utils/inferno-test-kit/run.sh then finds the image.
+	docker build -t hfs-inferno-kit:local utils/inferno-test-kit || { note "the kit's image did not build"; return 1; }
 	for backend in cassandra postgres; do
 		say "Inferno kit on $backend"
 		if [ "$backend" = cassandra ]; then cassandra_fresh; else postgres_fresh; fi || {
@@ -778,9 +782,9 @@ PY
 stage_bench_full() {
 	local k6=\$K6 data=$cache/datasets o=\$HOME/hfs-bench/report
 	cat <<EOF
-The full Step 8 benchmark is not run by this script: it takes about 17 hours
-on one machine (docs/Cassandra/benchmark/README.md, "Running the full
-matrix"), plus B2, B3 and the named cases. Step 8 ran it on one Linux machine
+The full Step 8 benchmark is not run by this script: the harness README estimates about
+17 hours on one machine (docs/Cassandra/benchmark/README.md, "Running the
+full matrix"), plus B2, B3 and the named cases. Step 8 ran it on one Linux machine
 (AMD Ryzen 7 5800X, 62.7 GiB, Debian 13) with nothing else in Docker, each
 database held to 4 CPUs and 5 GiB (ADR-aacruzgon-0002, 0120, 0122). Laptop
 numbers never go in the report. To run it, from this checkout:

@@ -40,12 +40,13 @@
     - The harness's `host_busy` flag under-reads foreign CPU by up to about 48 % of one CPU on high-rate cells. A `False` busy flag from repetition 1 rests on that flag alone; the report says so where it cites quietness.
     - `README.md`'s "Saturated runs" and "Not in this harness" now name this entry.
     - When the precise counter comes, `host_foreign_cpu_*` changes meaning again. `harness_commit` tells the runs apart, as for the 2026-11-28 change.
+    - **Known issues, filed:** #199, the precise busy-host counter (decision 3); #200, two notes of the re-audit (`pr76-reaudit-final`) left as they ran: a bare `--hfs-bin` name hashes a same-named file in the working directory while the binary on `PATH` runs (F2), and `data/`'s contents are not in the snapshot key (F4).
     - Row 0.6 is ticked.
 - **AI involvement:**
     - **Tools:** Claude Code (Opus 5.5).
         - The orchestrating session.
         - `w0-bench-study` and `w0-harness`, which built the harness.
-        - The audit and fix workers on #76: `pr76-review`, `pr76-delta` to `pr76-delta3`, `bench-checkpoint-prep`, `pr76-harness-audit`, `validate-76-findings`, `pr76-fixes-reaudit` and `pr76-reaudit-final`.
+        - The audit and fix workers on #76: `pr76-review`, `pr76-delta` to `pr76-delta3`, `bench-checkpoint-prep`, `pr76-harness-audit`, `validate-76-findings`, `pr76-fixes-reaudit`, `pr76-reaudit-final` and `audit-76-final` (with its re-audit).
         - `busy-check-research`, which compared the formulas and wrote the recorder.
         - `bench-night-06` and `bench-reps23`, which ran the repetitions, B2, B3 and the named cases.
         - `pr76-final`, which made the docs fix and drafted this entry.
@@ -55,9 +56,10 @@
         - keeping the busy formula and correcting the docs (the re-audit's option (a));
         - the cgroup counter as the later fix;
         - the recorder beside repetitions 2–3.
-    - **The session's own choices, accepted:**
+    - **The session's own choices:**
         - **2026-11-28:** count irq and softirq again (F-IRQ, option (a)), chosen by the session and noted for Alan; the formula with them is the one Alan kept as it ran (decision 2).
         - **2026-12-05, 10:41:** B3's method, `run --backend cassandra --mode closed` with the calibration's cells and duration, since `calibrate` measures PostgreSQL only: a worker's alternative, approved by the session after Alan's go for B3.
+        - **2026-12-06:** the fixes for `audit-76-final`'s F3, F4 and F7 to F11: the README's lines on the maxVUs factor, the drop ranges, the machine (README:128) and the checkpoint label; the credit for "5 to 48 %"; the k6 citation; moving the two choices above out of Alan's list; row 0.6's audits. Also the wording of decision 6, which Alan then confirmed.
     - **What the human changed** (Alan's recorded decisions):
         - **2026-11-09, accepted all ten W0 recommendations.** For the benchmark:
             - an own k6 driver and an own Synthea v4.0.0 run, rather than upstream's harness;
@@ -73,10 +75,11 @@
         - **2026-12-05:** "fix the docs only" for F1: the busy-host formula and threshold unchanged, and the cgroup counter after Step 8. This replaces the 2026-12-04 plan to change the formula in #76.
         - **2026-12-05, late:** fix #76's stale README lines, docs only (`92a28a3df`), and approve this entry as drafted.
         - **2026-12-06, on the independent final audit (`audit-76-final`):**
-            - confirmed decisions 3 and 5 as written; the precise counter is filed as issue #199;
-            - keep this entry's number and mark 0076, which ADR-aacruzgon-0077 reserved for #76, as not used;
-            - commit Step 8's 36 rates in `rates.json`;
-            - record the machine as a deviation (decision 6), and fix the README's lines on the maxVUs factor, the drop ranges, the machine and the checkpoint label.
+            - F1: keep this entry's number and mark 0076, which ADR-aacruzgon-0077 reserved for #76, as not used;
+            - F2: commit Step 8's 36 rates in `rates.json`;
+            - F5: confirmed decisions 3 and 5 as written, and file the precise counter as an issue (#199);
+            - F6: record the acruzdebian deviation from ADR-aacruzgon-0002 in this entry (decision 6).
+        - **2026-12-06, on that audit's re-audit of #76:** confirmed decision 6 as written, with no reason recorded; add a clause to roadmap section 1 (Step 8 ran on acruzdebian, this entry); file one issue for the re-audit's F2 and F4 (#200).
     - **Verified:**
         - the measured error, from the re-audit's and the research's evidence (`busy-*.txt`, `p3-*.txt`);
         - the recorder figures, recomputed from the `per-run-*.csv` files;
@@ -86,7 +89,7 @@
         - `git diff origin/main...HEAD --stat` lists only the harness's five files and this entry's three.
         - after `audit-76-final`'s fixes: `load_rates` reads 36 rates from `rates.json`, and `pick_rate` gives each of the 252 matrix runs its recorded `target_rate`; `bench.py` with docstrings removed is still identical to `69cb6b312`'s, and the tests pass on both Pythons.
 - **Links:**
-    - **PR:** #76; #196 (the named cases). **Issue:** #199 (the precise counter).
+    - **PR:** #76; #196 (the named cases). **Issues:** #199 (the precise counter), #200 (`--hfs-bin` and the snapshot key).
     - **Commits:** `5877ed4e5` (F1 docs), `2996c26df` and `92a28a3df` (README facts).
     - **Files:** `docs/Cassandra/benchmark/README.md`, `bench.py` (`host_busy_ticks`, `HostWatch`, `QUIET_FOREIGN_CPU_PCT`).
     - **Docs:** roadmap section 1, row 0.6 and Step 8; ADR-aacruzgon-0001, 0002, 0005, 0077.

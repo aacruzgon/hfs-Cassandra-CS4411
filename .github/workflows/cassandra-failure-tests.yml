@@ -1,0 +1,186 @@
+name: Cassandra failure tests, single node (report only)
+
+# Roadmap row 8.1: the failure tests of development-roadmap.md section 6 on
+# the single node, as scripts with expected outputs (section 11), and the
+# failure-test log Step 8's exit criterion asks for. It runs
+# docs/Cassandra/failure-tests/single/run.py on a fresh node: the in-process
+# crash tests (crash_tests.rs, again; the required job runs them too), then
+# row 4 (32 clients with and without If-Match through hfs), row 13 (nodetool
+# drain, stop, start), the random-point kill -9 of hfs (rows 1, 2, 5 and 6,
+# RV17), row 14 (kill -9 of the node under write load) in two variants, and
+# row 15 (update load on one type, then count and a date scan) in two.
+# docs/Cassandra/failure-tests/README.md maps all 15 rows, and its "Rows 14
+# and 15" gives the decisions on #193: row14 runs the job's node with
+# commitlog_sync: batch and must pass, row14periodic records the shipped
+# periodic mode's losses without failing; row15 must succeed at 100
+# updates/s, and row15limit must find a clean 503 past the tombstone limit.
+#
+# Report only: it is not a required check and its name is none of theirs,
+# so it blocks no merge. Like the paging job, it goes red when a row fails,
+# so a regression shows (Alan's decision, 2026-12-04), but nothing waits on
+# it. It is green while the backend behaves as measured
+# on #193. Nightly, by dispatch, and on a pull request that changes the
+# scripts or this file. Row 14 kills, restarts and reconfigures the job's own
+# node and row 13 restarts it, which is why the job has its own node and does
+# not run inside the required job.
+#
+# Self-hosted with the fork guard (ADR-aacruzgon-0018), actions pinned to a
+# full SHA (ADR-aacruzgon-0022). Light (ADR-aacruzgon-0023, 0080): it builds
+# what the required single-node job builds (hfs with only the cassandra
+# backend, and the persistence --lib tests), before the node starts, so the
+# build's peak and the 3 GiB container never overlap. Its node and hfs take
+# their Compose project and host ports from the runner instance's slot
+# (ADR-aacruzgon-0086): hfs-cassandra-failure, 29342 for the node and 29343
+# for hfs, plus 10 x HFS_CI_SLOT (docker/cassandra/README.md, "CI host ports").
+
+on:
+  schedule:
+    # 08:17 UTC, before the three-node job (10:37) and clear of the hour.
+    - cron: "17 8 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    # Not a required workflow, so a paths filter is allowed here
+    # (CLAUDE.md, "Commits and CI").
+    paths:
+      - docs/Cassandra/failure-tests/single/**
+      - .github/workflows/cassandra-failure-tests.yml
+
+permissions:
+  contents: read
+
+# One run per ref at a time. A newer push to a pull request supersedes the
+# run in flight; a nightly or dispatched run is never cancelled, so a
+# dispatch on main waits for the nightly run instead of ending it.
+concurrency:
+  group: cassandra-failure-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+  # The PC's CI budget (ADR-aacruzgon-0088), as in fmt-clippy-cassandra.yml.
+  CARGO_BUILD_JOBS: 4
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  single-node:
+    name: Cassandra failure tests (single node, report only)
+    # Fork guard (ADR-aacruzgon-0018).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, hfs-cassandra-light]
+    # A cold build takes up to about 20 minutes; the tests about 25 (24 on
+    # acruzdebian, 2026-12-04).
+    timeout-minutes: 90
+    env:
+      CASSANDRA_BASE_PORT: 29342
+      COMPOSE_PROJECT_BASE: hfs-cassandra-failure
+      CARGO_INCREMENTAL: 0
+    steps:
+      # The same slot step as the required job (ADR-aacruzgon-0086), with
+      # hfs's port one above the node's in every slot.
+      - name: Pick this runner's Compose project and host ports
+        run: |
+          slot=${HFS_CI_SLOT:-0}
+          if ! [[ $slot =~ ^[0-9]$ ]]; then
+            echo "::error title=HFS_CI_SLOT::must be one digit (0 to 9) or unset, got $(printf %q "$slot")"
+            exit 1
+          fi
+          project=$COMPOSE_PROJECT_BASE port=$CASSANDRA_BASE_PORT
+          if ! [[ $port =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error title=HFS_CI_SLOT::base port must be a positive whole number with no leading zero, got $(printf %q "$port")"
+            exit 1
+          fi
+          if [ "$slot" != 0 ]; then project=$project-s$slot port=$((port + 10 * slot)); fi
+          if [ "$((port + 1))" -ge 32768 ]; then
+            echo "::error title=HFS_CI_SLOT::host port $((port + 1)) is inside Linux's ephemeral range (32768-60999)"
+            exit 1
+          fi
+          {
+            echo "COMPOSE_PROJECT=$project"
+            echo "CASSANDRA_HOST_PORT=$port"
+            echo "HFS_HOST_PORT=$((port + 1))"
+            echo "CASSANDRA_CONTAINER=$project-cassandra-1"
+          } >> "$GITHUB_ENV"
+          echo "Runner ${RUNNER_NAME:-?}, slot $slot: Compose project $project, node 127.0.0.1:$port, hfs 127.0.0.1:$((port + 1))"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-09
+        with:
+          toolchain: stable
+
+      # A persistent target directory of its own, reset when the toolchain,
+      # Cargo.lock or the debug setting changes, or when it passes its cap
+      # (the required job's rule, without its background delete).
+      - name: Reset the target dir if it is stale or over its cap
+        env:
+          TARGET_DIR: ${{ runner.workspace }}/target/cassandra-failure-tests
+          CAP_GB: 15
+        run: |
+          stamp="$(rustc -V) $(sha256sum Cargo.lock | cut -c1-16) debug=${CARGO_PROFILE_DEV_DEBUG:-default}"
+          size_gb=$(timeout 60 du -s --block-size=1G "$TARGET_DIR" 2>/dev/null | cut -f1 || true)
+          if [ "$(cat "$TARGET_DIR/.stamp" 2>/dev/null || true)" != "$stamp" ] || [ "${size_gb:-0}" -gt "$CAP_GB" ]; then
+            echo "Resetting $TARGET_DIR (size ${size_gb:-unknown} GB, cap $CAP_GB GB)"
+            rm -rf "$TARGET_DIR"
+          fi
+          mkdir -p "$TARGET_DIR" && echo "$stamp" > "$TARGET_DIR/.stamp"
+          echo "CARGO_TARGET_DIR=$TARGET_DIR" >> "$GITHUB_ENV"
+
+      - name: Build hfs (R4, cassandra) and the persistence --lib tests
+        run: |
+          nice -n 10 cargo build -p helios-hfs --no-default-features --features R4,cassandra --bin hfs
+          nice -n 10 cargo test -p helios-persistence --features cassandra --lib --no-run
+
+      # A run killed mid-job skips its cleanup.
+      - name: Remove leftovers of an earlier run
+        run: docker compose -p "${COMPOSE_PROJECT:?}" -f docker/cassandra/docker-compose.yml down -v --remove-orphans
+
+      # run.py --fresh-node starts the node (down -v, up --wait) and applies
+      # keyspace-single-node.cql and schema.cql through docker exec cqlsh.
+      - name: Run the single-node failure tests
+        id: run
+        timeout-minutes: 60
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/failure-tests"
+          mkdir -p "$out"
+          echo "FT_OUT_DIR=$out" >> "$GITHUB_ENV"
+          FT_CONTAINER="${CASSANDRA_CONTAINER:?}" FT_CQL="127.0.0.1:$CASSANDRA_HOST_PORT" \
+          FT_HFS_BIN="$CARGO_TARGET_DIR/debug/hfs" FT_HFS_PORT="$HFS_HOST_PORT" FT_OUT="$out" \
+          FT_RUN_ID="ci${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            python3 docs/Cassandra/failure-tests/single/run.py --fresh-node \
+              --compose-project "${COMPOSE_PROJECT:?}" --cql-port "$CASSANDRA_HOST_PORT" \
+              --crash-tests --log "$out/failure-test-log.md" 2>&1 | tee "$out/console.log"
+
+      # The report steps never fail the job (ADR-aacruzgon-0045): only the
+      # test step above decides it.
+      - name: Write the failure-test log to the summary
+        if: ${{ always() && steps.run.outcome != 'skipped' }}
+        continue-on-error: true
+        run: |
+          log="${FT_OUT_DIR:?}/failure-test-log.md"
+          if [ -f "$log" ]; then cat "$log" >> "$GITHUB_STEP_SUMMARY"; else echo "No failure-test log was written." >> "$GITHUB_STEP_SUMMARY"; fi
+          exit 0
+
+      - name: Upload the failure-test log and outputs
+        if: ${{ always() && steps.run.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failure-tests-single-node
+          path: ${{ env.FT_OUT_DIR }}
+          if-no-files-found: warn
+
+      - name: Cassandra logs
+        if: ${{ always() }}
+        continue-on-error: true
+        run: docker compose -p "${COMPOSE_PROJECT:?}" -f docker/cassandra/docker-compose.yml logs --tail 200
+
+      - name: Stop Cassandra and remove the job's volume
+        if: ${{ always() }}
+        run: docker compose -p "${COMPOSE_PROJECT:?}" -f docker/cassandra/docker-compose.yml down -v --remove-orphans

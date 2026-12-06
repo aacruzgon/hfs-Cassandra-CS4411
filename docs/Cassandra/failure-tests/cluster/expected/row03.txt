@@ -1,0 +1,16 @@
+# Expected output of row03_batch_coordinator_kill.py: one line per check, in the order the script runs them.
+# PASS: the check must pass. INFO: a measurement that must be present and
+# fails nothing (its value is in the row's result.md). make_log.py compares.
+PASS the CQL batch stream ran: it exited 0, finished, and sent batches before the kill
+INFO the kill hit batches in flight on the coordinator (sent before it, answered after it or never)
+PASS every batch has both rows or neither, at ALL, before any repair
+PASS every acknowledged batch has both rows at ALL
+INFO a surviving node replayed a batch from its batchlog
+PASS no search returned a resource whose identifier is not the value searched for
+PASS nodetool repair on the restarted node
+PASS each resource's version through REST equals resources at ALL
+PASS no acknowledged update lost (current version >= last 200)
+PASS no intent row left for the tenant (sweeper finished)
+PASS search by each live resource's current identifier returns exactly it
+PASS search by an old or deleted identifier returns nothing
+PASS count equals the live resources, five reads

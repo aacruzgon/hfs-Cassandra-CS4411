@@ -104,7 +104,8 @@ FORBIDDEN_PORTS = {59042, 55432}
 CALIBRATION_FRACTION = 0.8
 
 # Above this share of the schedule dropped, a run's latency is reported as saturated.
-# Healthy runs dropped 0.1 to 0.9% (start-up); one that couldn't hold its rate dropped 6 to 56%.
+# On the laptop (2026-11-09), healthy runs dropped 0.1 to 0.9% (start-up) and runs that couldn't
+# hold their rate 6 to 56%; in Step 8's matrix, 0 to 0.89% and 1.05 to 74.5%.
 # At 1%, at most a fifth of the 5% tail behind p95 can be missing.
 SATURATED_DROP_PCT = 1.0
 
@@ -830,9 +831,14 @@ def host_busy_ticks(text: str) -> Optional[int]:
     then include its share, and leaving irq and softirq out of the host's would
     make foreign CPU read low by that share, which grows with the harness's own
     request rate: a 216 % load read busy at 200/s and quiet at 1200/s
-    (pr76-fixes-reaudit, F-IRQ). Counted, the reading can only over-read, by the
-    irq no process is charged with, which stays far under the 200 % threshold.
-    Steal is another guest's time, not this host's load: left out, and recorded
+    (pr76-fixes-reaudit, F-IRQ). Counted, it still reads foreign CPU low on
+    acruzdebian, by 5 to 48 % of one CPU, more as the harness's own request rate
+    rises and most on Cassandra (busy-check-research, Part 3; PR #76's
+    re-audit, F1, measured 5 to 44 %): these columns are
+    sampled per tick, while the harness's own utime + stime is scaled to its
+    precise run time (cputime_adjust), so the difference is not zero-mean. The
+    precise alternative, the sum of usage_usec over the top-level cgroup v2
+    groups, is future work. Steal is another guest's time, not this host's load: left out, and recorded
     apart with irq and softirq (host_kernel_ticks). Idle and iowait are idle.
     """
     values = cpu_line(text)
@@ -3656,8 +3662,10 @@ def interleaved_schedule(part: dict) -> List[Tuple[int, str, int, dict]]:
     """(size, op, concurrency, leg) in the order an interleaved part runs them.
 
     The legs of one cell run back to back. Their order turns by one place each
-    repetition, so each leg goes first, second and third once in three runs and
-    no leg always meets the host straight after the same other one.
+    repetition, so in three runs each leg of a three-leg cell (create, update)
+    goes first, second and third once, and no leg always meets the host straight
+    after the same other one; a two-leg cell (read, the searches) has the same
+    leg first in runs 1 and 3.
     """
     number = part["run"]
     schedule = []

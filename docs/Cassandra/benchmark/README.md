@@ -7,7 +7,7 @@ The harness of roadmap row 0.6 (`docs/Cassandra/development-roadmap.md`): open-l
 | `bench.py` | The driver: fetches k6, resets the database, loads the dataset, warms up, measures, records the environment, writes the CSVs. Python 3.9 or later, standard library only. |
 | `load.js` | The k6 script: one operation at a time, open-loop or closed-loop. |
 | `rates.json` | The calibrated arrival rates, one per dataset size, operation and concurrency. **Committed.** Holds Step 8's rates, from the calibration `overnight` ran on the benchmark machine on 2026-12-04 (UTC); `bench.py calibrate` rewrites it. |
-| `test_bench.py` | Tests for the analysis (no Docker or server): `python3 -I docs/Cassandra/benchmark/test_bench.py`, from any directory. |
+| `test_bench.py` | Tests for the analysis (no Docker or server): `python3 -I docs/Cassandra/benchmark/test_bench.py` from the checkout root, or the script's absolute path from any other directory. |
 
 ## What a run does
 
@@ -114,6 +114,8 @@ summary.csv                     one row per cell, over its runs
 **Run status.** `ok` is a measured run. `not_implemented` (501) and `refused` (other 4xx) mean the server declined the search, so no load ran. `no_success` means no request got a 2xx, `failed` means the run could not finish (the reason is in `run.json`), and `host_slept` means the host slept during the measurement (more than 2 s between the wall clock and the monotonic clock, `host_slept_s` in `run.json` and `runs.csv`, `host_slept_runs` in `summary.csv`): its bins hold a gap, so it is not a measurement, and `--resume` measures it again. All three make the command exit 1.
 
 **Saturated runs.** A dropped iteration never got a virtual user, so its latency is in no percentile, and the more a backend sheds the better what is left looks. A run that dropped more than 1% of its schedule (`drop_pct`, of `offered` = completed + dropped) is marked `latency_reading saturated` in `runs.csv` and `summary.csv`, and counted in `morning-summary.md`. Read its percentiles as what the requests that got a VU saw, never as the backend's latency at that rate. In Step 8's matrix (252 runs), the 103 runs not marked saturated dropped 0 to 0.89%, and the 149 saturated ones 1.05 to 74.5%. At 120 s, PostgreSQL at 80% of its own closed-loop capacity dropped more than 1% in most cells, so a `saturated` run may not mean the backend fell behind. Step 8 kept `maxVUs = concurrency` and ran the 49 cells whose mean drop over its three repetitions was above 1% once more at `--max-vus-factor 4` (B2, ADR-aacruzgon-0120): the drop was lower in all 49, and 35 were at or below 1%.
+
+**Requests cut off at the end.** A request still in flight 10 s after the window closes is cancelled by k6 (`gracefulStop` in `load.js`) and is in neither `requests.csv.gz` nor `offered`; k6 logs nothing for it (#203). In Step 8 the slowest request of any run took 1.6 s.
 
 **Percentiles.** `p50_ms`, `p95_ms` and `p99_ms` cover every response, and `p50_ok_ms`, `p95_ok_ms` and `p99_ok_ms` only the 2xx ones, so a fast 503 or 409 can't pull the figure down.
 

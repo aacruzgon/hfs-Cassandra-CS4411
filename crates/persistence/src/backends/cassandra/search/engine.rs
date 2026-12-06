@@ -715,7 +715,10 @@ mod node_tests {
             .expect("plan search");
         let ran = backend.repair_stats().since(&before);
         assert_eq!(ids(std::slice::from_ref(&page)), std::slice::from_ref(&id));
-        assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 1, 0), "{ran:?}");
+        assert_eq!((ran.queued, ran.repaired, ran.failed), (1, 0, 1), "{ran:?}");
+        // A cut repair is polled once before it is dropped (`drive_within`),
+        // and `send_repair` awaits two reads before its delete, so one poll
+        // can't reach the delete.
         assert_eq!(stale_type_rows(&backend, &tenant).await, 1, "cut: left");
 
         let before = backend.repair_stats();
@@ -731,7 +734,7 @@ mod node_tests {
             .expect("plan search");
         let ran = backend.repair_stats().since(&before);
         assert_eq!(ids(std::slice::from_ref(&page)), [id]);
-        assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 0, 1), "{ran:?}");
+        assert_eq!((ran.queued, ran.repaired, ran.failed), (1, 1, 0), "{ran:?}");
         assert_eq!(stale_type_rows(&backend, &tenant).await, 0, "deleted");
     }
 

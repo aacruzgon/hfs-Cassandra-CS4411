@@ -822,9 +822,13 @@ def host_busy_ticks(text: str) -> Optional[int]:
     then include its share, and leaving irq and softirq out of the host's would
     make foreign CPU read low by that share, which grows with the harness's own
     request rate: a 216 % load read busy at 200/s and quiet at 1200/s
-    (pr76-fixes-reaudit, F-IRQ). Counted, the reading can only over-read, by the
-    irq no process is charged with, which stays far under the 200 % threshold.
-    Steal is another guest's time, not this host's load: left out, and recorded
+    (pr76-fixes-reaudit, F-IRQ). Counted, it still reads foreign CPU low on
+    acruzdebian, by 5 to 48 % of one CPU, more as the harness's own request rate
+    rises and most on Cassandra (PR #76's re-audit, F1): these columns are
+    sampled per tick, while the harness's own utime + stime is scaled to its
+    precise run time (cputime_adjust), so the difference is not zero-mean. The
+    precise alternative, the sum of usage_usec over the top-level cgroup v2
+    groups, is future work. Steal is another guest's time, not this host's load: left out, and recorded
     apart with irq and softirq (host_kernel_ticks). Idle and iowait are idle.
     """
     values = cpu_line(text)

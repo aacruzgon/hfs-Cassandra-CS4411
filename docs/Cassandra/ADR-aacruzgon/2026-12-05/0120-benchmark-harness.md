@@ -1,0 +1,79 @@
+# ADR-aacruzgon-0120: Row 0.6's benchmark harness as merged (PR #76), and its busy-host reading corrected in the docs only
+
+- **Date:** 2026-12-05
+- **Status:** accepted
+- **Context:**
+    - Roadmap row 0.6: "Benchmark harness: open-loop load, warm-up, three runs, CSV output, 409 separated from 5xx; LWT throughput measured at steady state and peak container memory logged on long runs (ADR-aacruzgon-0001, 0002)". Step 8's benchmark bullet adds: "warm-up then three runs … Before each run: load, `nodetool flush`, wait for pending compactions to reach zero, JIT warm-up. Reset data between runs."
+    - PR #76 (`cassandra/w0-bench-harness`) is that harness, `docs/Cassandra/benchmark/` (`bench.py`, `load.js`, `rates.json`, `test_bench.py`, `README.md`). Every Step 8 number of 2026-12-03 to 05 was measured with it at `69cb6b312`; the named cases ran with #196 at `57c316ec3`, stacked on it. The README cited "the ADR for this row" twice, and no log had one (re-audit `pr76-reaudit-final`, F3). `CLAUDE.md` ("Decision records") requires an entry for a benchmark-method choice.
+    - **The busy-host reading.** Before and during each run the harness takes foreign CPU as `/proc/stat`'s user + nice + system + irq + softirq, less the harness's own processes' `utime + stime`. It calls the host busy above 200 % of one CPU (`QUIET_FOREIGN_CPU_PCT`), or when a `Runner.Worker` runs.
+        - **What the docs said.** The README and `host_busy_ticks`' docstring said that, with irq and softirq counted, "the reading can only over-read".
+        - **What was measured** on acruzdebian: by the re-audit (F1, L2, 2026-12-04) and by `busy-check-research` (Part 3), the reading under-reads. It reads foreign CPU 5 to 48 % of one CPU low against a precise cgroup v2 count, more as the harness's own request rate rises, and most on Cassandra. A 215 % load read quiet in 5 of 10 readings of a Cassandra read cell at 23,317/s; the run was still flagged busy by its other readings.
+        - **The cause, as far as shown:** `/proc/stat` is sampled per tick, while `/proc/<pid>/stat`'s `utime + stime` is scaled to the task's precise run time (`kernel/sched/cputime.c`, `cputime_adjust`). The difference is therefore not zero-mean.
+- **Decision:**
+    1. **The harness is merged as it ran.**
+        - **Load:** k6 2.3.0 (pinned by SHA-256), `constant-arrival-rate`, open loop. "Concurrency N" is `maxVUs = N` (`--max-vus-factor 1`). Dropped iterations are counted, and a run that drops more than 1 % of its schedule is marked `latency_reading saturated`.
+        - **Rates:** 80 % of PostgreSQL `on`'s closed-loop capacity per cell (`calibrate`, 60 s per cell), the same rate on every leg.
+        - **Per run:** a reset by snapshot of the loaded and settled database (Cassandra `nodetool flush` and pending tasks 0; PostgreSQL `CHECKPOINT` and `VACUUM (ANALYZE)`); `hfs` started fresh; 60 s warm-up; pending compactions waited out; 120 s measured. Three runs.
+        - **Order:** `overnight` interleaves the legs of each cell (PostgreSQL `on`, Cassandra, and PostgreSQL `off` for writes) and rotates them by one place per repetition.
+        - **Identity:** the dataset's SHA-256 is checked against `SHA256SUMS`. The snapshot is keyed on the `hfs` commit, the binary's SHA-256, a settings hash and the schema checksum. `--resume` refuses a run recorded with another duration, warm-up, rate, mode, profile, max VUs, `hfs` commit or binary.
+        - **Output:** a CSV row per request; `runs.csv` and `summary.csv` with every status class apart (`s409`, `s412`, `s5xx_other`…); the window's database counters; and an environment record per leg.
+        - **The LWT steady state** is a separate closed-loop case: create, 10,000, c32, three 600 s runs on one data set (`--no-reset`).
+        - **Peak container memory** is sampled every 2 s (`mem_peak_used_mib`, `mem_peak_anon_mib`, `oom_killed`).
+    2. **The busy-host formula and its 200 % threshold stay exactly as they ran** (Alan, 2026-12-05). Only the docs are corrected (re-audit F1): `README.md`'s host-load note and `host_busy_ticks`' docstring now state the measured under-read and its cause, and name the precise counter as future work (`5877ed4e5`). `ast.dump` of `bench.py` with docstrings removed is identical to `69cb6b312`'s.
+    3. **The precise counter comes after Step 8** (Alan, 2026-12-05): foreign CPU from the sum of `usage_usec` over the top-level cgroup v2 groups, less the harness's own, with the tick figure recorded beside it for one cycle (`busy-check-research`, Deliverable 1).
+    4. **For Step 8, the gap was covered from outside.** From repetition 2 on, and for B2, B3 and the named cases, a passive cgroup v2 recorder ran beside every run. Over 313 runs, its per-run median foreign CPU was 3.1 to 4.5 % of one CPU, and it found no run at or above 200 %. Repetition 1 ran without it.
+    5. **maxVUs.** The matrix ran at `maxVUs = concurrency`. The 49 cells whose mean drop over the three repetitions was above 1 % were run once more at 4× (B2): the drop was lower in all 49, and 35 were at or below 1 %. The other 14 are at or past the server's capacity, which B3 (Cassandra's closed-loop capacity per cell) and the calibration (PostgreSQL's) measure. `--max-vus-factor` stays 1 by default; this entry does not change it.
+- **Alternatives considered:**
+    - **Upstream's `fhir-benchmark.yml` harness and corpus:** lost. `w0-bench-study` recommended an own k6 driver and an own Synthea v4.0.0 run, and Alan accepted it on 2026-11-09. Upstream's workflow stays in `.github/disabled-workflows/`, and its published numbers are not compared (`README.md`, "Not in this harness").
+    - **A closed loop for the matrix:** lost. It understates p95 (coordinated omission: k6 `open-vs-closed.md`). The closed loop is kept only for calibration, B3 and the LWT steady state.
+    - **Reload through `hfs` before every run (`--reset reload`):** kept as an option, not the default. The matrix would take about 27 h instead of about 17, and `snapshot-check` shows that a restore equals a reload (row counts and checksums of every table).
+    - **Fix the busy-host formula before Step 8, or between repetitions:** lost. Repetitions 2–3 had to run the same code as repetition 1, and the busy flag changes timing (`wait_for_quiet_host` waits up to `--host-wait-cap`).
+    - **The precise cgroup formula now, in #76:** deferred (decision 3). It would change the harness commit that every Step 8 number cites.
+    - **`/proc/schedstat` run time, or wall time less idle:** lost. Both over-read, with quiet floors of 27–40 % and 84–101 % of one CPU at 23k/s (`busy-check-research`, Part 3), so each would need a threshold calibrated per cell.
+    - **PSI as the quiet test:** lost. It rises with a tenant, but its quiet floor is the harness's own and differs by cell. The recorder records it; nothing decides on it.
+    - **Leave the docs saying "can only over-read":** lost. It is false on the host that ran every number.
+- **Consequences:**
+    - The harness's `host_busy` flag under-reads foreign CPU by up to about 48 % of one CPU on high-rate cells. A `False` busy flag from repetition 1 rests on that flag alone; the report says so where it cites quietness.
+    - `README.md`'s "Saturated runs" and "Not in this harness" now name this entry.
+    - When the precise counter comes, `host_foreign_cpu_*` changes meaning again. `harness_commit` tells the runs apart, as for the 2026-11-28 change.
+    - Row 0.6 is ticked.
+- **AI involvement:**
+    - **Tools:** Claude Code (Opus 5.5).
+        - The orchestrating session.
+        - `w0-bench-study` and `w0-harness`, which built the harness.
+        - The audit and fix workers on #76: `pr76-review`, `pr76-delta` to `pr76-delta3`, `bench-checkpoint-prep`, `pr76-harness-audit`, `validate-76-findings`, `pr76-fixes-reaudit` and `pr76-reaudit-final`.
+        - `busy-check-research`, which compared the formulas and wrote the recorder.
+        - `bench-night-06` and `bench-reps23`, which ran the repetitions, B2, B3 and the named cases.
+        - `pr76-final`, which made the docs fix and drafted this entry.
+    - **What the AI proposed:**
+        - an own k6 driver and calibrated open-loop rates;
+        - the snapshot reset;
+        - keeping the busy formula and correcting the docs (the re-audit's option (a));
+        - the cgroup counter as the later fix;
+        - the recorder beside repetitions 2–3.
+    - **What the human changed** (Alan's recorded decisions):
+        - **2026-11-09, accepted all ten W0 recommendations.** For the benchmark:
+            - an own k6 driver and an own Synthea v4.0.0 run, rather than upstream's harness;
+            - "concurrency = k6 `maxVUs`, rate fixed at 80% of PostgreSQL's closed-loop capacity at that concurrency, `dropped_iterations` reported";
+            - `synchronous_commit = off` for create and update only, both sizes, every number labelled.
+        - **2026-11-09, on #76's own decisions:** took the recommendations on the folder (`docs/Cassandra/benchmark/`), calibration per size, and the LWT steady state without reset. He wanted to discuss the 27 h estimate before acting on it.
+        - **2026-11-09 (later):** "okay lets go with the recommendations": `--reset snapshot` is the default.
+        - **2026-11-28:** "the benchmark should capture as many metrics as possible", which became the added metrics and the window counters, kept on. For that night the session applied his 2026-11-09 decision of maxVUs 1×, with the 1×/4× test left for a separate night. On the same day the session chose to count irq and softirq again (F-IRQ, option (a)), noted for Alan; this entry records it.
+        - **2026-12-03, about 22:45:** keep the night's `checkpoint` label, and record the night-2026-12-03 output as repetition 1 of the report run.
+        - **2026-12-04, from `bench-method-research`:** add B2 (the saturated cells at `--max-vus-factor 4`) and B3 (Cassandra's closed-loop capacity per cell) to Step 8.
+        - **2026-12-04, about 10:50:** run the recorder beside repetitions 2–3, noted as a difference from repetition 1. At that time he planned the cgroup formula (threshold 100 %, the tick formula recorded beside it), the F1 docs and this entry for after the Step 8 report run.
+        - **2026-12-05, 10:38:** go for B2 and B3 on `69cb6b312`. B3 is run as `run --backend cassandra --mode closed` with the calibration's cells and duration, since `calibrate` measures PostgreSQL only.
+        - **2026-12-05:** "fix the docs only" for F1: the busy-host formula and threshold unchanged, and the cgroup counter after Step 8. This replaces the 2026-12-04 plan to change the formula in #76.
+        - **2026-12-05, late:** fix #76's stale README lines, docs only (`92a28a3df`), and approve this entry as drafted.
+    - **Verified:**
+        - the measured error, from the re-audit's and the research's evidence (`busy-*.txt`, `p3-*.txt`);
+        - the recorder figures, recomputed from the `per-run-*.csv` files;
+        - the B2 figures, recomputed from `b2/runs.csv` against `matrix/runs.csv` (49 lower, 35 at or below 1 %);
+        - `ast.dump` identity of `bench.py` with docstrings removed, against `69cb6b312`, on Python 3.9.6 and 3.15.2;
+        - `test_bench.py`: 144 tests OK (2 Linux-only skipped) on both;
+        - `git diff origin/main...HEAD --stat` lists only the harness's five files and this entry's three.
+- **Links:**
+    - **PR:** #76; #196 (the named cases).
+    - **Commits:** `5877ed4e5` (F1 docs), `2996c26df` and `92a28a3df` (README facts).
+    - **Files:** `docs/Cassandra/benchmark/README.md`, `bench.py` (`host_busy_ticks`, `HostWatch`, `QUIET_FOREIGN_CPU_PCT`).
+    - **Docs:** roadmap row 0.6 and Step 8; ADR-aacruzgon-0001, 0002, 0005.

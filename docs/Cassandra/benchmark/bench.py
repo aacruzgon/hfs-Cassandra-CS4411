@@ -96,7 +96,8 @@ FORBIDDEN_PORTS = {59042, 55432}
 CALIBRATION_FRACTION = 0.8
 
 # Above this share of the schedule dropped, a run's latency is reported as saturated.
-# Healthy runs dropped 0.1 to 0.9% (start-up); one that couldn't hold its rate dropped 6 to 56%.
+# On the laptop (2026-11-09), healthy runs dropped 0.1 to 0.9% (start-up) and runs that couldn't
+# hold their rate 6 to 56%; in Step 8's matrix, 0 to 0.89% and 1.05 to 74.5%.
 # At 1%, at most a fifth of the 5% tail behind p95 can be missing.
 SATURATED_DROP_PCT = 1.0
 
@@ -824,7 +825,8 @@ def host_busy_ticks(text: str) -> Optional[int]:
     request rate: a 216 % load read busy at 200/s and quiet at 1200/s
     (pr76-fixes-reaudit, F-IRQ). Counted, it still reads foreign CPU low on
     acruzdebian, by 5 to 48 % of one CPU, more as the harness's own request rate
-    rises and most on Cassandra (PR #76's re-audit, F1): these columns are
+    rises and most on Cassandra (busy-check-research, Part 3; PR #76's
+    re-audit, F1, measured 5 to 44 %): these columns are
     sampled per tick, while the harness's own utime + stime is scaled to its
     precise run time (cputime_adjust), so the difference is not zero-mean. The
     precise alternative, the sum of usage_usec over the top-level cgroup v2

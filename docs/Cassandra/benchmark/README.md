@@ -115,6 +115,8 @@ summary.csv                     one row per cell, over its runs
 
 **Saturated runs.** A dropped iteration never got a virtual user, so its latency is in no percentile, and the more a backend sheds the better what is left looks. A run that dropped more than 1% of its schedule (`drop_pct`, of `offered` = completed + dropped) is marked `latency_reading saturated` in `runs.csv` and `summary.csv`, and counted in `morning-summary.md`. Read its percentiles as what the requests that got a VU saw, never as the backend's latency at that rate. In Step 8's matrix (252 runs), the 103 runs not marked saturated dropped 0 to 0.89%, and the 149 saturated ones 1.05 to 74.5%. At 120 s, PostgreSQL at 80% of its own closed-loop capacity dropped more than 1% in most cells, so a `saturated` run may not mean the backend fell behind. Step 8 kept `maxVUs = concurrency` and ran the 49 cells whose mean drop over its three repetitions was above 1% once more at `--max-vus-factor 4` (B2, ADR-aacruzgon-0120): the drop was lower in all 49, and 35 were at or below 1%.
 
+**Requests cut off at the end.** A request still in flight 10 s after the window closes is cancelled by k6 (`gracefulStop` in `load.js`) and is in neither `requests.csv.gz` nor `offered`; k6 logs nothing for it (#203). In Step 8 the slowest request of any run took 1.6 s.
+
 **Percentiles.** `p50_ms`, `p95_ms` and `p99_ms` cover every response, and `p50_ok_ms`, `p95_ok_ms` and `p99_ok_ms` only the 2xx ones, so a fast 503 or 409 can't pull the figure down.
 
 **Status classes.** `runs.csv` and `summary.csv` count `s2xx`, `s409`, `s412`, `s4xx_other`, `s501`, `s5xx_other` and `s_other` (network errors, 3xx), so a 409 is never lost in `5xx` (roadmap Step 0, Spec). `statuses` carries the full histogram.

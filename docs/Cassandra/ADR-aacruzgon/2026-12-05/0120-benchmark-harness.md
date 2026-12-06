@@ -40,7 +40,16 @@
     - The harness's `host_busy` flag under-reads foreign CPU by up to about 48 % of one CPU on high-rate cells. A `False` busy flag from repetition 1 rests on that flag alone; the report says so where it cites quietness.
     - `README.md`'s "Saturated runs" and "Not in this harness" now name this entry.
     - When the precise counter comes, `host_foreign_cpu_*` changes meaning again. `harness_commit` tells the runs apart, as for the 2026-11-28 change.
-    - **Known issues, filed:** #199, the precise busy-host counter (decision 3); #200, two notes of the re-audit (`pr76-reaudit-final`) left as they ran: a bare `--hfs-bin` name hashes a same-named file in the working directory while the binary on `PATH` runs (F2), and `data/`'s contents are not in the snapshot key (F4).
+    - **Known issues, filed:**
+        - #199, the precise busy-host counter (decision 3);
+        - #200, two notes of the re-audit (`pr76-reaudit-final`) left as they ran: a bare `--hfs-bin` name hashes a same-named file in the working directory while the binary on `PATH` runs (F2), and `data/`'s contents are not in the snapshot key (F4);
+        - #202, from CodeRabbit's review of #76: resume and the overnight time budget miss some cases;
+        - #203, from the same review: a measurement's records can be incomplete or wrongly labelled, among them a request cancelled at k6's 10 s `gracefulStop` (README, "Requests cut off at the end");
+        - #204, from the same review: `calibrate` into a reused `--out` restamps earlier records;
+        - #205, from the same review: teardown and input checks;
+        - #206, from the same review: no CI job runs `test_bench.py` yet.
+
+      No Step 8 run shows any of #202 to #205. For #203's cancelled request the records can't prove its absence; Step 8's slowest request took 1.6 s.
     - Row 0.6 is ticked.
 - **AI involvement:**
     - **Tools:** Claude Code (Opus 5.5).
@@ -80,6 +89,10 @@
             - F5: confirmed decisions 3 and 5 as written, and file the precise counter as an issue (#199);
             - F6: record the acruzdebian deviation from ADR-aacruzgon-0002 in this entry (decision 6).
         - **2026-12-06, on that audit's re-audit of #76:** confirmed decision 6 as written, with no reason recorded; add a clause to roadmap section 1 (Step 8 ran on acruzdebian, this entry); file one issue for the re-audit's F2 and F4 (#200).
+        - **2026-12-06, on CodeRabbit's review of #76 (19 threads):**
+            - row 0.6 stays ✅, with an issue for a CI job for `test_bench.py` (#206);
+            - add a README note on requests cancelled at k6's 10 s `gracefulStop` (Step 8's slowest request took 1.59 s);
+            - file the grouped issues (#202 to #206) and reply to every thread.
     - **Verified:**
         - the measured error, from the re-audit's and the research's evidence (`busy-*.txt`, `p3-*.txt`);
         - the recorder figures, recomputed from the `per-run-*.csv` files;
@@ -88,8 +101,9 @@
         - `test_bench.py`: 144 tests OK (2 Linux-only skipped) on both;
         - `git diff origin/main...HEAD --stat` lists only the harness's five files and this entry's three.
         - after `audit-76-final`'s fixes: `load_rates` reads 36 rates from `rates.json`, and `pick_rate` gives each of the 252 matrix runs its recorded `target_rate`; `bench.py` with docstrings removed is still identical to `69cb6b312`'s, and the tests pass on both Pythons.
+        - CodeRabbit's 16 code and test threads, against `af90d7327`: 11 reproduced, each beside a control (at unit level, and with k6 2.3.0 for the two k6 threads), 4 confirmed by reading, 1 plausible. None shows in a Step 8 run, by the 439 `runs.csv` rows and both nights' logs and state; the cancelled request (#203) can't be ruled out from the records.
 - **Links:**
-    - **PR:** #76; #196 (the named cases). **Issues:** #199 (the precise counter), #200 (`--hfs-bin` and the snapshot key).
+    - **PR:** #76; #196 (the named cases). **Issues:** #199 (the precise counter), #200 (`--hfs-bin` and the snapshot key), #202 to #206 (CodeRabbit's review).
     - **Commits:** `5877ed4e5` (F1 docs), `2996c26df` and `92a28a3df` (README facts).
     - **Files:** `docs/Cassandra/benchmark/README.md`, `bench.py` (`host_busy_ticks`, `HostWatch`, `QUIET_FOREIGN_CPU_PCT`).
     - **Docs:** roadmap section 1, row 0.6 and Step 8; ADR-aacruzgon-0001, 0002, 0005, 0077.

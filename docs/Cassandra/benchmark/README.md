@@ -1,6 +1,6 @@
 # Benchmark harness
 
-The harness of roadmap row 0.6 (`docs/Cassandra/development-roadmap.md`): open-loop load from k6, a data reset per run, warm-up, three runs, per-request CSV, and a summary. Step 8 and row 0.8 use it. Everything it does is in two files:
+The harness of roadmap row 0.6 (`docs/Cassandra/development-roadmap.md`): open-loop load from k6, a data reset per run, warm-up, three runs, per-request CSV, and a summary. Step 8 and row 0.8 use it. Everything it does is in these four files:
 
 | File | What it is |
 | --- | --- |
@@ -194,7 +194,7 @@ python3 docs/Cassandra/benchmark/bench.py overnight --hours 8 --dataset-dir ~/hf
 Before starting it checks the datasets against `SHA256SUMS`, the release `hfs`, the pinned k6, the Docker budget and that the HFS port is free, and refuses if any fails. It runs these parts in order, one run at a time. It starts a run only if that run can finish inside the budget, and a steady-state part only if all its runs can:
 
 1. Calibration (PostgreSQL, closed-loop, 60 s per cell, written to `rates-<purpose>.json` in the output folder, never to `rates.json`).
-2. The matrix, one part per repetition (`matrix-run1` to `matrix-run3`). Inside each, cell by cell (size, then operation, then concurrency), the legs of that cell run back to back: PostgreSQL `on`, Cassandra, and PostgreSQL `off` for create and update. Their order turns by one place each repetition, so each leg goes first once in three.
+2. The matrix, one part per repetition (`matrix-run1` to `matrix-run3`). Inside each, cell by cell (size, then operation, then concurrency), the legs of that cell run back to back: PostgreSQL `on`, Cassandra, and PostgreSQL `off` for create and update. Their order turns by one place each repetition, so in three repetitions each leg of a create or update cell goes first once; a cell with two legs (read and the searches) has PostgreSQL `on` first in repetitions 1 and 3, and Cassandra first in 2.
 3. LWT steady state, on each backend (three no-reset runs of `--lwt-duration`, 600 s by default).
 
 **Why interleaved.** On 2026-11-11 the laptop night measured each leg as one block, hours apart, and the host ran 2 to 3 times slower during the `off` block than during the `on` one, which looked like an effect of `synchronous_commit` (pg-off-oddity). Now the legs of a cell are minutes apart, and each leg's three runs are spread across the night, so a host that changes speed shows as spread between a leg's own runs (`throughput_cv_pct`, `p95_cv_pct`) rather than as a difference between legs. The morning summary's "Host drift between legs" section gives the longest gap between the legs of a cell and lists every cell where one leg met a busy host and another didn't; `matrix/comparisons.csv` has every row. `--order blocks` keeps the old order.

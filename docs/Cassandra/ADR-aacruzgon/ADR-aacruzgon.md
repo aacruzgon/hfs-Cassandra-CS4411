@@ -120,6 +120,7 @@ A choice between two or more workable designs; a change to a trait surface, tabl
 | [0073](2026-11-09/0073-benchmark-datasets.md) | 2026-11-09 | Benchmark datasets come from our own Synthea run, checksummed as filtered NDJSON | accepted |
 | [0074](2026-11-09/0074-demo-script.md) | 2026-11-09 | The demonstration script is a Python standard-library client under `docs/Cassandra/demo/`, against a server started separately on port 58080; a transaction's 501 on Cassandra is an accepted departure | accepted |
 | [0075](2026-11-09/0075-tenant-scan-tombstones.md) | 2026-11-09 | The stored-SearchParameter reload falls back to `resources` when tombstones stop its reads | accepted |
+| 0076 | — | Not used. ADR-aacruzgon-0077 reserved it for PR #76, whose entry is [0120](2026-12-05/0120-benchmark-harness.md) | not used |
 | [0077](2026-11-13/0077-every-503-that-may-have-applied-says-so.md) | 2026-11-13 | Every 503 the backend returns while the write may have applied says the write may have been stored | accepted; see [0078](2026-11-15/0078-log-the-replaced-error.md) |
 | [0078](2026-11-15/0078-log-the-replaced-error.md) | 2026-11-15 | The error a 503 replaces after an unknown outcome is logged once, and a later turn's R1 keeps its statement apart from its decoding | accepted |
 | [0079](2026-11-17/0079-hash-oversized-index-values.md) | 2026-11-17 | Oversized index values are hashed, not refused (G35 amended) | accepted |

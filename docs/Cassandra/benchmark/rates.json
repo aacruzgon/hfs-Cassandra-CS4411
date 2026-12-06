@@ -1,5 +1,5 @@
 {
- "note": "Closed-loop capacity on PostgreSQL with synchronous_commit on; rate_rps is 80% of it. Fixed once; Cassandra and PostgreSQL off run the same schedule. These are Step 8's rates: the calibration that `bench.py overnight` ran on the benchmark machine (Linux, 16 CPUs, 62.7 GiB) on 2026-12-04 UTC with hfs 69cb6b312, copied from that run's rates-checkpoint.json with the host name replaced by bench-host and this note rewritten. run_note is that run's own note, as recorded; ADR-aacruzgon-0122 says why its runs are Step 8's numbers despite the label. Laptop rates never go here.",
+ "note": "Closed-loop capacity on PostgreSQL with synchronous_commit on; rate_rps is 80% of it. Fixed once; Cassandra and PostgreSQL off run the same schedule. These are Step 8's rates: the calibration that `bench.py overnight` ran on the benchmark machine (Linux, 16 CPUs, 62.7 GiB) on 2026-12-04 UTC with hfs 69cb6b312, copied from that run's rates-checkpoint.json with the host name replaced by bench-host and this note rewritten. run_note is that run's own note, as recorded; ADR-aacruzgon-0120 records why its runs are Step 8's numbers despite the label. Laptop rates never go here.",
  "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
  "hfs_commit": "69cb6b312",
  "hfs_build_profile": "release",

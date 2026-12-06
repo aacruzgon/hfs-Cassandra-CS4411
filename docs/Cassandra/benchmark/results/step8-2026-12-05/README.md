@@ -14,7 +14,7 @@ The method and every column are described in [`../../README.md`](../../README.md
 | Folder | What it is | Runs | Harness |
 | --- | --- | ---: | --- |
 | `matrix/` | 10,000 and 100,000 resources × create, read, update, token, date and uri × concurrency 1, 8 and 32. Three legs: Cassandra, PostgreSQL with `synchronous_commit` on, and PostgreSQL `off` (create and update only). Three repetitions (`run` 1–3). Open loop at 80 % of PostgreSQL's calibrated capacity, `max_vus` = concurrency, 120 s measured after a 60 s warm-up, from a restored snapshot. | 252 | `69cb6b312` |
-| `calibration/` | PostgreSQL `on`, closed loop, 60 s per cell. These are the capacities the matrix's rates come from (`rates-checkpoint.json`). | 36 | `69cb6b312` |
+| `calibration/` | PostgreSQL `on`, closed loop, 60 s per cell. These are the capacities the matrix's rates come from (`rates-checkpoint.json`; the same 36 rates are the harness's [`rates.json`](../../rates.json)). | 36 | `69cb6b312` |
 | `lwt-steady/` | Create at 10,000, concurrency 32, closed loop, three 600 s runs without a reset in between, on each backend. | 6 | `69cb6b312` |
 | `b2/` | The 49 matrix cells whose mean `drop_pct` was above 1 %, run again at `--max-vus-factor 4`. | 49 | `69cb6b312` |
 | `b3/` | Cassandra's closed-loop capacity per cell, with the calibration's settings. | 36 | `69cb6b312` |
@@ -74,7 +74,7 @@ The method and every column are described in [`../../README.md`](../../README.md
 
 **Where it comes from:** at `69cb6b312`, `bench.py overnight` writes that label on Linux for every run. `checkpoint` is one of its only two purposes; the other is `laptop-dry-run`, on macOS.
 
-**Why these are the Step 8 numbers anyway:** the project lead decided to use these runs as the Step 8 numbers. They ran on the designated benchmark machine, with the reporting profile, the published datasets and three repetitions. B2, B3 and the named cases ran through `bench.py run`, which writes no such label.
+**Why these are the Step 8 numbers anyway:** the project lead decided to use these runs as the Step 8 numbers. They ran on the benchmark machine (not the roadmap's designated 32 GB machine: ADR-aacruzgon-0120, decision 6, records the deviation), with the reporting profile, the published datasets and three repetitions. B2, B3 and the named cases ran through `bench.py run`, which writes no such label.
 
 ## Private details
 

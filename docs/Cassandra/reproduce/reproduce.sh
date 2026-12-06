@@ -844,8 +844,13 @@ stage_failure() {
 	return $ok
 }
 
-download() {  # download URL FILE, with retries
-	curl -fL --retry 5 --retry-delay 3 -sS -o "$2.part" "$1" && mv "$2.part" "$2"
+# download URL FILE, with retries. Into a part file of this run's own, so two
+# runs sharing the cache (a non-Docker stage takes no lock) never write or
+# move the same file; the rename is atomic, and the file is checked after.
+download() {
+	if curl -fL --retry 5 --retry-delay 3 -sS -o "$2.part.$$" "$1" && mv "$2.part.$$" "$2"; then return 0; fi
+	rm -f "$2.part.$$"
+	return 1
 }
 
 stage_datasets() {

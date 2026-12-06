@@ -3626,8 +3626,10 @@ def interleaved_schedule(part: dict) -> List[Tuple[int, str, int, dict]]:
     """(size, op, concurrency, leg) in the order an interleaved part runs them.
 
     The legs of one cell run back to back. Their order turns by one place each
-    repetition, so each leg goes first, second and third once in three runs and
-    no leg always meets the host straight after the same other one.
+    repetition, so in three runs each leg of a three-leg cell (create, update)
+    goes first, second and third once, and no leg always meets the host straight
+    after the same other one; a two-leg cell (read, the searches) has the same
+    leg first in runs 1 and 3.
     """
     number = part["run"]
     schedule = []

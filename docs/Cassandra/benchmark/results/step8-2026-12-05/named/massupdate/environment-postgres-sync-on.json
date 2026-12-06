@@ -1,0 +1,59 @@
+{
+ "backend": "postgres-sync-on",
+ "compose_files": [
+  "docker/postgres/docker-compose.yml",
+  "docker/postgres/docker-compose.mem5g.yml"
+ ],
+ "compose_sha256": {
+  "docker/postgres/docker-compose.mem5g.yml": "739b82ebd8f50bd26ceaa0c0ea9f976143a12e40a1f043bbdc7e6092e4f28399",
+  "docker/postgres/docker-compose.yml": "e0f3bb74271b17c2c9caf193e2f16b02422f6179f29e1e2dde742f4396ee1598"
+ },
+ "db_port": 55632,
+ "docker": "26.1.5+dfsg1|Debian GNU/Linux 13 (trixie)|16|67352633344",
+ "harness_commit": "57c316ec33e78d8e796ccbb931a1ea8bcbf5daa1",
+ "hfs_binary": "/home/user/bench/repo/target/release/hfs",
+ "hfs_binary_sha256": "3e27f6387fed050160b9c7b60aa4b9403527fcdb074446edfc0c08ab3854de07",
+ "hfs_build_profile": "release",
+ "hfs_commit": "69cb6b312",
+ "hfs_environment": {
+  "HFS_BASE_URL": "http://127.0.0.1:8180",
+  "HFS_DATABASE_URL": "postgresql://helios:helios@127.0.0.1:55632/helios",
+  "HFS_DATA_DIR": "/home/user/bench/named-repo/data",
+  "HFS_LOG_LEVEL": "warn",
+  "HFS_PG_MAX_CONNECTIONS": "32",
+  "HFS_SERVER_HOST": "127.0.0.1",
+  "HFS_SERVER_PORT": "8180",
+  "HFS_STORAGE_BACKEND": "postgres",
+  "RUST_LOG": "warn,hfs=info"
+ },
+ "hfs_tree_dirty": false,
+ "hfs_version": "hfs 0.2.11 (git 69cb6b312)",
+ "k6": "k6 v2.3.0 (commit/e088784614, go1.26.8, linux/amd64)",
+ "machine": {
+  "cpu_governor": "powersave",
+  "cpu_model": "AMD Ryzen 7 5800X 8-Core Processor",
+  "cpus": 16,
+  "disk": {
+   "avail_kib": "375292996",
+   "docker_root": "/var/lib/docker",
+   "fstype": "ext4",
+   "model": "WDC WDS100T2B0C-00PXH0",
+   "rotational": "0",
+   "size_kib": "942066448",
+   "source": "/dev/nvme0n1p6"
+  },
+  "hostname": "bench-host",
+  "kernel": "#1 SMP PREEMPT_DYNAMIC Debian 6.12.118-1 (2026-11-20)",
+  "machine": "x86_64",
+  "os": "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"",
+  "ram_bytes": 67352633344,
+  "release": "6.12.118+deb13-amd64",
+  "system": "Linux"
+ },
+ "max_vus_factor": 1,
+ "operating_note": "Named cases (roadmap row 8.4), harness 57c316ec33e78d8e796ccbb931a1ea8bcbf5daa1; same hfs binary as the matrix (69cb6b312, 3e27f6387fed)",
+ "profile": "5g",
+ "project": "hfsbench-postgres",
+ "recorded_at_utc": "2026-12-05T21:25:44+00:00",
+ "schema_sha256": null
+}

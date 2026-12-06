@@ -217,7 +217,7 @@ The summary's Host slept column counts runs measured across a sleep; on a Mac, `
 
 ## An overnight checkpoint run on a Linux machine
 
-`overnight` on Linux is a checkpoint run: every run is labelled `checkpoint`, and `NOT-FOR-REPORT.txt` and the summary say it is not the Step 8 report run (`--purpose` overrides). It uses the 5 GiB profile (`--profile 3g` to change it) and no Docker budget unless `--docker-budget-gib` is given, needs the Linux k6 (`fetch-k6` picks `k6-v2.3.0-linux-amd64` there) and the system Docker, and records the machine (CPU model, RAM, kernel, OS) in each `environment-<leg>.json`. The night plan for acruzdebian, with its exact commands, is kept outside the repository with the run's report.
+`overnight` on Linux is a checkpoint run: every run is labelled `checkpoint`, and `NOT-FOR-REPORT.txt` and the summary say it is not the Step 8 report run (`--purpose` overrides). It uses the 5 GiB profile (`--profile 3g` to change it) and no Docker budget unless `--docker-budget-gib` is given, needs the Linux k6 (`fetch-k6` picks `k6-v2.3.0-linux-amd64` there) and the system Docker, and records the machine (CPU model, RAM, kernel, OS) in each `environment-<leg>.json`. The night plan for acruzdebian, with its exact commands, is kept outside the repository with the run's report. Step 8's results, three such repetitions plus B2, B3 and the named cases, are in [`results/step8-2026-12-05/`](results/step8-2026-12-05/README.md), whose README says why they are the report's numbers despite the label (ADR-aacruzgon-0122).
 
 ## Reading a smoke run
 

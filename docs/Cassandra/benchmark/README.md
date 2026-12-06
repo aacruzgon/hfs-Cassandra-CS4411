@@ -74,11 +74,13 @@ Added on 2026-11-28 (PR #76, follow-up 1 of bench-checkpoint-prep). Each run rec
 | --- | --- | --- |
 | `create` | `POST /<type>`, one resource | The dataset's own bodies, without their id. So 99.8% Observations, as in the dataset. |
 | `read` | `GET /<type>/<id>` | Every id of the dataset, in a fixed scattered order. |
-| `update` | `PUT /<type>/<id>`, with new narrative text | The same. Narrative is not a search parameter here, so indexes don't change. |
+| `update` | `PUT /<type>/<id>`, with new narrative text | The same. Narrative is not a search parameter here, so the indexed values stay the same; on Cassandra the token and URI rows still move to the new `last_updated` and leave tombstones, as `resources_by_type`'s does. |
 | `token` | `Observation?code=<system|code>&_count=20` | The 20 most frequent codes in the dataset. |
 | `date` | `Observation?date=ge<month>&date=lt<next month>&_count=20` | The 12 busiest months. |
 | `uri` | `Observation?_profile=<url>&_count=20` | The 19 profiles in the dataset (the fewer-than-20 is the dataset's own count). |
-| `hotkey` | Unconditional `PUT /Patient/<one id>` | Not in the Step 8 matrix and has no calibrated rate: run it with `--ops hotkey --rate N`. It shows the 409s. |
+| `hotkey` | Unconditional `PUT /Patient/<one id>` | Not in the Step 8 matrix and has no calibrated rate: run it with `--ops hotkey --rate N`, or closed-loop as a named case (below). It shows the 409s. |
+| `hotkey-marker` | Unconditional `PUT /Patient/<marker>`, every client on the same deleted id at the same instant | A named case, closed-loop only (below). |
+| `has` | `Patient?_has:Observation:patient:code=<token's first code>&_count=20` | A named case (below). |
 
 Search queries come from the dataset by rule (most frequent first, ties by value), so every machine and backend runs the same list. Only the first page of each query is fetched.
 
@@ -229,8 +231,224 @@ To try it on a laptop, use a fixed rate and short runs. Numbers from this are fo
 python3 docs/Cassandra/benchmark/bench.py run --backend postgres --profile 3g --ops create,read --concurrency 8 --sizes 10000 --runs 2 --duration 20 --warmup 5 --rate 50 --k6 $K6 --dataset-dir $DATA --out /tmp/smoke
 ```
 
+## Named cases (roadmap row 8.4)
+
+Step 8 names four cases beside the matrix: a hot key, a mass update, a broad `_has`, and a check that both backends return the same search results. They are new operations (`hotkey-marker` and `has`, with `hotkey`'s closed-loop runs) and two new commands (`massupdate` and `equivalence`). The matrix's operations, columns, defaults, `rates.json` and `overnight` plan are as they were, and none of the named readings runs for a matrix operation. Give each case its own `--out`.
+
+Three options serve them:
+
+- `--require-hfs-sha256 HEX` refuses to start unless the `hfs` binary's SHA-256 begins with HEX (12 hex digits or more). It is checked before any container starts. It is off unless given.
+- `--keep-snapshots` keeps the snapshot volumes a `run` built, so the next case on the same size and backend restores them instead of building its own. Remove them afterwards with `docker volume ls -q --filter label=hfsbench.project=<project> | xargs -r docker volume rm`.
+- `--round-ms` sets `hotkey-marker`'s round (default 250).
+
+### What a named run reads from the node
+
+Each run of `hotkey`, `hotkey-marker` or `has` reads the node just before and just after its measured window. The readings are written to `named-before.json` and `named-after.json`, and each is report-only: what fails is named in `named_errors` and the run goes on. On Cassandra a reading has four parts:
+
+- **The settings the cases name,** from `system_views.settings`: `paxos_variant`, `cas_contention_timeout`, `batch_size_warn_threshold`, `batch_size_fail_threshold`, `unlogged_batch_across_partitions_warn_threshold`, `tombstone_warn_threshold` and `tombstone_failure_threshold`.
+- **The coordinator's `ClientRequest` metrics** over JMX (`nodetool sjk mxdump`), since the node started. 5.0.9 has no virtual table for them.
+- **Counts of the node's warnings in `system.log`,** one per kind, with the last matching lines in `named-<when>-log.txt`. The texts come from the 5.0.9 jar:
+  - `BatchStatement`'s "Batch for [<tables>] is of size …", a WARN above `batch_size_warn_threshold` and an ERROR, with the batch refused, above `batch_size_fail_threshold`;
+  - "Unlogged batch covering <n> partitions …";
+  - `ReadCommand`'s "Read <n> live rows and <m> tombstone cells …" above `tombstone_warn_threshold`;
+  - `TombstoneOverwhelmingException`'s "Scanned over <n> tombstones …; query aborted".
+
+  The container lives across restores, so a run's count is the difference between its two readings.
+
+  Four of the five are logged every time they happen, so their counts are exact. The unlogged-batch warning is not: 5.0.9 logs it through `NoSpamLogger` at most once a minute (`BatchStatement.java:390` at `cassandra-5.0.9`). A non-zero `unlogged_batch_warnings` is a lower bound; zero still means none.
+- **The `batch_metrics` and `tombstones_per_read` virtual tables,** as text in `named-<when>-batch_metrics.txt` and `named-<when>-tombstones_per_read.txt`.
+
+PostgreSQL has none of these, and its readings are empty.
+
+On a fresh 5.0.9 node, each pattern counted its own line once, and its near-miss control counted nothing:
+
+| Pattern | Line that counted once | Control that counted nothing |
+| --- | --- | --- |
+| Tombstone warning | a read of 1,500 tombstones | a read of 500 tombstones |
+| Batch-size warning | a logged batch of 7 KiB across two partitions | a 1 KiB batch |
+| Batch-size failure | a 52 KiB batch | (no separate control) |
+| Unlogged-batch warning | an unlogged batch over 11 partitions | (no separate control) |
+
+That node's startup line naming `tombstone_warn_threshold` counted nothing. A batch of one mutation is never checked: a 6 KiB batch to one partition logged nothing.
+
+`bench.py run` writes `named-cases.csv` beside `runs.csv`, one row per named run; `bench.py named-summary OUT` rewrites it. A run's own figures keep their `runs.csv` names. Its other columns are:
+
+- **Settings:** `round_ms` (`hotkey-marker`'s round, empty otherwise), `paxos_variant`, `cas_contention_timeout` and `batch_size_warn_threshold`, as the node reports them.
+- **Whether `hotkey-marker`'s clients stayed in step:**
+  - `late_puts` counts the PUTs that started more than `--round-ms` after their round's scheduled start;
+  - `round_start_lag_max_ms` is the largest lag of any PUT behind its round's start.
+
+  Both come from k6's summary at the end of the run (load.js's `late_puts` and `round_start_lag_ms`), and both are empty for the other operations.
+- **Status counts and success rate:** `success_rate_pct` is 2xx over completed requests. `s200`, `s201`, `s409`, `s412`, `s503` and `s504` count each status, and `s_other` the rest (`runs.csv`'s `statuses` has them all).
+- **Compare-and-swap counters,** the window's differences in the coordinator's metrics:
+  - `cas_write_requests`: compare-and-swaps coordinated, whether their condition held or not (`CASWrite` `Latency`'s count);
+  - `cas_write_condition_not_met`: conditions that failed, each one a definite miss;
+  - `cas_write_contention`: compare-and-swaps that met contention (the count of `ContentionHistogram`);
+  - `cas_write_timeouts`, `cas_write_unknown_result`, `cas_write_failures` and `cas_write_unavailables`;
+  - `cas_read_requests` and `cas_read_timeouts`, for `SERIAL` reads;
+  - `cas_writes_per_request` = `cas_write_requests` / completed requests, and `extra_cas_writes_per_request`, the same less one;
+  - `serial_reads_per_request` = `cas_read_requests` / completed requests.
+
+  A counter is empty if the node restarted between the readings.
+- **Point reads per request,** from `tablestats`' "Local read count" before and after the window: `resources_reads` and `token_index_reads` are the reads of `resources` and of `token_system_code_index`, and `resources_reads_per_request` and `token_index_reads_per_request` are those over completed requests.
+- **Warnings counted in `system.log` during the window:** `batch_size_warnings`, `batch_size_failures`, `unlogged_batch_warnings`, `tombstone_warnings` and `tombstone_failures`.
+- **Errors:** `named_errors` names any part of a reading that failed.
+
+### Hot key (ADR-aacruzgon-0024)
+
+```bash
+python3 docs/Cassandra/benchmark/bench.py run --backend cassandra --ops hotkey,hotkey-marker --mode closed \
+  --concurrency 2,4,8,16 --sizes 10000 --runs 3 --round-ms 500 --keep-snapshots --dataset-dir $DATA --k6 $K6 --out $OUT/hotkey
+```
+
+Run it again with `--backend postgres`, into the same `--out`.
+
+- **`hotkey`, the live variant.** Every client PUTs the same live Patient, back to back. Each request is answered 200, 409 for a definite miss, or 503 or 504 when a compare-and-swap's outcome stayed unknown.
+- **`hotkey-marker`, the delete-marker variant.** For the measured run, `bench.py` makes one marker per round: one round every `--round-ms` over `--duration`, plus two more. Each marker is a Patient created and then deleted, made in sequence before the window's readings, so those writes are not in the window's counters. Their ids go to `markers.json`.
+
+  `load.js` paces the clients in rounds. At each round's start, every client PUTs that round's marker, so all of them race to revive one deleted id, the race of ADR-aacruzgon-0024. One revive per round answers 201 and the rest answer 200, unless they miss.
+
+  The warm-up makes its own markers in `setup()`.
+
+  A PUT slower than what is left of its round delays only that client's next PUT. That PUT may then land on a Patient another client has already revived: an update, not a race onto the marker. So choose a round above the p99. `late_puts` and `round_start_lag_max_ms` show whether every client stayed in step. On the Mac at 16 clients and a 500 ms round, no PUT was late and the largest lag was 4 ms.
+
+  `hotkey-marker`'s `throughput_rps` and `ok_rps` are not capacity. The pacing sets them: the clients over `--round-ms`. The window also opens about a second before round 0. The hot key's capacity figures are `hotkey`'s.
+
+**Retries per request.** At `69cb6b312` they are not observable through `hfs`. Its compare-and-swap counters (`CasStats`) are reachable only from Rust, not over HTTP or `/metrics`.
+
+The case records a database-side proxy instead: `cas_writes_per_request`, the node's compare-and-swaps over the requests completed. Nothing else writes to the node during the window. On the Mac's control (one client, 1,000 resources), both variants gave exactly 1.000 compare-and-swaps per PUT. So `extra_cas_writes_per_request` is the mean retries per request. With it come:
+
+- `cas_write_condition_not_met`, the definite misses;
+- `cas_write_unknown_result` and `cas_write_timeouts`, the unknown outcomes;
+- `cas_write_contention`.
+
+What the proxy cannot give is the distribution of retries per request, or which retry ended in a 409, 503 or 504.
+
+### Broad `_has` (`coverage.md` C7)
+
+```bash
+python3 docs/Cassandra/benchmark/bench.py run --backend cassandra --ops has --mode closed --concurrency 1 \
+  --sizes 10000,100000 --runs 3 --keep-snapshots --dataset-dir $DATA --k6 $K6 --out $OUT/has
+```
+
+Run it again with `--backend postgres`.
+
+The query is `Patient?_has:Observation:patient:code=<code>&_count=20`. `<code>` is the code of the `token` operation's first query, the dataset's most frequent Observation code, so both backends and every machine run the same request. It is written to `named-search.json` beside the derived files, outside their manifest.
+
+Latency is in `runs.csv`, and peak `hfs` memory is `hfs_peak_rss_mib`, sampled every 2 s into `memory.csv`.
+
+Pages read and candidates point-read are not observable through `hfs` at `69cb6b312`. The resolver drains the terminal search's pages inside the process. On Cassandra two figures stand in for them, and neither is exactly what the roadmap names:
+
+- `resources_reads_per_request` counts the point reads of both hops:
+  - the terminal search's candidates, the Observations with the code;
+  - the outer `_id` search's Patients, the distinct Patients those Observations name.
+
+  audit-196 matched it to the dataset: 591 + 18 = 609 per request at 10,000. On the 1,000-resource file it was 95 + 2 = 97. The terminal hop's candidates alone are this figure less the distinct Patients.
+- `token_index_reads_per_request` counts the token engine's slices of its index, not the resolver's pages. At 10,000 it was 7 per request, for what the resolver read as one page of up to 1,000.
+
+### Mass update (walkthrough G8, ADR-aacruzgon-0027)
+
+```bash
+python3 docs/Cassandra/benchmark/bench.py massupdate --backend cassandra --sizes 10000,100000 --keep-snapshots \
+  --dataset-dir $DATA --k6 $K6 --out $OUT/massupdate
+```
+
+Run it again with `--backend postgres`; it costs a few minutes.
+
+For each size, `massupdate` does six things:
+
+1. It restores the loaded, settled snapshot.
+2. It PUTs every Observation once, through k6 on `--update-vus` clients (32 by default). Each Observation gets new narrative text. Its indexed values stay the same, but on Cassandra its `resources_by_type`, token and URI rows move to the new `last_updated` and leave tombstones. The count and the scan read only `resources_by_type`.
+3. It sends `GET Observation?_summary=count`.
+4. It pages `Observation?_count=<--page-count>` (100 by default), unfiltered, to its last page, following `next`. All of this happens well inside `gc_grace_seconds`.
+5. Between the steps, it reads `tablestats` (`tablestats-<phase>.txt`) and takes the named reading.
+6. It runs the usual collectors at the end.
+
+An error page is recorded, and the scan stops there. The run still counts as measured: at 100,000 the scan nears the failure threshold by construction (roadmap Step 8). A read that crosses `tombstone_failure_threshold` (100,000 per read) is aborted by the node, and `hfs` answers 503; `tombstone_failures` tells that from a node that is down. At 100,000, Step 8's largest read logged 99,789 tombstones, and none failed.
+
+Each run writes these files to `<leg>/<size>/massupdate/run<k>/`:
+
+- `massupdate.json`;
+- `pages.csv`, one row per page with its status, time, entries and URL;
+- the PUTs' `requests.csv.gz`, `bins.csv` and `histogram.csv`;
+- `memory.csv`.
+
+`massupdate.csv` has one row per run, with these columns:
+
+- **The run:**
+  - `failure` names what failed;
+  - `observations` is the number of Observations, the dataset's own count;
+  - `update_vus` is the number of clients.
+- **The PUTs:**
+  - `update_seconds` and `update_completed`;
+  - `update_s2xx` and `update_statuses`;
+  - `update_rps`;
+  - `update_p50_ms`, `update_p99_ms` and `update_max_ms`.
+- **The `count`:** `count_status`, `count_ms`, `count_total` and `count_error`.
+- **The scan:**
+  - `scan_page_size`, `scan_pages` and `scan_entries`;
+  - `scan_complete`, which is true when it reached a page with no `next`;
+  - `scan_statuses` and `scan_first_error`;
+  - `scan_total_ms`;
+  - `scan_page_p50_ms`, `scan_page_p99_ms`, `scan_page_max_ms` and `scan_last_page_ms`;
+  - not in the CSV: `scan_distinct_ids`, the scan's distinct ids, is in each run's `massupdate.json` only, and nothing checks it against `scan_entries`, `observations` and `count_total` (#207). In all four of Step 8's runs, the four figures were equal.
+- **The time window:** `seconds_update_start_to_scan_end`, against `gc_grace_seconds` (10,800 on `resources_by_type`).
+- **`resources_by_type`'s tombstones per slice,** from `tablestats`' last-five-minutes histograms. These are histogram bucket bounds: 1,109 means 925 to 1,109.
+  - after the PUTs: `rbt_tombstones_avg_after_update` and `rbt_tombstones_max_after_update`;
+  - after the `count`: `rbt_tombstones_avg_after_count` and `rbt_tombstones_max_after_count`;
+  - after the scan: `rbt_tombstones_avg_after_scan` and `rbt_tombstones_max_after_scan`.
+- **Reads of `resources_by_type`:**
+  - `rbt_reads_count`, the reads that the `count` made;
+  - `rbt_reads_scan`, the reads that the scan made;
+  - `rbt_tombstones_per_read_max` and `rbt_tombstones_per_read_p99`, from the `tombstones_per_read` virtual table.
+- **The thresholds and what the node logged:**
+  - `tombstone_warn_threshold` and `tombstone_failure_threshold`;
+  - `tombstone_warnings` and `tombstone_failures`;
+  - `max_tombstones_logged`, the largest count a logged line names, which is exact where the histograms are not;
+  - `batch_size_warn_threshold`, `batch_size_warnings`, `batch_size_failures` and `unlogged_batch_warnings`.
+- **Memory:** `hfs_peak_rss_mib`.
+- **PostgreSQL:** `pg_dead_tuples_after_scan`, the sum of `n_dead_tup`.
+- **Provenance:** `started_utc`, and the run's provenance as in `runs.csv`.
+
+### Search-result equivalence (B1)
+
+```bash
+python3 docs/Cassandra/benchmark/bench.py equivalence --sizes 10000,100000 --keep-snapshots \
+  --dataset-dir $DATA --k6 $K6 --out $OUT/equivalence
+```
+
+It runs untimed, on PostgreSQL (synchronous commit on) and then on Cassandra, from the same snapshots. For each size it runs every search the matrix runs (every `token`, `date` and `uri` query in `search.json`) and the `has` query, and follows every page to the last. Each backend's ids go to `ids.json`.
+
+`equivalence.csv` has one row per query and size (`size`, `op`, `query`):
+
+- `same` is true only when both sets are equal, both scans completed, and neither returned an id twice;
+- `count_postgres` and `count_cassandra` count distinct ids;
+- `only_in_postgres` and `only_in_cassandra` count the ids one backend returned and the other didn't, and `only_in_postgres_sample` and `only_in_cassandra_sample` list up to 10 of them;
+- `duplicates_postgres` and `duplicates_cassandra` count the ids returned more than once;
+- `pages_postgres` and `pages_cassandra` count pages;
+- `complete_postgres` and `complete_cassandra` say whether each scan reached its last page;
+- `statuses_postgres` and `statuses_cassandra` give the status counts;
+- `first_error_postgres` and `first_error_cassandra` give each scan's first error.
+
+`equivalence-differences.json` holds every row that isn't `same`, with its request and every id found by one backend only. A difference is a finding. A row with `complete_postgres` or `complete_cassandra` false is a scan that failed (see `first_error_*`), not a difference in results, though it is listed there too and its `same` is false (#207). In Step 8 every row completed on both backends.
+
+### Batch sizes
+
+Every named run records `batch_size_warn_threshold` and counts the node's batch-size warnings (`batch_size_warnings`, `batch_size_failures` and `unlogged_batch_warnings`) in `named-cases.csv` and `massupdate.csv`. The node logs only batches over the threshold that span more than one mutation (`BatchStatement.java:333-335`, "We only warn for batch spanning multiple mutations"), so a count of zero says no batch went over. `unlogged_batch_warnings` is a lower bound, as above. It does not give their sizes. The `batch_metrics` virtual table's text, in `named-<when>-batch_metrics.txt`, has the node's partitions-per-batch percentiles.
+
+### Not observable at `69cb6b312`
+
+| Not observable | What the cases record instead |
+| --- | --- |
+| Retries per request | The node's compare-and-swaps per request (above). |
+| The pages the `_has` resolver reads, and the candidates it point-reads | The index slices of `token_system_code_index` per request, which are not pages, and the reads of `resources` per request, which cover both hops (above). |
+| The exact number of tombstones each read scanned | Histogram bounds, and the exact count on each read that crossed `tombstone_warn_threshold`, which the node logs. |
+| The size of a batch under 5 KiB | Nothing: the node logs only batches over the threshold. |
+
+The AND-driver case (C5) and `count` across versions are not measured.
+
 ## Not in this harness
 
-- Step 8's named cases other than `hotkey` (the mass-update tombstone case, the broad `_has` case). They are in PR #196, stacked on this one, and ran on 2026-12-05 with the same `hfs` binary as the matrix.
-- Tombstones scanned per read are in `tablestats.txt` (`Average tombstones per slice`). Batch sizes (Step 8) are not recorded.
+- The AND-driver case (C5) and `count` across versions: Step 8 leaves them unmeasured.
+- Tombstones scanned per slice are in `tablestats.txt` (`Average tombstones per slice`). The matrix records no batch sizes; the named cases count the node's batch-size warnings (below).
 - Comparison with upstream's published numbers. Upstream's `fhir-benchmark.yml` stays disabled (ADR-aacruzgon-0120).

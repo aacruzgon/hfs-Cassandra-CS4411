@@ -1,6 +1,6 @@
 # Step 8 benchmark results (2026-12-03 to 05)
 
-These are the CSVs and environment records of the Step 8 benchmarks: the Cassandra backend against PostgreSQL, on one Linux machine. The rest of the results are in the release [`benchmark-results-2026-12-05`](https://github.com/aacruzgon/hfs-Cassandra-CS4411/releases/tag/benchmark-results-2026-12-05). There, `benchmark-results-step8-2026-12-05.tar.gz` holds these same files plus:
+These are the CSVs and environment records of the Step 8 benchmarks: the Cassandra backend against PostgreSQL, on one Linux machine. The rest of the results are in the release [`benchmark-results-2026-12-05`](https://github.com/aacruzgon/hfs-Cassandra-CS4411/releases/tag/benchmark-results-2026-12-05). There, `benchmark-results-step8-2026-12-05.tar.gz` holds the same CSVs and environment records, with its own README, but not the two tables made here (`nodetool-summary.csv`, `matrix/cells-by-repetition.csv`) or `tools/`; it adds:
 - the full `nodetool` readings of every Cassandra run;
 - the logs;
 - the passive host recorder's data;
@@ -21,8 +21,8 @@ The method and every column are described in [`../../README.md`](../../README.md
 | `named/massupdate/`, `named/equivalence/`, `named/has/`, `named/hotkey/` | The named cases of roadmap row 8.4: mass update (G8), search-result equivalence (B1, 101 queries, all `same`), broad `_has` (C7), and the hot key (ADR-aacruzgon-0024). | 60 timed | `57c316ec3` |
 
 **Files:**
-- **Every part** has `runs.csv` (one row per run), `summary.csv` (one row per cell) and `environment-<leg>.json`. The environment record holds the HFS commit and binary SHA-256, HFS's settings, k6, the machine, the container image digest and limits, and the Compose files.
-- **The named cases** add `named-cases.csv`, `massupdate.csv` and `equivalence.csv`.
+- **Every part except the mass update and equivalence cases** has `runs.csv` (one row per run), `summary.csv` (one row per cell) and `environment-<leg>.json`. The environment record holds the HFS commit and binary SHA-256, HFS's settings, k6, the machine, the container image digest and limits, and the Compose files.
+- **The named cases:** `named/has/` and `named/hotkey/` add `named-cases.csv`. `named/massupdate/` and `named/equivalence/` hold only their own CSV (`massupdate.csv`, `equivalence.csv`) and two environment records, which have no container block, so no image digest or limits.
 - **`matrix/comparisons.csv`** gives, for each cell and repetition, how far apart the legs started.
 - **`matrix/cells-by-repetition.csv`** gives, for each cell, the three repetitions side by side and their mean (see Averaging).
 

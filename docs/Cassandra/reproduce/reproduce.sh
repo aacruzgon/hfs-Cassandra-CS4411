@@ -21,21 +21,31 @@
 #                   and compare them with the committed checksums
 #   --bench-smoke   a short run of the benchmark harness on both backends
 #   --bench-full    print the commands of the full Step 8 benchmark (hours)
-#   --results       download the results release, check its SHA-256, compare
-#                   it with the committed CSVs, and regenerate the committed
-#                   tables with the results' tools/ scripts
+#   --results       download the results release, check it against the
+#                   SHA-256 pinned below, compare it with the committed CSVs,
+#                   and regenerate the committed tables with the results'
+#                   tools/ scripts
 #   --all           every stage above, --bench-full printed only
 #   --check         check the prerequisites of the selected stages and stop
 #
 # Options: --out DIR (default target/reproduce/<UTC time>), --port-base N
 # (default 28042; the script uses N to N+10 on 127.0.0.1), --cluster or
 # --no-cluster (the three-node failure rows; default: run them only when
-# Docker has 12 GiB or more), --remove-images (remove the Docker images this
-# run pulled or built), -h.
+# Docker has 12 GiB or more), --remove-images (remove the images the stages
+# use, the pinned database and Ruby images and hfs-inferno-kit:local, when
+# they were not there before the run), -h.
 #
-# Every container is in a Compose project named hfs-repro-*, stopped and its
-# volume removed on exit, Ctrl-C included. Nothing outside the checkout and
-# Docker is written: builds go to target/, downloads to target/reproduce/cache.
+# The databases run in Compose projects named hfs-repro-*, removed with their
+# volumes when a stage ends and on exit; Ctrl-C stops the run. Two containers
+# are plain docker run ones, removed the same way: the Inferno kit's run
+# (--rm) and the three-node rows' hfs-repro-cluster-hfs. Nothing outside the
+# checkout and Docker is written: builds go to cargo's target directory,
+# downloads to target/reproduce/cache.
+#
+# Docker: OrbStack or Docker Engine on Linux run every stage. Docker Desktop
+# runs all but --inferno (the kit reaches hfs over the host network, which
+# Docker Desktop gives only when its opt-in host networking is on) and the
+# three-node rows (hfs runs on the host, which has no route to the nodes).
 #
 # Exit status: 0 when every selected stage passed, 1 when one failed, 2 when
 # a prerequisite is missing or the arguments are wrong.
@@ -61,6 +71,9 @@ GH_REPO=aacruzgon/hfs-Cassandra-CS4411
 DATASETS_TAG=benchmark-datasets-2026-11-09
 RESULTS_TAG=benchmark-results-2026-12-05
 RESULTS_ASSET=benchmark-results-step8-2026-12-05.tar.gz
+# The archive's SHA-256, pinned here so a replaced release fails (ADR-aacruzgon-0122
+# records the same digest).
+RESULTS_SHA256=d46a8d5a484d7a611df265ec4b9ac0e6bdcf5650b45769047b9965897cb97166
 RESULTS_DIR=docs/Cassandra/benchmark/results/step8-2026-12-05
 INFERNO_EXPECTED_TESTS=43
 AT_LIMIT_TEST=backends::cassandra::session::node_tests::a_batch_over_the_statement_limit_is_refused_and_sends_nothing
@@ -125,9 +138,10 @@ out=$(cd "$out" && pwd)
 cache=$repo/target/reproduce/cache
 mkdir -p "$cache" "$out/logs" "$out/bin"
 
-# hfs reads every HFS_* variable, and warns about the ones it does not know:
-# start from none, so a developer's shell cannot change what is reproduced.
-for v in $(compgen -e | grep -E '^(HFS_|RUST_LOG$|OTEL_)' || true); do unset "$v"; done
+# hfs reads every HFS_* variable, and warns about the ones it does not know;
+# the failure tests read FT_* and let the shell's values win over a row's own.
+# Start from none, so a developer's shell cannot change what is reproduced.
+for v in $(compgen -e | grep -E '^(HFS_|FT_|RUST_LOG$|OTEL_)' || true); do unset "$v"; done
 # The project's CI budget (ADR-aacruzgon-0088): at most 4 rustc processes and
 # line-tables-only debug info, unless the caller says otherwise.
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
@@ -193,15 +207,28 @@ cleanup_all() {
 	fi
 }
 
+# The images the stages use: the digests pinned in the Compose files and the
+# kit's Dockerfile, and the kit's own image. --remove-images removes those of
+# them that were not there before the run, and nothing else.
+own_images() {
+	echo hfs-inferno-kit:local
+	awk '/^[[:space:]]*image:.*@sha256:/ {print $2} /^FROM / {print $2}' \
+		docker/cassandra/docker-compose.yml docker/postgres/docker-compose.yml utils/inferno-test-kit/Dockerfile 2>/dev/null
+}
 images_before=$out/.images-before
-docker image ls -q --no-trunc 2>/dev/null | sort -u >"$images_before" || true
+: >"$images_before"
+if [ "$remove_images" = yes ]; then
+	for i in $(own_images); do docker image inspect "$i" >/dev/null 2>&1 && echo "$i" >>"$images_before"; done
+fi
 remove_new_images() {
 	[ "$remove_images" = yes ] || return 0
-	local new
-	new=$(docker image ls -q --no-trunc 2>/dev/null | sort -u | comm -13 "$images_before" - || true)
-	[ -n "$new" ] || return 0
-	say "Removing the Docker images this run pulled or built:"
-	docker image rm -f $new 2>&1 | sed 's/^/  /' || true
+	local i
+	for i in $(own_images); do
+		grep -qxF "$i" "$images_before" && continue
+		docker image inspect "$i" >/dev/null 2>&1 || continue
+		say "Removing the image $i, which was not there before the run"
+		docker image rm "$i" 2>&1 | sed 's/^/  /' || true
+	done
 }
 
 main_exit() {
@@ -226,6 +253,8 @@ def parts(v): return [int(x) for x in v.split(".") if x.isdigit()]
 sys.exit(0 if parts(sys.argv[1]) >= parts(sys.argv[2]) else 1)
 PY
 }
+docker_os() { docker info --format '{{.OperatingSystem}}' 2>/dev/null; }
+docker_desktop() { case "$(docker_os)" in *"Docker Desktop"*) return 0 ;; *) return 1 ;; esac; }
 docker_mem_mib() { docker info --format '{{.MemTotal}}' 2>/dev/null | awk '{printf "%d", $1 / 1048576}'; }
 # The memory limits of the containers running now, in MiB.
 docker_used_mib() {
@@ -238,15 +267,15 @@ free_disk_gib() { df -Pk "$repo" | awk 'NR == 2 {printf "%d", $4 / 1048576}'; }
 
 stage_needs() {  # stage -> "docker rust java memMiB diskGiB minutes"
 	case "$1" in
-	demo) echo "docker rust - 3584 25 30" ;;
-	inferno) echo "docker rust - 4096 15 30" ;;
-	tests) echo "docker rust - 3584 25 30" ;;
+	demo) echo "docker rust - 3584 25 6" ;;
+	inferno) echo "docker rust - 4096 15 12" ;;
+	tests) echo "docker rust - 3584 25 10" ;;
 	failure) echo "docker rust - 3584 25 45" ;;
-	datasets) echo "- - - 0 1 2" ;;
-	datasets-regenerate) echo "- - java 0 3 5" ;;
-	bench-smoke) echo "docker rust - 3584 15 25" ;;
+	datasets) echo "- - - 0 1 1" ;;
+	datasets-regenerate) echo "- - java 0 3 1" ;;
+	bench-smoke) echo "docker rust - 3584 15 15" ;;
 	bench-full) echo "- - - 0 0 0" ;;
-	results) echo "- - - 0 1 2" ;;
+	results) echo "- - - 0 1 1" ;;
 	esac
 }
 
@@ -284,6 +313,10 @@ check_prerequisites() {
 			if [ "${n:-0}" -lt "$mem_needed" ]; then
 				need "Docker allowed at least $mem_needed MiB of memory (it has ${n:-?} MiB): raise it in Docker Desktop's or OrbStack's settings"
 			fi
+			if docker_desktop; then
+				want inferno && need "--inferno needs OrbStack or Docker Engine on Linux: the kit reaches hfs with docker run --network host, which Docker Desktop gives only when its opt-in host networking is on (Settings > Resources > Network). Drop --inferno here, or run it with OrbStack"
+				want failure && [ "$cluster" = yes ] && [ "$os" != Linux ] && need "--cluster needs OrbStack or Docker Engine on Linux: on a Mac the three-node rows run hfs on the host, and Docker Desktop gives the host no route to the nodes. Drop --cluster here"
+			fi
 		fi
 	fi
 	if [ "$rust_needed" = yes ]; then
@@ -295,6 +328,12 @@ check_prerequisites() {
 		fi
 		if [ "$os" = Linux ]; then
 			command -v cc >/dev/null || need "a C compiler and linker: apt install build-essential pkg-config libssl-dev"
+			# openssl-sys (through reqwest's native-tls) needs pkg-config and the OpenSSL headers.
+			if ! command -v pkg-config >/dev/null; then
+				need "pkg-config: apt install pkg-config libssl-dev"
+			elif ! pkg-config --exists openssl; then
+				need "the OpenSSL development files: apt install libssl-dev"
+			fi
 		fi
 	fi
 	if [ "$java_needed" = yes ]; then
@@ -319,6 +358,8 @@ print_resources() {
 		set -- $(stage_needs "$s")
 		printf '  %-20s %-22s %-11s %s\n' "$s" "$4 MiB" "$5 GiB" "about $6 min"
 	done
+	say "  (measured from a fresh clone on an M3 Pro laptop and a Ryzen 7 5800X; the first stage"
+	say "  that builds hfs includes the build; --cluster adds about 25 min to --failure)"
 }
 
 # --- the environment record --------------------------------------------------
@@ -408,19 +449,45 @@ docker_room() {  # docker_room MiB: Docker has room for MiB more of limits
 	fi
 }
 
+# What a binary in $out/bin was built from: the commit, and "-dirty" when
+# tracked files differ from it. A binary is reused only when it was built from
+# the current commit and the tree is clean, so a reused --out never runs an
+# hfs built at another commit.
+source_key() {
+	local head
+	head=$(git rev-parse HEAD 2>/dev/null) || { echo unknown-dirty; return; }
+	if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then echo "$head-dirty"; else echo "$head"; fi
+}
+# Cargo's target directory: CARGO_TARGET_DIR or build.target-dir when set,
+# ./target otherwise.
+cargo_target_dir() {
+	cargo metadata --format-version 1 --no-deps 2>/dev/null |
+		python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
+}
+# build_hfs NAME PROFILE-DIR WHAT CARGO-ARGS...: build hfs and copy it to $out/bin/NAME.
+build_hfs() {
+	local name=$1 profile=$2 what=$3 key dir
+	shift 3
+	key=$(source_key)
+	if [ -x "$out/bin/$name" ] && [ "$(cat "$out/bin/$name.commit" 2>/dev/null)" = "$key" ] && [ "${key%-dirty}" = "$key" ]; then
+		say "$name: reusing $out/bin/$name, built from $key"
+		return 0
+	fi
+	say "$what"
+	rm -f "$out/bin/$name" "$out/bin/$name.commit"
+	cargo build --locked -p helios-hfs --bin hfs "$@" || return 1
+	dir=$(cargo_target_dir) && [ -n "$dir" ] || { say "cargo metadata did not give the target directory"; return 1; }
+	cp "$dir/$profile/hfs" "$out/bin/$name" || return 1
+	echo "$key" >"$out/bin/$name.commit"
+	say "$name: $("$out/bin/$name" --version 2>&1 | head -1), from $key, sha256 $(sha256 "$out/bin/$name" | cut -c1-16)"
+}
 cargo_build_hfs_debug() {  # hfs with both backends, debug: demo.yml's build
-	if [ -x "$out/bin/hfs-debug" ]; then return 0; fi
-	say "Building hfs (debug, R4, postgres, cassandra), as demo.yml does. A cold build takes 10 to 20 minutes."
-	cargo build --locked -p helios-hfs --bin hfs --no-default-features --features R4,postgres,cassandra || return 1
-	cp target/debug/hfs "$out/bin/hfs-debug" || return 1
-	say "hfs-debug: $("$out/bin/hfs-debug" --version 2>&1 | head -1), sha256 $(sha256 "$out/bin/hfs-debug" | cut -c1-16)"
+	build_hfs hfs-debug debug "Building hfs (debug, R4, postgres, cassandra), as demo.yml does. Cold, 2 to 3 minutes on the machines measured." \
+		--no-default-features --features R4,postgres,cassandra
 }
 cargo_build_hfs_release() {  # the benchmark's and the recorded Inferno runs' build
-	if [ -x "$out/bin/hfs-release" ]; then return 0; fi
-	say "Building hfs (release, cassandra, postgres), as the benchmark and the recorded Inferno runs did."
-	cargo build --locked --release -p helios-hfs --bin hfs --features cassandra,postgres || return 1
-	cp target/release/hfs "$out/bin/hfs-release" || return 1
-	say "hfs-release: $("$out/bin/hfs-release" --version 2>&1 | head -1), sha256 $(sha256 "$out/bin/hfs-release" | cut -c1-16)"
+	build_hfs hfs-release release "Building hfs (release, cassandra, postgres), as the benchmark and the recorded Inferno runs did. Cold, 1 to 8 minutes on the machines measured." \
+		--release --features cassandra,postgres
 }
 
 C_FILE=docker/cassandra/docker-compose.yml
@@ -508,9 +575,14 @@ schema_check() {
 
 # --- the stages --------------------------------------------------------------
 
+# Each stage starts from an empty folder of its own under $out, so a reused
+# --out holds only this run's files (run-demo.sh refuses an existing hfs.log,
+# and the smoke check counts every runs.csv row).
+fresh_dir() { rm -rf "$1" && mkdir -p "$1"; }
+
 stage_demo() {
 	local dir=$out/demo ok=0
-	mkdir -p "$dir"
+	fresh_dir "$dir"
 	cargo_build_hfs_debug || { note "build failed"; return 1; }
 	track_project "$P_PG" "$PG_FILE"
 	track_project "$P_CASS" "$C_FILE"
@@ -563,7 +635,7 @@ PY
 
 stage_inferno() {
 	local dir=$out/inferno ok=0 backend url=http://127.0.0.1:$HFS_PORT rc
-	mkdir -p "$dir"
+	fresh_dir "$dir"
 	cargo_build_hfs_release || { note "build failed"; return 1; }
 	say "Building the kit's image (Ruby 3.3.6 and inferno_core 1.4.4, pinned)"
 	# The image docker-compose.yml's inferno service builds (context ./, tag
@@ -613,9 +685,9 @@ run_test() {
 }
 
 stage_tests() {
-	local ok=0 url=127.0.0.1:$CASS_PORT container=$P_CASS-cassandra-1 t
-	mkdir -p "$out/tests"
-	say "Building the test binaries the required job builds (cold: 10 to 20 minutes)"
+	local ok=0 url=127.0.0.1:$CASS_PORT container=$P_CASS-cassandra-1 t audit
+	fresh_dir "$out/tests"
+	say "Building the test binaries the required job builds (about 4 minutes after --demo's build)"
 	cargo test --locked -p helios-persistence --features cassandra --test cassandra_tests --test backend_capability_contract --no-run &&
 		cargo test --locked -p helios-persistence --features cassandra --lib --no-run &&
 		cargo test --locked -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a --no-run ||
@@ -624,6 +696,14 @@ stage_tests() {
 	run_test bench-harness-tests - python3 -I "$repo/docs/Cassandra/benchmark/test_bench.py" || ok=1
 	cassandra_fresh || { note "the node did not start"; return 1; }
 	schema_check "$out/tests" && note "schema check: PASS" || { note "schema check: FAIL"; ok=1; }
+	# The required job's CQL audit log (Step 3's exit criterion): on for every
+	# keyspace but the system ones before the tests, checked for a DELETE on
+	# resources or resource_versions after them (fmt-clippy-cassandra.yml).
+	audit=no
+	docker exec -e MAX_HEAP_SIZE=128m "$container" nodetool enableauditlog \
+		--excluded-keyspaces system,system_schema,system_auth,system_distributed,system_traces,system_views,system_virtual_schema \
+		--included-categories DML,ERROR,PREPARE,DDL --blocking true && audit=yes ||
+		{ note "CQL audit log: FAIL (could not turn it on)"; ok=1; }
 	run_test persistence-integration - env HFS_TEST_CASSANDRA_URL=$url \
 		cargo test -p helios-persistence --features cassandra --test cassandra_tests --test backend_capability_contract || ok=1
 	run_test persistence-lib - env HFS_TEST_CASSANDRA_URL=$url HFS_TEST_CASSANDRA_TOMBSTONE_URL=$url \
@@ -640,6 +720,22 @@ stage_tests() {
 		--ignored --exact backends::cassandra::sweeper::post_suite::post_suite_sweep_and_check --nocapture || ok=1
 	grep -q '\[post-suite-verdict pass=true\]' "$out/tests/post-suite-sweep-and-check.log" ||
 		{ note "post-suite verdict: FAIL (no [post-suite-verdict pass=true])"; ok=1; }
+	if [ "$audit" = yes ]; then
+		say "== CQL audit log: no DELETE on resources or resource_versions"
+		if docker exec -e MAX_HEAP_SIZE=128m "$container" nodetool getauditlog >"$out/tests/getauditlog.txt" &&
+			grep -Eq '^enabled[[:space:]]+true' "$out/tests/getauditlog.txt" &&
+			docker exec -e MAX_HEAP_SIZE=128m "$container" nodetool disableauditlog &&
+			docker exec -e MAX_HEAP_SIZE=256M "$container" /opt/cassandra/tools/bin/auditlogviewer /opt/cassandra/logs/audit |
+			gzip >"$out/tests/auditlogviewer.txt.gz" &&
+			CI_REPORT_DIR=$out/tests/ci-report python3 .github/scripts/ci-report.py cql-audit cql-audit \
+				"CQL audit log: no DELETE on resources or resource_versions" "$out/tests/auditlogviewer.txt.gz" --check \
+				>"$out/tests/cql-audit.log" 2>&1; then
+			note "CQL audit log: PASS (no DELETE on resources or resource_versions)"
+		else
+			tail -20 "$out/tests/cql-audit.log" 2>/dev/null
+			note "CQL audit log: FAIL ($out/tests/cql-audit.log)"; ok=1
+		fi
+	fi
 	# Last, as in CI: it stops and starts this stage's node.
 	run_test readiness_reports_down_while_cassandra_is_stopped exact env HFS_TEST_CASSANDRA_URL=$url \
 		HFS_TEST_CASSANDRA_STOPPABLE_CONTAINER=$container \
@@ -651,12 +747,13 @@ stage_tests() {
 
 stage_failure() {
 	local dir=$out/failure ok=0 mem room rc
+	fresh_dir "$dir"
 	mkdir -p "$dir/single"
 	cargo_build_hfs_debug || { note "build failed"; return 1; }
 	cargo test --locked -p helios-persistence --features cassandra --lib --no-run || { note "build failed"; return 1; }
 	track_project "$P_FT" "$C_FILE"
 	docker_room 3072 || return 1
-	say "Single-node failure tests (roadmap row 8.1): crash tests, rows 4, 13, kill -9, 14 (two variants), 15 (two variants). About 25 minutes."
+	say "Single-node failure tests (roadmap row 8.1): crash tests, rows 4, 13, kill -9, 14 (two variants), 15 (two variants). 23 to 42 minutes on the machines measured."
 	rc=0
 	FT_CONTAINER=$P_FT-cassandra-1 FT_CQL=127.0.0.1:$FT_CQL_PORT FT_HFS_BIN=$out/bin/hfs-debug \
 		FT_HFS_PORT=$FT_HFS_PORT FT_OUT=$dir/single FT_RUN_ID=repro$stamp \
@@ -674,6 +771,10 @@ stage_failure() {
 		note "three-node failure tests: SKIP (they need 7,148 MiB of container limits; Docker has ${mem:-?} MiB; run with --cluster where it has 12 GiB or more)"
 		return $ok
 	fi
+	if [ "$os" != Linux ] && docker_desktop; then
+		note "three-node failure tests: SKIP (on a Mac hfs runs on the host, and Docker Desktop gives it no route to the nodes; use OrbStack or Linux)"
+		return $ok
+	fi
 	room=7200
 	docker_room "$room" || { note "three-node failure tests: FAIL (no room in Docker)"; return 1; }
 	mkdir -p "$dir/cluster"
@@ -686,7 +787,7 @@ stage_failure() {
 	if [ "$os" = Linux ]; then export FT_HFS_MODE=container; else
 		export FT_HFS_MODE=host FT_HFS_LOG=$dir/cluster/hfs.log
 	fi
-	say "Three-node failure tests (roadmap row 8.3): rows 4, 3, 9, 11 (none, stop, kill) and 12. About 30 minutes."
+	say "Three-node failure tests (roadmap row 8.3): rows 4, 3, 9, 11 (none, stop, kill) and 12. About 25 minutes."
 	rc=0
 	bash docs/Cassandra/failure-tests/cluster/cluster.sh up &&
 		bash docs/Cassandra/failure-tests/cluster/start-hfs.sh start &&
@@ -729,7 +830,7 @@ stage_datasets() {
 
 stage_datasets_regenerate() {
 	local dir=$out/datasets-regenerated
-	mkdir -p "$dir"
+	fresh_dir "$dir"
 	say "Regenerating both datasets with Synthea v4.0.0 (pinned by SHA-256) and comparing them with manifest.json. About 1-3 minutes, 2.5 GB of memory, 1.6 GB of scratch."
 	if python3 docs/Cassandra/datasets/generate_datasets.py --verify --out-dir "$dir/out" \
 		--work-dir "$dir/work" --jar-cache "$cache/synthea"; then
@@ -740,16 +841,35 @@ stage_datasets_regenerate() {
 	fi
 }
 
+# bench.py fetch-k6 verifies the pinned archive's SHA-256 when it downloads
+# k6, and returns a binary already in the cache without hashing it. So the
+# binary's SHA-256 is recorded right after a verified download, and checked
+# on every later use; a cached binary without that record is fetched again.
+fetch_k6() {
+	local bin sum
+	bin=$(python3 docs/Cassandra/benchmark/bench.py fetch-k6 --dest "$cache/k6" | tail -1)
+	[ -x "$bin" ] || return 1
+	if [ -f "$bin.sha256" ]; then
+		sum=$(sha256 "$bin" | awk '{print $1}')
+		[ "$sum" = "$(cat "$bin.sha256")" ] && { echo "$bin"; return 0; }
+		say "the cached $bin differs from the SHA-256 recorded at its download; fetching it again" >&2
+	fi
+	case "$bin" in "$cache"/k6/*/k6) rm -rf "$(dirname "$bin")" ;; *) return 1 ;; esac
+	bin=$(python3 docs/Cassandra/benchmark/bench.py fetch-k6 --dest "$cache/k6" | tail -1)
+	[ -x "$bin" ] || return 1
+	sha256 "$bin" | awk '{print $1}' >"$bin.sha256"
+	echo "$bin"
+}
+
 stage_bench_smoke() {
 	local dir=$out/bench-smoke k6 ok=0 backend project
-	mkdir -p "$dir"
+	fresh_dir "$dir"
 	if ! (cd "$cache/datasets" 2>/dev/null && sha256_check "$repo/docs/Cassandra/datasets/SHA256SUMS" >/dev/null 2>&1); then
 		say "The smoke run needs the datasets: running the datasets stage first."
 		stage_datasets || return 1
 	fi
 	cargo_build_hfs_release || { note "build failed"; return 1; }
-	k6=$(python3 docs/Cassandra/benchmark/bench.py fetch-k6 --dest "$cache/k6" | tail -1)
-	[ -x "$k6" ] || { note "k6 could not be fetched"; return 1; }
+	k6=$(fetch_k6) || { note "k6 could not be fetched or did not match its recorded SHA-256"; return 1; }
 	say "k6: $k6"
 	for backend in postgres cassandra; do
 		if [ "$backend" = cassandra ]; then project=$P_BENCH_CASS; track_project "$project" "$C_FILE"; else
@@ -816,8 +936,13 @@ stage_results() {
 			download "https://github.com/$GH_REPO/releases/download/$RESULTS_TAG/$f" "$dl/$f" || { note "download of $f failed"; return 1; }
 		fi
 	done
-	if (cd "$dl" && sha256_check SHA256SUMS); then note "results archive SHA-256: PASS"; else
-		note "results archive SHA-256: FAIL"; return 1
+	# Against the digest pinned in this script, not only the release's own
+	# SHA256SUMS, which a replaced release would replace too.
+	f=$(sha256 "$dl/$RESULTS_ASSET" | awk '{print $1}')
+	if [ "$f" = "$RESULTS_SHA256" ] && grep -q "^$RESULTS_SHA256  $RESULTS_ASSET\$" "$dl/SHA256SUMS"; then
+		note "results archive SHA-256: PASS (the pinned $(echo "$RESULTS_SHA256" | cut -c1-12)…, also in the release's SHA256SUMS)"
+	else
+		note "results archive SHA-256: FAIL (got $f, pinned $RESULTS_SHA256)"; return 1
 	fi
 	rm -rf "$dir/release"
 	mkdir -p "$dir/release"
@@ -897,9 +1022,20 @@ for stage in "${stages[@]}"; do
 	fn=stage_$(echo "$stage" | tr - _)
 	(
 		trap 'stop_hfs; cleanup_all' EXIT
+		# A command that handles SIGINT itself and exits (bench.py returns
+		# 130) would otherwise leave this subshell running the rest of the
+		# stage: stop here, so the EXIT trap cleans up.
+		trap 'exit 130' INT TERM
 		"$fn"
 	) 2>&1 | tee "$out/logs/$stage.log"
 	rc=${PIPESTATUS[0]}
+	# 130: interrupted; 141: the subshell wrote to a tee that Ctrl-C had
+	# killed. Either way the run stops here, and main_exit cleans up.
+	if [ "$rc" -eq 130 ] || [ "$rc" -eq 141 ]; then
+		echo
+		echo "Interrupted during $stage: stopping hfs and removing the hfs-repro-* containers"
+		exit 130
+	fi
 	secs=$(($(now) - t0))
 	case "$stage" in bench-full) status=PRINTED ;; *) if [ "$rc" -eq 0 ]; then status=PASS; else status=FAIL; overall=1; fi ;; esac
 	results+=("$stage|$status|$secs")

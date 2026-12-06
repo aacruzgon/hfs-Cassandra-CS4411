@@ -47,19 +47,19 @@ Each stage prints a `>>` line per check, then `PASS` or `FAIL`; the run ends wit
 
 ## Time and resources
 
-Measured on 2026-12-06 from a fresh clone with nothing in `target/`, in the order below, so the first stage that needs `hfs` includes its build and later stages reuse it. The cold debug build took 2 min 01 s on the Mac and 3 min 02 s on Linux; the cold release build 1 min 15 s and 8 min 15 s. Added up, the stages measured took about 65 minutes on the Mac (without the three-node rows and the regeneration) and about 64 minutes on Linux (with the three-node rows, without the smoke benchmark).
+Measured on 2026-12-06 from fresh clones with nothing in `target/`, at commits `91af7beb7` to `f87babb2d` (the rows re-measured after the audit fixes are the latest runs), in the order below, so the first stage that needs `hfs` includes its build and later stages reuse it. The cold debug build took 1 min 50 s on the Mac and 2 min 16 s on Linux; the cold release build 5 min 33 s and 8 min 15 s. Added up, the stages measured took about 69 minutes on the Mac (without the three-node rows and the regeneration) and about 63 minutes on Linux (with the three-node rows, without the smoke benchmark).
 
 | Stage | Apple-silicon Mac (M3 Pro, 18 GB, OrbStack with 8.8 GiB) | Linux (Ryzen 7 5800X, 62.7 GiB, Debian 13) | Container memory limits |
 | --- | ---: | ---: | --- |
-| `--demo` | 4 min 6 s | 5 min 16 s | 3 GiB, one database at a time |
-| `--inferno` | 3 min 5 s | 3 min 25 s (release build already present; cold, the build alone took 8 min 15 s) | 3 GiB, and 768 MiB for the kit |
-| `--tests` | 7 min 46 s | 7 min 28 s | 3 GiB |
+| `--demo` | 3 min 55 s | 4 min 27 s | 3 GiB, one database at a time |
+| `--inferno` | 7 min 21 s (with the cold release build) | 3 min 25 s (release build already present; cold, the build alone took 8 min 15 s) | 3 GiB, and 768 MiB for the kit |
+| `--tests` | 7 min 53 s (with the CQL audit check) | 7 min 28 s (before it) | 3 GiB |
 | `--failure`, single node | 41 min 49 s | about 23 min | 3 GiB |
 | `--failure --cluster`, three nodes | not run (no room) | about 24 min (the stage with both: 46 min 55 s) | 3 × 1,700 MiB, and 2 GiB for `hfs` |
-| `--datasets` | 5 s | 3 s | none |
+| `--datasets` | 13 s | 3 s | none |
 | `--datasets-regenerate` | not run | 42 s | none |
 | `--bench-smoke` | 8 min 15 s | not run | 3 GiB, one database at a time |
-| `--results` | 1 s | 2 s | none |
+| `--results` | 3 s | 2 s | none |
 
 Disk: `target/` grows to 11 to 13 GB (the debug, release and test builds), `target/reproduce/cache/` to about 0.2 GB, and the kit's image is 2 GB.
 

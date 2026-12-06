@@ -482,11 +482,11 @@ build_hfs() {
 	say "$name: $("$out/bin/$name" --version 2>&1 | head -1), from $key, sha256 $(sha256 "$out/bin/$name" | cut -c1-16)"
 }
 cargo_build_hfs_debug() {  # hfs with both backends, debug: demo.yml's build
-	build_hfs hfs-debug debug "Building hfs (debug, R4, postgres, cassandra), as demo.yml does. Cold, 2 to 3 minutes on the machines measured." \
+	build_hfs hfs-debug debug "Building hfs (debug, R4, postgres, cassandra), as demo.yml does. Cold, about 2 minutes on the machines measured." \
 		--no-default-features --features R4,postgres,cassandra
 }
 cargo_build_hfs_release() {  # the benchmark's and the recorded Inferno runs' build
-	build_hfs hfs-release release "Building hfs (release, cassandra, postgres), as the benchmark and the recorded Inferno runs did. Cold, 1 to 8 minutes on the machines measured." \
+	build_hfs hfs-release release "Building hfs (release, cassandra, postgres), as the benchmark and the recorded Inferno runs did. Cold, 5 to 8 minutes on the machines measured." \
 		--release --features cassandra,postgres
 }
 

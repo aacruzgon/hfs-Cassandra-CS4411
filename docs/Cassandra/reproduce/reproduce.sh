@@ -1,0 +1,930 @@
+#!/usr/bin/env bash
+# Reproduces the Cassandra backend's case study and demonstration from a clone
+# of the repository: one entry point over the recipes CI already runs
+# (docs/Cassandra/reproduce/README.md). It calls the existing scripts rather
+# than copying them:
+#
+#   --demo          (default) build hfs, run docs/Cassandra/demo/demo.py on
+#                   PostgreSQL 18.6 and on Cassandra 5.0.9 through
+#                   .github/scripts/demo-ci/run-demo.sh (demo.yml's five
+#                   checks), and check the applied schema against
+#                   docs/Cassandra/schema/expected-schema.txt
+#   --inferno       the Inferno kit (utils/inferno-test-kit) on both
+#                   backends, each test's result compared with the recorded
+#                   utils/inferno-test-kit/results/*.json
+#   --tests         the Cassandra test suites of the required job
+#                   "Cassandra schema (single node)", against a fresh node
+#   --failure       docs/Cassandra/failure-tests/single/run.py --crash-tests,
+#                   then the three-node rows when Docker has room for them
+#   --datasets      download the dataset release, check its SHA-256
+#   --datasets-regenerate  regenerate the datasets with Synthea (Java 17+)
+#                   and compare them with the committed checksums
+#   --bench-smoke   a short run of the benchmark harness on both backends
+#   --bench-full    print the commands of the full Step 8 benchmark (hours)
+#   --results       download the results release, check its SHA-256, compare
+#                   it with the committed CSVs, and regenerate the committed
+#                   tables with the results' tools/ scripts
+#   --all           every stage above, --bench-full printed only
+#   --check         check the prerequisites of the selected stages and stop
+#
+# Options: --out DIR (default target/reproduce/<UTC time>), --port-base N
+# (default 28042; the script uses N to N+10 on 127.0.0.1), --cluster or
+# --no-cluster (the three-node failure rows; default: run them only when
+# Docker has 12 GiB or more), --remove-images (remove the Docker images this
+# run pulled or built), -h.
+#
+# Every container is in a Compose project named hfs-repro-*, stopped and its
+# volume removed on exit, Ctrl-C included. Nothing outside the checkout and
+# Docker is written: builds go to target/, downloads to target/reproduce/cache.
+#
+# Exit status: 0 when every selected stage passed, 1 when one failed, 2 when
+# a prerequisite is missing or the arguments are wrong.
+#
+# Portable to the macOS bash 3.2.
+set -uo pipefail
+
+# --- where we are ------------------------------------------------------------
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+cd "$repo" || exit 2
+if [ ! -f Cargo.toml ] || [ ! -d docs/Cassandra ]; then
+	echo "reproduce.sh: $repo is not the root of an hfs-Cassandra-CS4411 checkout" >&2
+	exit 2
+fi
+
+# Pinned inputs. The images are pinned by digest in the Compose files
+# (docker/cassandra, docker/postgres, utils/inferno-test-kit), k6 by version
+# and SHA-256 in bench.py, the Synthea jar by SHA-256 in generate_datasets.py,
+# the crates by Cargo.lock (--locked).
+GH_REPO=aacruzgon/hfs-Cassandra-CS4411
+DATASETS_TAG=benchmark-datasets-2026-11-09
+RESULTS_TAG=benchmark-results-2026-12-05
+RESULTS_ASSET=benchmark-results-step8-2026-12-05.tar.gz
+RESULTS_DIR=docs/Cassandra/benchmark/results/step8-2026-12-05
+INFERNO_EXPECTED_TESTS=43
+AT_LIMIT_TEST=backends::cassandra::session::node_tests::a_batch_over_the_statement_limit_is_refused_and_sends_nothing
+RUST_MIN=$(awk -F'"' '/^rust-version/ {print $2; exit}' Cargo.toml)
+
+# --- arguments ---------------------------------------------------------------
+
+usage() { sed -n '2,/^set -uo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+
+stages=()
+out=
+port_base=28042
+cluster=auto
+remove_images=no
+check_only=no
+add_stage() { stages+=("$1"); }
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--demo | --inferno | --tests | --failure | --datasets | --datasets-regenerate | --bench-smoke | --bench-full | --results)
+		add_stage "${1#--}" ;;
+	--all)
+		for s in datasets results demo inferno tests failure bench-smoke datasets-regenerate bench-full; do add_stage "$s"; done ;;
+	--check) check_only=yes ;;
+	--out) out=${2:?--out needs a directory}; shift ;;
+	--port-base) port_base=${2:?--port-base needs a number}; shift ;;
+	--cluster) cluster=yes ;;
+	--no-cluster) cluster=no ;;
+	--remove-images) remove_images=yes ;;
+	-h | --help) usage; exit 0 ;;
+	*) echo "reproduce.sh: unknown argument $1 (see --help)" >&2; exit 2 ;;
+	esac
+	shift
+done
+[ ${#stages[@]} -gt 0 ] || stages=(demo)
+# Run in a fixed order whatever order they were given in, each once: the
+# downloads first (the smoke benchmark needs the datasets), the long ones last.
+ordered=()
+for s in datasets results demo inferno tests failure bench-smoke datasets-regenerate bench-full; do
+	for t in "${stages[@]}"; do
+		if [ "$s" = "$t" ]; then ordered+=("$s"); break; fi
+	done
+done
+stages=("${ordered[@]}")
+want() { local s; for s in "${stages[@]}"; do [ "$s" = "$1" ] && return 0; done; return 1; }
+
+if ! [[ $port_base =~ ^[1-9][0-9]*$ ]] || [ $((port_base + 10)) -ge 32768 ]; then
+	echo "reproduce.sh: --port-base must be a whole number with N+10 below 32768 (Linux's ephemeral range)" >&2
+	exit 2
+fi
+CASS_PORT=$port_base PG_PORT=$((port_base + 1)) HFS_PORT=$((port_base + 2))
+FT_CQL_PORT=$((port_base + 3)) FT_HFS_PORT=$((port_base + 4))
+BENCH_DB_PORT=$((port_base + 5)) BENCH_HFS_PORT=$((port_base + 6))
+CL_PORT_1=$((port_base + 7)) CL_PORT_2=$((port_base + 8)) CL_PORT_3=$((port_base + 9)) CL_HFS_PORT=$((port_base + 10))
+P_CASS=hfs-repro-cassandra P_PG=hfs-repro-postgres P_FT=hfs-repro-ft P_CLUSTER=hfs-repro-cluster
+P_BENCH_CASS=hfs-repro-bench-cassandra P_BENCH_PG=hfs-repro-bench-postgres
+CL_SUBNET=10.59.147
+
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+[ -n "$out" ] || out=target/reproduce/$stamp
+mkdir -p "$out" || exit 2
+out=$(cd "$out" && pwd)
+cache=$repo/target/reproduce/cache
+mkdir -p "$cache" "$out/logs" "$out/bin"
+
+# hfs reads every HFS_* variable, and warns about the ones it does not know:
+# start from none, so a developer's shell cannot change what is reproduced.
+for v in $(compgen -e | grep -E '^(HFS_|RUST_LOG$|OTEL_)' || true); do unset "$v"; done
+# The project's CI budget (ADR-aacruzgon-0088): at most 4 rustc processes and
+# line-tables-only debug info, unless the caller says otherwise.
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}
+export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
+export CARGO_TERM_COLOR=never
+
+os=$(uname -s)
+say() { printf '%s\n' "$*"; }
+hr() { say "------------------------------------------------------------------------"; }
+now() { date +%s; }
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+sha256_check() { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$@"; else shasum -a 256 -c "$@"; fi; }
+
+# --- clean-up ----------------------------------------------------------------
+# A stage runs in a subshell (its output is tee'd to a log), so what it starts
+# is written to two files that the clean-up reads: the hfs processes, and the
+# Compose projects with their files.
+
+pids_file=$out/.pids
+projects_file=$out/.projects
+: >"$pids_file"
+: >"$projects_file"
+track_pid() { echo "$1" >>"$pids_file"; }
+track_project() { echo "$1 $2" >>"$projects_file"; }  # project, compose file(s) joined by ':'
+
+stop_pid() {
+	local pid=$1
+	kill "$pid" 2>/dev/null || return 0
+	for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
+	kill -9 "$pid" 2>/dev/null || true
+}
+compose_down() {
+	local project=$1 files=$2 args=() f
+	local IFS=:
+	for f in $files; do args+=(-f "$f"); done
+	unset IFS
+	docker compose -p "$project" "${args[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+}
+cleanup_all() {
+	local pid project files
+	if [ -s "$pids_file" ]; then
+		while read -r pid; do [ -n "$pid" ] && stop_pid "$pid"; done <"$pids_file"
+		: >"$pids_file"
+	fi
+	if [ -s "$projects_file" ]; then
+		if grep -q "^$P_CLUSTER " "$projects_file"; then
+			FT_PROJECT=$P_CLUSTER FT_OUT=$out/failure/cluster \
+				bash docs/Cassandra/failure-tests/cluster/start-hfs.sh stop >/dev/null 2>&1 || true
+			docker rm -f "$P_CLUSTER-hfs" >/dev/null 2>&1 || true
+			FT_PROJECT=$P_CLUSTER FT_SUBNET_PREFIX=$CL_SUBNET \
+				bash docs/Cassandra/failure-tests/cluster/cluster.sh down >/dev/null 2>&1 || true
+		fi
+		sort -u "$projects_file" | while read -r project files; do
+			[ "$project" = "$P_CLUSTER" ] && continue
+			compose_down "$project" "$files"
+			# The benchmark harness's snapshot volumes, labelled with its project.
+			for v in $(docker volume ls -q --filter "label=hfsbench.project=$project" 2>/dev/null); do
+				docker volume rm "$v" >/dev/null 2>&1 || true
+			done
+		done
+		: >"$projects_file"
+	fi
+}
+
+images_before=$out/.images-before
+docker image ls -q --no-trunc 2>/dev/null | sort -u >"$images_before" || true
+remove_new_images() {
+	[ "$remove_images" = yes ] || return 0
+	local new
+	new=$(docker image ls -q --no-trunc 2>/dev/null | sort -u | comm -13 "$images_before" - || true)
+	[ -n "$new" ] || return 0
+	say "Removing the Docker images this run pulled or built:"
+	docker image rm -f $new 2>&1 | sed 's/^/  /' || true
+}
+
+main_exit() {
+	local rc=$?
+	trap - EXIT INT TERM
+	cleanup_all
+	remove_new_images
+	rm -f "$pids_file" "$projects_file" "$images_before"
+	exit "$rc"
+}
+trap main_exit EXIT
+trap 'echo; echo "Interrupted: stopping hfs and removing the hfs-repro-* containers"; exit 130' INT TERM
+
+# --- prerequisites -----------------------------------------------------------
+
+missing=()
+need() { missing+=("$1"); }
+version_ge() {  # version_ge A B: A >= B, dotted numbers
+	python3 - "$1" "$2" <<'PY' 2>/dev/null
+import sys
+def parts(v): return [int(x) for x in v.split(".") if x.isdigit()]
+sys.exit(0 if parts(sys.argv[1]) >= parts(sys.argv[2]) else 1)
+PY
+}
+docker_mem_mib() { docker info --format '{{.MemTotal}}' 2>/dev/null | awk '{printf "%d", $1 / 1048576}'; }
+# The memory limits of the containers running now, in MiB.
+docker_used_mib() {
+	local ids
+	ids=$(docker ps -q 2>/dev/null)
+	[ -n "$ids" ] || { echo 0; return; }
+	docker inspect -f '{{.HostConfig.Memory}}' $ids 2>/dev/null | awk '{s += $1} END {printf "%d", s / 1048576}'
+}
+free_disk_gib() { df -Pk "$repo" | awk 'NR == 2 {printf "%d", $4 / 1048576}'; }
+
+stage_needs() {  # stage -> "docker rust java memMiB diskGiB minutes"
+	case "$1" in
+	demo) echo "docker rust - 3584 25 30" ;;
+	inferno) echo "docker rust - 4096 15 30" ;;
+	tests) echo "docker rust - 3584 25 30" ;;
+	failure) echo "docker rust - 3584 25 45" ;;
+	datasets) echo "- - - 0 1 2" ;;
+	datasets-regenerate) echo "- - java 0 3 5" ;;
+	bench-smoke) echo "docker rust - 3584 15 25" ;;
+	bench-full) echo "- - - 0 0 0" ;;
+	results) echo "- - - 0 1 2" ;;
+	esac
+}
+
+check_prerequisites() {
+	local s docker_needed=no rust_needed=no java_needed=no mem_needed=0 disk_needed=0 n
+	for s in "${stages[@]}"; do
+		set -- $(stage_needs "$s")
+		[ "$1" = docker ] && docker_needed=yes
+		[ "$2" = rust ] && rust_needed=yes
+		[ "$3" = java ] && java_needed=yes
+		[ "$4" -gt "$mem_needed" ] && mem_needed=$4
+		disk_needed=$((disk_needed + $5))
+	done
+	# Builds share target/, so the disk the stages need does not add up.
+	[ "$disk_needed" -gt 40 ] && disk_needed=40
+
+	command -v git >/dev/null || need "git: https://git-scm.com/downloads"
+	command -v curl >/dev/null || need "curl: your package manager (apt install curl)"
+	command -v shasum >/dev/null || command -v sha256sum >/dev/null || need "sha256sum or shasum (coreutils or perl)"
+	if command -v python3 >/dev/null; then
+		python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' ||
+			need "Python 3.9 or later (found $(python3 -V 2>&1)): https://www.python.org/downloads/"
+	else
+		need "Python 3.9 or later: https://www.python.org/downloads/"
+	fi
+	if [ "$docker_needed" = yes ]; then
+		if ! command -v docker >/dev/null; then
+			need "Docker with Compose v2: https://docs.docker.com/get-docker/ (on a Mac, Docker Desktop or OrbStack)"
+		elif ! docker info >/dev/null 2>&1; then
+			need "a running Docker daemon: start Docker Desktop, OrbStack, or 'systemctl start docker'"
+		elif ! docker compose version >/dev/null 2>&1; then
+			need "Docker Compose v2 (the 'docker compose' plugin): https://docs.docker.com/compose/install/"
+		else
+			n=$(docker_mem_mib)
+			if [ "${n:-0}" -lt "$mem_needed" ]; then
+				need "Docker allowed at least $mem_needed MiB of memory (it has ${n:-?} MiB): raise it in Docker Desktop's or OrbStack's settings"
+			fi
+		fi
+	fi
+	if [ "$rust_needed" = yes ]; then
+		if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+			need "the Rust toolchain, $RUST_MIN or later: https://rustup.rs (then 'rustup default stable')"
+		else
+			n=$(rustc -V | awk '{print $2}')
+			version_ge "$n" "$RUST_MIN" || need "Rust $RUST_MIN or later, the workspace's rust-version (found $n): rustup update stable"
+		fi
+		if [ "$os" = Linux ]; then
+			command -v cc >/dev/null || need "a C compiler and linker: apt install build-essential pkg-config libssl-dev"
+		fi
+	fi
+	if [ "$java_needed" = yes ]; then
+		if command -v java >/dev/null; then
+			n=$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java.specification.version/ {print $2; exit}')
+			version_ge "${n:-0}" 17 || need "Java 17 or later for Synthea (found ${n:-unknown}): https://adoptium.net"
+		else
+			need "Java 17 or later for Synthea: https://adoptium.net (or drop --datasets-regenerate)"
+		fi
+	fi
+	n=$(free_disk_gib)
+	if [ "${n:-0}" -lt "$disk_needed" ]; then
+		need "$disk_needed GiB free on the disk of $repo (has ${n:-?} GiB)"
+	fi
+}
+
+print_resources() {
+	local s
+	say "Stages selected, with what each needs (measured; see README.md):"
+	printf '  %-20s %-22s %-11s %s\n' stage "Docker memory limits" "free disk" "time (cold build included)"
+	for s in "${stages[@]}"; do
+		set -- $(stage_needs "$s")
+		printf '  %-20s %-22s %-11s %s\n' "$s" "$4 MiB" "$5 GiB" "about $6 min"
+	done
+}
+
+# --- the environment record --------------------------------------------------
+
+record_environment() {
+	python3 - "$out/environment.json" "$repo" <<'PY'
+import json, os, platform, shutil, subprocess, sys
+from datetime import datetime, timezone
+out, repo = sys.argv[1], sys.argv[2]
+def run(*cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, cwd=repo, timeout=60)
+        return (p.stdout or p.stderr).strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+def cpu():
+    if platform.system() == "Darwin":
+        return run("sysctl", "-n", "machdep.cpu.brand_string")
+    try:
+        return next(l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name"))
+    except (OSError, StopIteration):
+        return None
+def mem_bytes():
+    if platform.system() == "Darwin":
+        v = run("sysctl", "-n", "hw.memsize"); return int(v) if v else None
+    try:
+        return next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith("MemTotal"))
+    except (OSError, StopIteration):
+        return None
+def os_name():
+    if platform.system() == "Darwin":
+        return "macOS " + (run("sw_vers", "-productVersion") or "")
+    try:
+        return next(l.split("=", 1)[1].strip().strip('"') for l in open("/etc/os-release") if l.startswith("PRETTY_NAME"))
+    except (OSError, StopIteration):
+        return platform.system()
+images = []
+for f in ("docker/cassandra/docker-compose.yml", "docker/postgres/docker-compose.yml",
+          "utils/inferno-test-kit/docker-compose.yml", "utils/inferno-test-kit/Dockerfile"):
+    for line in open(os.path.join(repo, f)):
+        s = line.strip()
+        if s.startswith("image:") and "@sha256:" in s or s.startswith("FROM "):
+            images.append({"file": f, "image": s.split(None, 1)[1].split(" #")[0]})
+status = run("git", "status", "--porcelain", "--untracked-files=no")
+record = {
+    "recorded_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "commit": run("git", "rev-parse", "HEAD"),
+    "describe": run("git", "describe", "--always", "--dirty"),
+    "branch": run("git", "rev-parse", "--abbrev-ref", "HEAD"),
+    "tracked_files_changed": len(status.splitlines()) if status else 0,
+    "machine": {"os": os_name(), "kernel": platform.release(), "arch": platform.machine(),
+                "cpu": cpu(), "logical_cpus": os.cpu_count(), "memory_bytes": mem_bytes()},
+    "tools": {
+        "bash": os.environ.get("BASH_VERSION_STR"),
+        "python3": platform.python_version(),
+        "rustc": run("rustc", "-V"), "cargo": run("cargo", "-V"),
+        "docker_client": run("docker", "version", "--format", "{{.Client.Version}}"),
+        "docker_server": run("docker", "version", "--format", "{{.Server.Version}}"),
+        "docker_compose": run("docker", "compose", "version", "--short"),
+        "docker_mem_total_bytes": run("docker", "info", "--format", "{{.MemTotal}}"),
+        "docker_cpus": run("docker", "info", "--format", "{{.NCPU}}"),
+        "docker_os": run("docker", "info", "--format", "{{.OperatingSystem}}"),
+        "java": (run("java", "-version") or "").splitlines()[0] if shutil.which("java") else None,
+    },
+    "cargo_env": {k: os.environ.get(k) for k in ("CARGO_BUILD_JOBS", "CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL")},
+    "pinned_images": images,
+    "cargo_lock_sha256": run("python3", "-c", "import hashlib,sys; print(hashlib.sha256(open('Cargo.lock','rb').read()).hexdigest())"),
+}
+json.dump(record, open(out, "w"), indent=2)
+print(f"commit {record['commit']} ({record['describe']}), {record['machine']['os']} {record['machine']['arch']}, "
+      f"{record['machine']['cpu']}, {record['tools']['rustc']}, Docker {record['tools']['docker_server']}")
+PY
+}
+
+# --- helpers the stages share ------------------------------------------------
+
+# One line per result inside a stage, collected for the summary.
+note() { echo "$1" >>"$out/logs/$stage.notes"; say "  >> $1"; }
+
+docker_room() {  # docker_room MiB: Docker has room for MiB more of limits
+	local total used
+	total=$(docker_mem_mib) used=$(docker_used_mib)
+	if [ $((total - used)) -lt "$1" ]; then
+		say "Docker has $total MiB, and running containers' limits already take $used MiB: $1 MiB more does not fit."
+		say "Stop other containers, or give Docker more memory, and run this stage again."
+		return 1
+	fi
+}
+
+cargo_build_hfs_debug() {  # hfs with both backends, debug: demo.yml's build
+	if [ -x "$out/bin/hfs-debug" ]; then return 0; fi
+	say "Building hfs (debug, R4, postgres, cassandra), as demo.yml does. A cold build takes 10 to 20 minutes."
+	cargo build --locked -p helios-hfs --bin hfs --no-default-features --features R4,postgres,cassandra || return 1
+	cp target/debug/hfs "$out/bin/hfs-debug" || return 1
+	say "hfs-debug: $("$out/bin/hfs-debug" --version 2>&1 | head -1), sha256 $(sha256 "$out/bin/hfs-debug" | cut -c1-16)"
+}
+cargo_build_hfs_release() {  # the benchmark's and the recorded Inferno runs' build
+	if [ -x "$out/bin/hfs-release" ]; then return 0; fi
+	say "Building hfs (release, cassandra, postgres), as the benchmark and the recorded Inferno runs did."
+	cargo build --locked --release -p helios-hfs --bin hfs --features cassandra,postgres || return 1
+	cp target/release/hfs "$out/bin/hfs-release" || return 1
+	say "hfs-release: $("$out/bin/hfs-release" --version 2>&1 | head -1), sha256 $(sha256 "$out/bin/hfs-release" | cut -c1-16)"
+}
+
+C_FILE=docker/cassandra/docker-compose.yml
+PG_FILE=docker/postgres/docker-compose.yml
+cass() { docker compose -p "$P_CASS" -f "$C_FILE" "$@"; }
+pg() { docker compose -p "$P_PG" -f "$PG_FILE" "$@"; }
+
+cassandra_fresh() {  # a fresh node with the keyspace and the ten tables
+	track_project "$P_CASS" "$C_FILE"
+	cass down -v --remove-orphans >/dev/null 2>&1
+	docker_room 3072 || return 1
+	CASSANDRA_HOST_PORT=$CASS_PORT cass up -d --wait --wait-timeout 240 || { cass logs --tail 50; return 1; }
+	cass cp docs/Cassandra/schema/keyspace-single-node.cql cassandra:/tmp/ &&
+		cass cp docs/Cassandra/schema/schema.cql cassandra:/tmp/ &&
+		cass exec -T cassandra cqlsh -f /tmp/keyspace-single-node.cql &&
+		cass exec -T cassandra cqlsh -k helios -f /tmp/schema.cql
+}
+postgres_fresh() {
+	track_project "$P_PG" "$PG_FILE"
+	pg down -v --remove-orphans >/dev/null 2>&1
+	docker_room 3072 || return 1
+	PG_HOST_PORT=$PG_PORT pg up -d --wait --wait-timeout 240 || { pg logs --tail 50; return 1; }
+}
+
+# start_hfs BACKEND BIN LOG: hfs on 127.0.0.1:$HFS_PORT, waits for /metadata.
+hfs_pid=
+start_hfs() {
+	local backend=$1 bin=$2 log=$3 rc=0 code
+	curl -s -m 2 -o /dev/null "http://127.0.0.1:$HFS_PORT/metadata" || rc=$?
+	if [ "$rc" -ne 7 ]; then
+		say "port $HFS_PORT is not free (curl exit $rc): stop what holds it, or pass another --port-base"
+		return 1
+	fi
+	if [ "$backend" = cassandra ]; then
+		HFS_STORAGE_BACKEND=cassandra HFS_CASSANDRA_CONTACT_POINTS=127.0.0.1:$CASS_PORT \
+			HFS_SERVER_HOST=127.0.0.1 HFS_SERVER_PORT=$HFS_PORT HFS_BASE_URL=http://127.0.0.1:$HFS_PORT \
+			"$bin" >"$log" 2>&1 &
+	else
+		HFS_STORAGE_BACKEND=postgres HFS_DATABASE_URL=postgresql://helios:helios@127.0.0.1:$PG_PORT/helios \
+			HFS_SERVER_HOST=127.0.0.1 HFS_SERVER_PORT=$HFS_PORT HFS_BASE_URL=http://127.0.0.1:$HFS_PORT \
+			"$bin" >"$log" 2>&1 &
+	fi
+	hfs_pid=$!
+	track_pid "$hfs_pid"
+	for _ in $(seq 1 150); do
+		code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:$HFS_PORT/metadata" || true)
+		[ "$code" = 200 ] && { say "hfs ($backend) answers on 127.0.0.1:$HFS_PORT, pid $hfs_pid"; return 0; }
+		kill -0 "$hfs_pid" 2>/dev/null || { say "hfs exited; the end of its log:"; tail -20 "$log"; return 1; }
+		sleep 2
+	done
+	say "hfs did not answer GET /metadata in 300 s; the end of its log:"
+	tail -20 "$log"
+	return 1
+}
+stop_hfs() { [ -n "$hfs_pid" ] && stop_pid "$hfs_pid"; hfs_pid=; }
+
+# The schema check of the required job: re-applying schema.cql is silent, the
+# keyspace holds ten tables, and system_schema matches expected-schema.txt
+# (ADR-aacruzgon-0026). Through cqlsh inside the node, so no cqlsh on the host.
+schema_check() {
+	local dir=$1 again tables
+	again=$(cass exec -T cassandra cqlsh -k helios -f /tmp/schema.cql 2>&1 | grep -v 'cqlsh was built against' || true)
+	if [ -n "$again" ]; then say "re-applying schema.cql printed: $again"; return 1; fi
+	tables=$(cass exec -T cassandra cqlsh -e \
+		"SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'helios'" 2>/dev/null |
+		awk 'NF == 1 && $1 !~ /^(table_name|-+)$/')
+	[ "$(echo "$tables" | wc -l | tr -d ' ')" = 10 ] || { say "the helios keyspace has these tables, not ten: $tables"; return 1; }
+	q() {
+		cass exec -T cassandra cqlsh -e "$1" 2>/dev/null |
+			awk -F'|' 'NF > 1 && !/^-/ { out = ""; for (i = 1; i <= NF; i++) { gsub(/^ +| +$/, "", $i); out = out (i > 1 ? " " : "") $i }; print out }' |
+			tail -n +2 | LC_ALL=C sort
+	}
+	{
+		echo "# columns: table column kind position clustering_order type"
+		q "SELECT table_name, column_name, kind, position, clustering_order, type FROM system_schema.columns WHERE keyspace_name = 'helios'"
+		echo "# options: table gc_grace_seconds default_time_to_live compaction_class scaling_parameters"
+		q "SELECT table_name, gc_grace_seconds, default_time_to_live, compaction['class'], compaction['scaling_parameters'] FROM system_schema.tables WHERE keyspace_name = 'helios'"
+	} >"$dir/actual-schema.txt"
+	if diff -u docs/Cassandra/schema/expected-schema.txt "$dir/actual-schema.txt" >"$dir/schema.diff"; then
+		say "schema matches docs/Cassandra/schema/expected-schema.txt ($(grep -vc '^#' "$dir/actual-schema.txt") rows)"
+	else
+		say "schema differs from expected-schema.txt:"; cat "$dir/schema.diff"; return 1
+	fi
+}
+
+# --- the stages --------------------------------------------------------------
+
+stage_demo() {
+	local dir=$out/demo ok=0
+	mkdir -p "$dir"
+	cargo_build_hfs_debug || { note "build failed"; return 1; }
+	track_project "$P_PG" "$PG_FILE"
+	track_project "$P_CASS" "$C_FILE"
+	docker_room 3072 || return 1
+	say "Demonstration on PostgreSQL 18.6 (run-demo.sh, the five checks of roadmap row 8.6)"
+	if DEMO_HFS_BIN=$out/bin/hfs-debug DEMO_HFS_PORT=$HFS_PORT COMPOSE_PROJECT=$P_PG DB_HOST_PORT=$PG_PORT \
+		RUN_DIR=$dir/postgres bash .github/scripts/demo-ci/run-demo.sh postgres; then
+		note "demo on PostgreSQL: PASS ($(tail -1 "$dir/postgres/demo.out"))"
+	else
+		note "demo on PostgreSQL: FAIL (see $dir/postgres/result.json)"; ok=1
+	fi
+	compose_down "$P_PG" "$PG_FILE"
+	say "Demonstration on Cassandra 5.0.9"
+	if DEMO_HFS_BIN=$out/bin/hfs-debug DEMO_HFS_PORT=$HFS_PORT COMPOSE_PROJECT=$P_CASS DB_HOST_PORT=$CASS_PORT \
+		RUN_DIR=$dir/cassandra bash .github/scripts/demo-ci/run-demo.sh cassandra; then
+		note "demo on Cassandra: PASS ($(tail -1 "$dir/cassandra/demo.out"))"
+	else
+		note "demo on Cassandra: FAIL (see $dir/cassandra/result.json)"; ok=1
+	fi
+	say "Schema check on the same node (the required job's three checks)"
+	if [ -n "$(cass ps -q cassandra 2>/dev/null)" ] && schema_check "$dir"; then
+		note "schema check: PASS"
+	else
+		note "schema check: FAIL"; ok=1
+	fi
+	compose_down "$P_CASS" "$C_FILE"
+	return $ok
+}
+
+# Compare a run's results JSON with the recorded one, test by test.
+inferno_compare() {  # run.json recorded.json label
+	python3 - "$1" "$2" "$3" "$INFERNO_EXPECTED_TESTS" <<'PY'
+import collections, json, os, sys
+run, recorded, label, expected = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+if not os.path.exists(run) or os.path.getsize(run) == 0:
+    sys.exit(f"{label}: {run} is missing or empty")
+def results(path):
+    return {r["test_id"]: r["result"] for r in json.load(open(path)) if r.get("test_id")}
+got, want = results(run), results(recorded)
+counts = collections.Counter(got.values())
+print(f"{label}: {len(got)} tests, " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+      + f"; recorded: {sum(v == 'pass' for v in want.values())} of {len(want)} pass")
+differ = sorted(t for t in set(got) | set(want) if got.get(t) != want.get(t))
+for t in differ:
+    print(f"  {t}: {got.get(t)} here, {want.get(t)} recorded")
+if len(got) != expected or differ:
+    sys.exit(1)
+PY
+}
+
+stage_inferno() {
+	local dir=$out/inferno ok=0 backend url=http://127.0.0.1:$HFS_PORT rc
+	mkdir -p "$dir"
+	cargo_build_hfs_release || { note "build failed"; return 1; }
+	say "Building the kit's image (Ruby 3.3.6 and inferno_core 1.4.4, pinned)"
+	(cd utils/inferno-test-kit && docker compose build inferno) || { note "the kit's image did not build"; return 1; }
+	for backend in cassandra postgres; do
+		say "Inferno kit on $backend"
+		if [ "$backend" = cassandra ]; then cassandra_fresh; else postgres_fresh; fi || {
+			note "$backend did not start"; ok=1; continue
+		}
+		docker_room 768 || { ok=1; continue; }
+		if start_hfs "$backend" "$out/bin/hfs-release" "$dir/hfs-$backend.log"; then
+			rc=0
+			utils/inferno-test-kit/run.sh execute "$url" "$dir/$backend.json" || rc=$?
+			say "inferno execute exited $rc (0: all passed, 3: a test failed)"
+			kill -0 "$hfs_pid" 2>/dev/null || { say "the hfs this stage started is no longer running"; rc=99; }
+			if inferno_compare "$dir/$backend.json" "utils/inferno-test-kit/results/$backend.json" "$backend" &&
+				[ "$rc" != 99 ]; then
+				note "Inferno on $backend: PASS (every test as recorded in utils/inferno-test-kit/results/$backend.json)"
+			else
+				note "Inferno on $backend: FAIL (differs from the recorded results; see $dir/$backend.json)"; ok=1
+			fi
+		else
+			note "Inferno on $backend: FAIL (hfs did not start)"; ok=1
+		fi
+		stop_hfs
+		if [ "$backend" = cassandra ]; then compose_down "$P_CASS" "$C_FILE"; else compose_down "$P_PG" "$PG_FILE"; fi
+	done
+	return $ok
+}
+
+# run_test NAME: a cargo command whose output goes to tests/NAME.log; with
+# EXACT, it must run exactly one test.
+run_test() {
+	local name=$1 exact=$2 log=$out/tests/$1.log rc=0
+	shift 2
+	say "== $name"
+	"$@" >"$log" 2>&1 || rc=$?
+	tail -3 "$log"
+	if [ "$rc" -eq 0 ] && [ "$exact" = exact ] && ! grep -Eq '^test result: ok\. 1 passed;' "$log"; then
+		say "$name did not run exactly one test"; rc=1
+	fi
+	if [ "$rc" -eq 0 ]; then note "$name: PASS"; else note "$name: FAIL (exit $rc, $log)"; fi
+	return $rc
+}
+
+stage_tests() {
+	local ok=0 url=127.0.0.1:$CASS_PORT container=$P_CASS-cassandra-1 t
+	mkdir -p "$out/tests"
+	say "Building the test binaries the required job builds (cold: 10 to 20 minutes)"
+	cargo test --locked -p helios-persistence --features cassandra --test cassandra_tests --test backend_capability_contract --no-run &&
+		cargo test --locked -p helios-persistence --features cassandra --lib --no-run &&
+		cargo test --locked -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a --no-run ||
+		{ note "build failed"; return 1; }
+	say "Harness tests (no Docker)"
+	run_test bench-harness-tests - python3 -I "$repo/docs/Cassandra/benchmark/test_bench.py" || ok=1
+	cassandra_fresh || { note "the node did not start"; return 1; }
+	schema_check "$out/tests" && note "schema check: PASS" || { note "schema check: FAIL"; ok=1; }
+	run_test persistence-integration - env HFS_TEST_CASSANDRA_URL=$url \
+		cargo test -p helios-persistence --features cassandra --test cassandra_tests --test backend_capability_contract || ok=1
+	run_test persistence-lib - env HFS_TEST_CASSANDRA_URL=$url HFS_TEST_CASSANDRA_TOMBSTONE_URL=$url \
+		cargo test -p helios-persistence --features cassandra --lib -- backends::cassandra --skip "$AT_LIMIT_TEST" || ok=1
+	run_test persistence-lib-at-limit-batch exact env HFS_TEST_CASSANDRA_URL=$url \
+		cargo test -p helios-persistence --features cassandra --lib -- --exact "$AT_LIMIT_TEST" || ok=1
+	for t in milestone_a_create_then_read_through_rest step3_crud_through_rest step6_search_rejections_through_rest \
+		step6_scope_rows_through_rest step6_tenant_discovery_through_rest; do
+		run_test "$t" exact env HFS_TEST_CASSANDRA_URL=$url \
+			cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- --exact "$t" || ok=1
+	done
+	run_test post-suite-sweep-and-check exact env HFS_TEST_POST_SUITE_STRICT=1 HFS_TEST_POST_SUITE_URL=$url \
+		cargo test -p helios-persistence --features cassandra --lib -- \
+		--ignored --exact backends::cassandra::sweeper::post_suite::post_suite_sweep_and_check --nocapture || ok=1
+	grep -q '\[post-suite-verdict pass=true\]' "$out/tests/post-suite-sweep-and-check.log" ||
+		{ note "post-suite verdict: FAIL (no [post-suite-verdict pass=true])"; ok=1; }
+	# Last, as in CI: it stops and starts this stage's node.
+	run_test readiness_reports_down_while_cassandra_is_stopped exact env HFS_TEST_CASSANDRA_URL=$url \
+		HFS_TEST_CASSANDRA_STOPPABLE_CONTAINER=$container \
+		cargo test -p helios-hfs --no-default-features --features R4,cassandra --test cassandra_milestone_a -- \
+		--exact readiness_reports_down_while_cassandra_is_stopped || ok=1
+	compose_down "$P_CASS" "$C_FILE"
+	return $ok
+}
+
+stage_failure() {
+	local dir=$out/failure ok=0 mem room rc
+	mkdir -p "$dir/single"
+	cargo_build_hfs_debug || { note "build failed"; return 1; }
+	cargo test --locked -p helios-persistence --features cassandra --lib --no-run || { note "build failed"; return 1; }
+	track_project "$P_FT" "$C_FILE"
+	docker_room 3072 || return 1
+	say "Single-node failure tests (roadmap row 8.1): crash tests, rows 4, 13, kill -9, 14 (two variants), 15 (two variants). About 25 minutes."
+	rc=0
+	FT_CONTAINER=$P_FT-cassandra-1 FT_CQL=127.0.0.1:$FT_CQL_PORT FT_HFS_BIN=$out/bin/hfs-debug \
+		FT_HFS_PORT=$FT_HFS_PORT FT_OUT=$dir/single FT_RUN_ID=repro$stamp \
+		python3 docs/Cassandra/failure-tests/single/run.py --fresh-node --compose-project "$P_FT" \
+		--cql-port "$FT_CQL_PORT" --crash-tests --log "$dir/single/failure-test-log.md" || rc=$?
+	compose_down "$P_FT" "$C_FILE"
+	if [ "$rc" -eq 0 ]; then note "single-node failure tests: PASS ($dir/single/failure-test-log.md)"; else
+		note "single-node failure tests: FAIL (exit $rc, $dir/single/failure-test-log.md)"; ok=1
+	fi
+
+	# The three-node rows: 1,700 MiB per node (5,100 MiB) and 2 GiB for hfs in
+	# a container (docs/Cassandra/failure-tests/cluster/README.md, "Run").
+	mem=$(docker_mem_mib)
+	if [ "$cluster" = no ] || { [ "$cluster" = auto ] && [ "${mem:-0}" -lt 12288 ]; }; then
+		note "three-node failure tests: SKIP (they need 7,148 MiB of container limits; Docker has ${mem:-?} MiB; run with --cluster where it has 12 GiB or more)"
+		return $ok
+	fi
+	room=7200
+	docker_room "$room" || { note "three-node failure tests: FAIL (no room in Docker)"; return 1; }
+	mkdir -p "$dir/cluster"
+	track_project "$P_CLUSTER" "docker/cassandra/docker-compose.cluster.yml"
+	export FT_PROJECT=$P_CLUSTER FT_SUBNET_PREFIX=$CL_SUBNET
+	export FT_HOST_PORT_1=$CL_PORT_1 FT_HOST_PORT_2=$CL_PORT_2 FT_HOST_PORT_3=$CL_PORT_3
+	export FT_HFS_BIN=$out/bin/hfs-debug FT_HFS_PORT=$CL_HFS_PORT FT_OUT=$dir/cluster FT_RUN_ID=repro$stamp
+	# A Linux host has no route to the nodes (rootless Docker): hfs runs in a
+	# container. On a Mac, only OrbStack routes them, and hfs runs on the host.
+	if [ "$os" = Linux ]; then export FT_HFS_MODE=container; else
+		export FT_HFS_MODE=host FT_HFS_LOG=$dir/cluster/hfs.log
+	fi
+	say "Three-node failure tests (roadmap row 8.3): rows 4, 3, 9, 11 (none, stop, kill) and 12. About 30 minutes."
+	rc=0
+	bash docs/Cassandra/failure-tests/cluster/cluster.sh up &&
+		bash docs/Cassandra/failure-tests/cluster/start-hfs.sh start &&
+		bash docs/Cassandra/failure-tests/cluster/run-all.sh "$dir/cluster" || rc=$?
+	bash docs/Cassandra/failure-tests/cluster/start-hfs.sh stop || true
+	bash docs/Cassandra/failure-tests/cluster/cluster.sh down || true
+	if [ "$rc" -eq 0 ]; then note "three-node failure tests: PASS ($dir/cluster/failure-test-log.md)"; else
+		note "three-node failure tests: FAIL (exit $rc, $dir/cluster/failure-test-log.md)"; ok=1
+	fi
+	return $ok
+}
+
+download() {  # download URL FILE, with retries
+	curl -fL --retry 5 --retry-delay 3 -sS -o "$2.part" "$1" && mv "$2.part" "$2"
+}
+
+stage_datasets() {
+	local dir=$cache/datasets f base=https://github.com/$GH_REPO/releases/download/$DATASETS_TAG ok=0
+	mkdir -p "$dir"
+	for f in patient-observation-10000.ndjson patient-observation-100000.ndjson manifest.json SHA256SUMS; do
+		if [ -f "$dir/$f" ] && [ "$f" != SHA256SUMS ] && [ "$f" != manifest.json ]; then
+			say "have $f (checked below)"
+		else
+			say "downloading $f from the release $DATASETS_TAG"
+			download "$base/$f" "$dir/$f" || { note "download of $f failed"; return 1; }
+		fi
+	done
+	say "Checking the files against the committed docs/Cassandra/datasets/SHA256SUMS"
+	if (cd "$dir" && sha256_check "$repo/docs/Cassandra/datasets/SHA256SUMS"); then
+		note "dataset SHA-256: PASS (both files match the committed checksums)"
+	else
+		note "dataset SHA-256: FAIL"; ok=1
+	fi
+	cmp -s "$dir/SHA256SUMS" docs/Cassandra/datasets/SHA256SUMS && cmp -s "$dir/manifest.json" docs/Cassandra/datasets/manifest.json &&
+		note "release SHA256SUMS and manifest.json: PASS (identical to the committed ones)" ||
+		{ note "release SHA256SUMS or manifest.json: FAIL (differs from the committed one)"; ok=1; }
+	cp docs/Cassandra/datasets/SHA256SUMS "$out/datasets-SHA256SUMS"
+	return $ok
+}
+
+stage_datasets_regenerate() {
+	local dir=$out/datasets-regenerated
+	mkdir -p "$dir"
+	say "Regenerating both datasets with Synthea v4.0.0 (pinned by SHA-256) and comparing them with manifest.json. About 1-3 minutes, 2.5 GB of memory, 1.6 GB of scratch."
+	if python3 docs/Cassandra/datasets/generate_datasets.py --verify --out-dir "$dir/out" \
+		--work-dir "$dir/work" --jar-cache "$cache/synthea"; then
+		note "regenerated datasets: PASS (byte-identical to the committed checksums)"
+		rm -rf "$dir/work"
+	else
+		note "regenerated datasets: FAIL"; return 1
+	fi
+}
+
+stage_bench_smoke() {
+	local dir=$out/bench-smoke k6 ok=0 backend project
+	mkdir -p "$dir"
+	if ! (cd "$cache/datasets" 2>/dev/null && sha256_check "$repo/docs/Cassandra/datasets/SHA256SUMS" >/dev/null 2>&1); then
+		say "The smoke run needs the datasets: running the datasets stage first."
+		stage_datasets || return 1
+	fi
+	cargo_build_hfs_release || { note "build failed"; return 1; }
+	k6=$(python3 docs/Cassandra/benchmark/bench.py fetch-k6 --dest "$cache/k6" | tail -1)
+	[ -x "$k6" ] || { note "k6 could not be fetched"; return 1; }
+	say "k6: $k6"
+	for backend in postgres cassandra; do
+		if [ "$backend" = cassandra ]; then project=$P_BENCH_CASS; track_project "$project" "$C_FILE"; else
+			project=$P_BENCH_PG; track_project "$project" "$PG_FILE"
+		fi
+		docker_room 3072 || { ok=1; continue; }
+		say "Smoke run on $backend: create and read, concurrency 8, 10,000 resources, 2 runs of 20 s at 50 requests/s, the 3 GiB profile. Not for any report."
+		python3 docs/Cassandra/benchmark/bench.py run --backend "$backend" $([ "$backend" = postgres ] && echo --baseline on) \
+			--profile 3g --ops create,read --concurrency 8 --sizes 10000 --runs 2 --duration 20 --warmup 5 --rate 50 \
+			--project "$project" --db-port "$BENCH_DB_PORT" --hfs-port "$BENCH_HFS_PORT" \
+			--hfs-bin "$out/bin/hfs-release" --build-profile release --label reproduce-smoke \
+			--k6 "$k6" --dataset-dir "$cache/datasets" --out "$dir" || ok=1
+	done
+	python3 - "$dir/runs.csv" <<'PY' || ok=1
+import collections, csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+by = collections.Counter((r["backend"], r["status"]) for r in rows)
+for (backend, status), n in sorted(by.items()):
+    print(f"  {backend}: {n} runs {status}")
+okrows = [r for r in rows if r["status"] == "ok"]
+for r in okrows:
+    print(f"  {r['backend']} {r['op']} run {r['run']}: {float(r['ok_rps']):.1f} 2xx/s, p95 {float(r['p95_ok_ms']):.1f} ms, dropped {r['drop_pct']} %")
+backends = {r["backend"] for r in okrows}
+sys.exit(0 if len(okrows) == 8 and len(rows) == 8 and len(backends) == 2 else 1)
+PY
+	if [ "$ok" -eq 0 ]; then note "smoke benchmark: PASS (8 of 8 runs ok, $dir/runs.csv)"; else note "smoke benchmark: FAIL ($dir)"; fi
+	return $ok
+}
+
+stage_bench_full() {
+	local k6=\$K6 data=$cache/datasets o=\$HOME/hfs-bench/report
+	cat <<EOF
+The full Step 8 benchmark is not run by this script: it takes about 17 hours
+on one machine (docs/Cassandra/benchmark/README.md, "Running the full
+matrix"), plus B2, B3 and the named cases. Step 8 ran it on one Linux machine
+(AMD Ryzen 7 5800X, 62.7 GiB, Debian 13) with nothing else in Docker, each
+database held to 4 CPUs and 5 GiB (ADR-aacruzgon-0002, 0120, 0122). Laptop
+numbers never go in the report. To run it, from this checkout:
+
+  cargo build --locked --release -p helios-hfs --features cassandra,postgres
+  K6=\$(python3 docs/Cassandra/benchmark/bench.py fetch-k6 --dest $cache/k6 | tail -1)
+  $0 --datasets        # or: python3 docs/Cassandra/datasets/generate_datasets.py --out-dir $data
+  python3 docs/Cassandra/benchmark/bench.py overnight --hours 20 --dataset-dir $data --k6 $k6 --out $o
+
+or the matrix's legs one by one, with the committed rates.json:
+
+  python3 docs/Cassandra/benchmark/bench.py run --backend cassandra --k6 $k6 --dataset-dir $data --out $o/matrix
+  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline on --k6 $k6 --dataset-dir $data --out $o/matrix
+  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline off --ops create,update --k6 $k6 --dataset-dir $data --out $o/matrix
+
+The exact command of every part Step 8 ran (the three repetitions, B2, B3,
+LWT steady state and the named cases) is in the README inside the release
+$RESULTS_TAG ($RESULTS_ASSET); --results downloads it.
+EOF
+	note "full benchmark: PRINTED (commands above; not run)"
+}
+
+stage_results() {
+	local dir=$out/results dl=$cache/results tree ok=0 same=0 differ=0 absent=0 f rel
+	mkdir -p "$dir/regen/matrix" "$dl"
+	for f in "$RESULTS_ASSET" SHA256SUMS; do
+		if [ -f "$dl/$f" ] && [ "$f" != SHA256SUMS ]; then say "have $f (checked below)"; else
+			say "downloading $f from the release $RESULTS_TAG"
+			download "https://github.com/$GH_REPO/releases/download/$RESULTS_TAG/$f" "$dl/$f" || { note "download of $f failed"; return 1; }
+		fi
+	done
+	if (cd "$dl" && sha256_check SHA256SUMS); then note "results archive SHA-256: PASS"; else
+		note "results archive SHA-256: FAIL"; return 1
+	fi
+	rm -rf "$dir/release"
+	mkdir -p "$dir/release"
+	tar -xzf "$dl/$RESULTS_ASSET" -C "$dir/release" || { note "the archive did not extract"; return 1; }
+	tree=$(find "$dir/release" -mindepth 1 -maxdepth 1 -type d | head -1)
+	say "Extracted to $tree"
+
+	# The committed CSVs and environment records are the archive's own files.
+	say "Comparing the committed $RESULTS_DIR with the archive, file by file"
+	while IFS= read -r rel; do
+		case "$rel" in README.md | nodetool-summary.csv | matrix/cells-by-repetition.csv | tools/*) continue ;; esac
+		if [ ! -f "$tree/$rel" ]; then absent=$((absent + 1)); say "  not in the archive: $rel"
+		elif cmp -s "$RESULTS_DIR/$rel" "$tree/$rel"; then same=$((same + 1))
+		else differ=$((differ + 1)); say "  differs: $rel"; fi
+	done < <(cd "$RESULTS_DIR" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+	if [ "$differ" -eq 0 ] && [ "$absent" -eq 0 ] && [ "$same" -gt 0 ]; then
+		note "committed CSVs and environment records: PASS ($same files identical to the archive's)"
+	else
+		note "committed CSVs and environment records: FAIL ($same identical, $differ different, $absent not in the archive)"; ok=1
+	fi
+
+	# The two tables made in the repository, regenerated with its tools/.
+	cp "$RESULTS_DIR/matrix/runs.csv" "$dir/regen/matrix/runs.csv"
+	python3 -I "$RESULTS_DIR/tools/cells_by_repetition.py" "$dir/regen" &&
+		cmp "$dir/regen/matrix/cells-by-repetition.csv" "$RESULTS_DIR/matrix/cells-by-repetition.csv" &&
+		note "matrix/cells-by-repetition.csv regenerated: PASS (byte-identical)" ||
+		{ note "matrix/cells-by-repetition.csv regenerated: FAIL"; ok=1; }
+	python3 -I "$RESULTS_DIR/tools/nodetool_summary.py" "$tree" >"$dir/regen/nodetool-summary.csv" &&
+		cmp "$dir/regen/nodetool-summary.csv" "$RESULTS_DIR/nodetool-summary.csv" &&
+		note "nodetool-summary.csv regenerated from the archive: PASS (byte-identical, $(($(wc -l <"$dir/regen/nodetool-summary.csv") - 1)) rows)" ||
+		{ note "nodetool-summary.csv regenerated from the archive: FAIL"; ok=1; }
+
+	# The headline figures the report and the slides read: per cell, the mean of
+	# the three runs' p95 of 2xx responses and their 2xx throughput.
+	python3 - "$dir/regen/matrix/cells-by-repetition.csv" "$dir/cell-means.md" <<'PY' || ok=1
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+lines = ["| backend | size | op | concurrency | p95 of 2xx, mean of 3 runs (ms) | 2xx/s, mean of 3 runs |",
+         "| --- | ---: | --- | ---: | ---: | ---: |"]
+for r in rows:
+    lines.append(f"| {r['backend']} | {r['size']} | {r['op']} | {r['concurrency']} | "
+                 f"{float(r['p95_ok_ms_mean_of_per_run_values']):.2f} | {float(r['ok_rps_mean_of_per_run_values']):.1f} |")
+open(sys.argv[2], "w").write("\n".join(lines) + "\n")
+print(f"  {len(rows)} cells written to {sys.argv[2]}")
+sys.exit(0 if len(rows) == 84 else 1)
+PY
+	return $ok
+}
+
+# --- run ---------------------------------------------------------------------
+
+hr
+say "reproduce.sh: $(printf '%s ' "${stages[@]}")"
+say "repository $repo"
+say "output     $out"
+check_prerequisites
+print_resources
+if [ ${#missing[@]} -gt 0 ]; then
+	hr
+	say "Missing prerequisites; install them and run again (nothing was started):"
+	for m in "${missing[@]}"; do say "  - $m"; done
+	exit 2
+fi
+say "Prerequisites: all present."
+BASH_VERSION_STR=$BASH_VERSION record_environment | sed 's/^/Environment: /'
+say "Environment record: $out/environment.json"
+[ "$check_only" = yes ] && exit 0
+
+results=()
+overall=0
+for stage in "${stages[@]}"; do
+	hr
+	say "STAGE $stage   (log: $out/logs/$stage.log)"
+	hr
+	: >"$out/logs/$stage.notes"
+	t0=$(now)
+	fn=stage_$(echo "$stage" | tr - _)
+	(
+		trap 'stop_hfs; cleanup_all' EXIT
+		"$fn"
+	) 2>&1 | tee "$out/logs/$stage.log"
+	rc=${PIPESTATUS[0]}
+	secs=$(($(now) - t0))
+	case "$stage" in bench-full) status=PRINTED ;; *) if [ "$rc" -eq 0 ]; then status=PASS; else status=FAIL; overall=1; fi ;; esac
+	results+=("$stage|$status|$secs")
+	say "STAGE $stage: $status in $((secs / 60)) min $((secs % 60)) s"
+done
+
+hr
+say "SUMMARY ($out/summary.md)"
+{
+	echo "# reproduce.sh summary"
+	echo
+	echo "Commit \`$(git rev-parse HEAD)\`, started $stamp. Environment: \`environment.json\`."
+	echo
+	echo "| Stage | Result | Time | Details |"
+	echo "| --- | --- | ---: | --- |"
+	for r in "${results[@]}"; do
+		IFS='|' read -r s st secs <<<"$r"
+		details=$(sed 's/|/\\|/g' "$out/logs/$s.notes" 2>/dev/null | paste -sd ';' - | sed 's/;/; /g')
+		echo "| $s | $st | $((secs / 60)) min $((secs % 60)) s | $details |"
+	done
+} >"$out/summary.md"
+python3 - "$out/summary.json" "${results[@]}" <<'PY'
+import json, sys
+json.dump([dict(zip(("stage", "result", "seconds"), (s, r, int(t)))) for s, r, t in (x.split("|") for x in sys.argv[2:])],
+          open(sys.argv[1], "w"), indent=2)
+PY
+for r in "${results[@]}"; do
+	IFS='|' read -r s st secs <<<"$r"
+	printf '  %-20s %-8s %4d min %2d s\n' "$s" "$st" $((secs / 60)) $((secs % 60))
+	sed 's/^/      /' "$out/logs/$s.notes" 2>/dev/null
+done
+exit $overall

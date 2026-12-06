@@ -10,10 +10,17 @@
 
       | Cell | Cassandra | PostgreSQL `off` | PostgreSQL `on` |
       | --- | ---: | ---: | ---: |
-      | create, 10,000, c32 | 2.02 (1182 ok/s, 0.0 %) | 3.67 (1181, 0.1 %) | 8.52 (1160, 1.9 %) |
+      | create, 10,000, c32 | 2.02 (1182 ok/s, 0.0 %) | 3.67 (1181, 0.1 %) | 8.52† (1160, 1.9 %) |
       | update, 10,000, c32 | 3.45 (1134, 0.0 %) | 4.14 (1134, 0.0 %) | 4.80 (1134, 0.0 %) |
-      | create, 100,000, c32 | 2.11 (1139, 0.0 %) | 3.93 (1137, 0.1 %) | 12.57 (1105, 3.0 %) |
-      | update, 100,000, c32 | 3.44 (890, 0.0 %) | 4.50 (887, 0.4 %) | 14.94 (856, 3.8 %) |
+      | create, 100,000, c32 | 2.11 (1139, 0.0 %) | 3.93 (1137, 0.1 %) | 12.57† (1105, 3.0 %) |
+      | update, 100,000, c32 | 3.44 (890, 0.0 %) | 4.50 (887, 0.4 %) | 14.94† (856, 3.8 %) |
+
+      † Saturated: the mean drop is above 1 %, so this p95 is what the requests that got a virtual user saw, not PostgreSQL `on`'s latency at that rate (ADR-aacruzgon-0122, decision 4). Compare these three cells on `ok/s`, or by their B2 run at 4× the virtual users (`b2/runs.csv`):
+      - create, 10,000: p95 12.85 ms, 1177.3 ok/s, 0.4 % dropped;
+      - create, 100,000: p95 32.54 ms, 1127.7 ok/s, 0.99 % dropped;
+      - update, 100,000: p95 68.22 ms, 859.8 ok/s, 3.4 % dropped, still saturated.
+
+      Cassandra and `off` dropped under 1 % in all four cells and had no B2 run.
 
       In the write cells at c1, `on` dropped 27–37 % of its schedule, `off` 6–20 %, Cassandra 1.9–2.4 %.
 - **Decision:**

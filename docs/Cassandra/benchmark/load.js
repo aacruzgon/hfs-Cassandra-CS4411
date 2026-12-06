@@ -161,8 +161,9 @@ export default function (data) {
     delete resource.id;
     http.post(`${BASE}/${resource.resourceType}`, JSON.stringify(resource), params);
   } else if (OP === 'update') {
-    // Narrative is not a search parameter here, so an update writes a new
-    // version without changing what the search indexes hold.
+    // Narrative is not a search parameter here, so the indexed values stay the same. On Cassandra the
+    // resources_by_type, token and URI rows still move to the new last_updated, which is in their key,
+    // and leave tombstones; only the date rows stay (walkthrough.md, the index rule).
     const resource = JSON.parse(pick(bodies, n));
     resource.text = {
       status: 'generated',
@@ -199,8 +200,9 @@ export default function (data) {
   } else if (NAMED_SEARCH_OPS.includes(OP)) {
     http.get(`${BASE}/${pick(queries, n)}`, params);
   } else if (OP === 'massupdate') {
-    // Each Observation once, in the dataset's order. New narrative, so no search index row changes;
-    // its resources_by_type row moves to the new last_updated and leaves a tombstone (walkthrough G8).
+    // Each Observation once, in the dataset's order, with new narrative: the indexed values stay the same,
+    // but on Cassandra every row keyed on last_updated moves and leaves a tombstone (resources_by_type,
+    // token and URI tables). The count and the scan read only resources_by_type (walkthrough G8).
     const resource = JSON.parse(observations[n]);
     resource.text = {
       status: 'generated',

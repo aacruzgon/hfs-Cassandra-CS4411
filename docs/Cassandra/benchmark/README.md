@@ -74,7 +74,7 @@ Added on 2026-11-28 (PR #76, follow-up 1 of bench-checkpoint-prep). Each run rec
 | --- | --- | --- |
 | `create` | `POST /<type>`, one resource | The dataset's own bodies, without their id. So 99.8% Observations, as in the dataset. |
 | `read` | `GET /<type>/<id>` | Every id of the dataset, in a fixed scattered order. |
-| `update` | `PUT /<type>/<id>`, with new narrative text | The same. Narrative is not a search parameter here, so indexes don't change. |
+| `update` | `PUT /<type>/<id>`, with new narrative text | The same. Narrative is not a search parameter here, so the indexed values stay the same; on Cassandra the token and URI rows still move to the new `last_updated` and leave tombstones, as `resources_by_type`'s does. |
 | `token` | `Observation?code=<system|code>&_count=20` | The 20 most frequent codes in the dataset. |
 | `date` | `Observation?date=ge<month>&date=lt<next month>&_count=20` | The 12 busiest months. |
 | `uri` | `Observation?_profile=<url>&_count=20` | The 19 profiles in the dataset (the fewer-than-20 is the dataset's own count). |
@@ -358,13 +358,13 @@ Run it again with `--backend postgres`; it costs a few minutes.
 For each size, `massupdate` does six things:
 
 1. It restores the loaded, settled snapshot.
-2. It PUTs every Observation once, through k6 on `--update-vus` clients (32 by default). Each Observation gets new narrative text, so its `resources_by_type` row moves to the new `last_updated` and leaves a tombstone.
+2. It PUTs every Observation once, through k6 on `--update-vus` clients (32 by default). Each Observation gets new narrative text. Its indexed values stay the same, but on Cassandra its `resources_by_type`, token and URI rows move to the new `last_updated` and leave tombstones. The count and the scan read only `resources_by_type`.
 3. It sends `GET Observation?_summary=count`.
 4. It pages `Observation?_count=<--page-count>` (100 by default), unfiltered, to its last page, following `next`. All of this happens well inside `gc_grace_seconds`.
 5. Between the steps, it reads `tablestats` (`tablestats-<phase>.txt`) and takes the named reading.
 6. It runs the usual collectors at the end.
 
-An error page is recorded, and the scan stops there. The run still counts as measured: at 100,000 the scan nears the failure threshold by construction (roadmap Step 8).
+An error page is recorded, and the scan stops there. The run still counts as measured: at 100,000 the scan nears the failure threshold by construction (roadmap Step 8). A read that crosses `tombstone_failure_threshold` (100,000 per read) is aborted by the node, and `hfs` answers 503; `tombstone_failures` tells that from a node that is down. At 100,000, Step 8's largest read logged 99,789 tombstones, and none failed.
 
 Each run writes these files to `<leg>/<size>/massupdate/run<k>/`:
 
@@ -390,7 +390,8 @@ Each run writes these files to `<leg>/<size>/massupdate/run<k>/`:
   - `scan_complete`, which is true when it reached a page with no `next`;
   - `scan_statuses` and `scan_first_error`;
   - `scan_total_ms`;
-  - `scan_page_p50_ms`, `scan_page_p99_ms`, `scan_page_max_ms` and `scan_last_page_ms`.
+  - `scan_page_p50_ms`, `scan_page_p99_ms`, `scan_page_max_ms` and `scan_last_page_ms`;
+  - not in the CSV: `scan_distinct_ids`, the scan's distinct ids, is in each run's `massupdate.json` only, and nothing checks it against `scan_entries`, `observations` and `count_total` (#207). In all four of Step 8's runs, the four figures were equal.
 - **The time window:** `seconds_update_start_to_scan_end`, against `gc_grace_seconds` (10,800 on `resources_by_type`).
 - **`resources_by_type`'s tombstones per slice,** from `tablestats`' last-five-minutes histograms. These are histogram bucket bounds: 1,109 means 925 to 1,109.
   - after the PUTs: `rbt_tombstones_avg_after_update` and `rbt_tombstones_max_after_update`;
@@ -429,7 +430,7 @@ It runs untimed, on PostgreSQL (synchronous commit on) and then on Cassandra, fr
 - `statuses_postgres` and `statuses_cassandra` give the status counts;
 - `first_error_postgres` and `first_error_cassandra` give each scan's first error.
 
-`equivalence-differences.json` holds every row that isn't `same`, with its request and every id found by one backend only. A difference is a finding.
+`equivalence-differences.json` holds every row that isn't `same`, with its request and every id found by one backend only. A difference is a finding. A row with `complete_postgres` or `complete_cassandra` false is a scan that failed (see `first_error_*`), not a difference in results, though it is listed there too and its `same` is false (#207). In Step 8 every row completed on both backends.
 
 ### Batch sizes
 

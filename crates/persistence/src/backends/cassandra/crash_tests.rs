@@ -41,7 +41,7 @@ use crate::core::search::SearchProvider;
 use crate::core::{ResourceStorage, VersionedStorage};
 use crate::error::{BackendError, ConcurrencyError, StorageError, StorageResult};
 use crate::tenant::TenantContext;
-use crate::types::StoredResource;
+use crate::types::{SearchParamType, SearchParameter, SearchQuery, SearchValue, StoredResource};
 
 const SKIP: &str = "skipping: HFS_TEST_CASSANDRA_URL is not set";
 
@@ -57,6 +57,55 @@ fn gender(resource: &StoredResource) -> String {
         .as_str()
         .expect("a gender")
         .to_string()
+}
+
+/// `Patient?<code>=<value>` (token) in `t`.
+fn token_query(code: &str, value: &str) -> SearchQuery {
+    SearchQuery::new("Patient").with_parameter(SearchParameter {
+        name: code.to_string(),
+        param_type: SearchParamType::Token,
+        modifier: None,
+        values: vec![SearchValue::eq(value)],
+        ..Default::default()
+    })
+}
+
+/// The ids the backend's `search` finds for `Patient?<code>=<value>` in `t`, every page, sorted: what a client
+/// searching through REST is shown (section 6, "search hides the resource until the sweeper runs").
+async fn found(backend: &CassandraBackend, t: &str, code: &str, value: &str) -> Vec<String> {
+    let tenant = context(t);
+    let mut ids = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut query = token_query(code, value).with_count(50);
+        if let Some(next) = cursor.take() {
+            query = query.with_cursor(next);
+        }
+        let page = backend.search(&tenant, &query).await.expect("search");
+        ids.extend(page.resources.items.iter().map(|r| r.id().to_string()));
+        match page.resources.page_info.next_cursor {
+            Some(next) if page.resources.page_info.has_next => cursor = Some(next),
+            _ => break,
+        }
+    }
+    ids.sort();
+    ids
+}
+
+/// `search_count` of `Patient?<code>=<value>` in `t`: the total a filtered `_summary=count` answers.
+async fn found_total(backend: &CassandraBackend, t: &str, code: &str, value: &str) -> u64 {
+    backend
+        .search_count(&context(t), &token_query(code, value))
+        .await
+        .expect("search_count")
+}
+
+/// `count(Some("Patient"))` in `t`: the type count an unfiltered `_summary=count` answers.
+async fn patient_count(backend: &CassandraBackend, t: &str) -> u64 {
+    backend
+        .count(&context(t), Some("Patient"))
+        .await
+        .expect("count")
 }
 
 /// Holds `write` at `point` for `(t, id, version)`, waits until it gets there, and aborts it: a crash (RV15).
@@ -392,10 +441,29 @@ async fn cas_then_crash_on_create_is_readable_at_once_and_indexed_after_the_swee
     );
     assert!(rbt_rows(&backend, &t, "p").await.is_empty());
     assert_eq!(intents(&backend, &t, "p", since).await, vec![1]);
+    // Section 6, row "CAS then crash": search hides the resource until the sweeper runs. `count` is only
+    // bounded before the sweep: one too low after a crashed create (section 6's preamble, IW9).
+    assert!(found(&backend, &t, "gender", "male").await.is_empty());
+    let (count_before, total_before) = (
+        patient_count(&backend, &t).await,
+        found_total(&backend, &t, "gender", "male").await,
+    );
+    assert!(count_before <= 1, "count before the sweep: {count_before}");
+    assert!(
+        total_before <= 1,
+        "search_count before the sweep: {total_before}"
+    );
 
     let report = pass(&backend, &t, since).await;
     assert_eq!((report.current, report.done), (1, 1), "{report}");
     assert!(report.is_complete(), "{report}");
+    // ...then returns it, and `count` is correct after the sweep.
+    assert_eq!(found(&backend, &t, "gender", "male").await, vec!["p"]);
+    assert_eq!(found_total(&backend, &t, "gender", "male").await, 1);
+    assert_eq!(patient_count(&backend, &t).await, 1);
+    eprintln!(
+        "[crash case=cas-create-search count_before={count_before} search_count_before={total_before}]"
+    );
 
     let stored = r1(&backend, &t, "p").await;
     let keys = index_keys::decode(stored.index_keys.as_deref().expect("K1")).expect("K1");
@@ -414,6 +482,73 @@ async fn cas_then_crash_on_create_is_readable_at_once_and_indexed_after_the_swee
     assert_healed(&backend, &t, "p", since, &[1], 1, Registry::Fixed).await;
     eprintln!(
         "[crash case=cas-create {}]",
+        backend.sweeper_stats().since(&before)
+    );
+}
+
+/// Row "CAS then crash" on an update: `read` returns the new version at once, `vread` of it is 404 until the
+/// sweep, search finds the resource under neither its old nor its new value until the sweep, then under the new
+/// value only, and `count` is correct after the sweep.
+#[tokio::test]
+async fn cas_then_crash_on_update_is_hidden_from_search_until_the_sweep() {
+    let Some((backend, since, before)) = start().await else {
+        return;
+    };
+    let t = tenant_id("crash-cas-update");
+    let tenant = context(&t);
+    let version = test_fhir_version();
+    let v1 = backend
+        .create(&tenant, "Patient", body("p", true, "male"), version)
+        .await
+        .unwrap();
+    assert_eq!(found(&backend, &t, "gender", "male").await, vec!["p"]);
+    let (b, ten) = (backend.clone(), tenant.clone());
+    crash(&backend, Checkpoint::AfterCas, &t, "p", 2, async move {
+        b.update(&ten, &v1, body("p", false, "female")).await
+    })
+    .await;
+
+    let read = backend
+        .read(&tenant, "Patient", "p")
+        .await
+        .unwrap()
+        .expect("readable at once");
+    assert_eq!(read.version_id(), "2");
+    assert_eq!(gender(&read), "female");
+    assert!(
+        backend
+            .vread(&tenant, "Patient", "p", "2")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(intents(&backend, &t, "p", since).await, vec![2]);
+    // The old value's rows are still there, but their tag is no longer R1's, so search hides them; the new
+    // value has no row yet. `count` may be up to one too high before the sweep (IW9); here it is bounded only.
+    assert!(found(&backend, &t, "gender", "male").await.is_empty());
+    assert!(found(&backend, &t, "gender", "female").await.is_empty());
+    let count_before = patient_count(&backend, &t).await;
+    assert!(
+        (1..=2).contains(&count_before),
+        "count before the sweep: {count_before}"
+    );
+
+    let report = pass(&backend, &t, since).await;
+    assert_eq!((report.current, report.done), (1, 1), "{report}");
+    assert!(report.is_complete(), "{report}");
+    assert_eq!(found(&backend, &t, "gender", "female").await, vec!["p"]);
+    assert!(found(&backend, &t, "gender", "male").await.is_empty());
+    assert_eq!(found_total(&backend, &t, "gender", "female").await, 1);
+    assert_eq!(found_total(&backend, &t, "gender", "male").await, 0);
+    let vread = backend
+        .vread(&tenant, "Patient", "p", "2")
+        .await
+        .unwrap()
+        .expect("the version row");
+    assert_eq!(vread.content(), read.content());
+    assert_healed(&backend, &t, "p", since, &[1, 2], 1, Registry::Fixed).await;
+    eprintln!(
+        "[crash case=cas-update-search count_before={count_before}] {}",
         backend.sweeper_stats().since(&before)
     );
 }

@@ -4,7 +4,7 @@
 - **Status:** accepted
 - **Context:**
     - **The rule.** ADR-aacruzgon-0088: "Only the first instance, `acruzdebian`, takes `hfs-cassandra-medium` and `hfs-cassandra-heavy`; `acruzdebian-2` keeps `hfs-cassandra-light` only. So one medium or heavy job runs on the PC at a time." Its 8G cap on `gh-runner`'s user manager was sized for "those of one job on `acruzdebian` and of one light job on `acruzdebian-2`".
-    - **The day.** On 2026-12-04, PRs #192 (row 8.3's three-node failure tests) and #193 (row 8.1) were pushed and checked repeatedly. Row 8.3 needed its dispatches of the three-node job (`cassandra-three-node.yml`, `runs-on: [self-hosted, hfs-cassandra-heavy]`), about 26 to 33 minutes each, and while one ran on `acruzdebian`, every other medium or heavy job waited.
+    - **The day.** On 2026-12-04, PRs #192 (row 8.3's three-node failure tests) and #193 (row 8.1) were pushed and checked repeatedly. Row 8.3 needed its dispatches of the three-node job (`cassandra-three-node.yml`, `runs-on: [self-hosted, hfs-cassandra-heavy]`), about 25 to 33 minutes each, and while one ran on `acruzdebian`, every other medium or heavy job waited.
     - **The host at the time,** as logged at 13:51 EST: 53.5 GB available, CI anonymous memory 0.46 GB.
 - **Decision:** For 2026-12-04 only, `acruzdebian-2` (runner id 23) also carried `hfs-cassandra-medium` and `hfs-cassandra-heavy`. The labels were removed before that night's benchmark, and ADR-aacruzgon-0088 holds again from then.
     - **When, in EST:**

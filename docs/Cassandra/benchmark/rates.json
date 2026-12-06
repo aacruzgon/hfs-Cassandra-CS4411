@@ -1,0 +1,286 @@
+{
+ "note": "Closed-loop capacity on PostgreSQL with synchronous_commit on; rate_rps is 80% of it. Fixed once; Cassandra and PostgreSQL off run the same schedule. These are Step 8's rates: the calibration that `bench.py overnight` ran on the benchmark machine (Linux, 16 CPUs, 62.7 GiB) on 2026-12-04 UTC with hfs 69cb6b312, copied from that run's rates-checkpoint.json with the host name replaced by bench-host and this note rewritten. run_note is that run's own note, as recorded; ADR-aacruzgon-0120 records why its runs are Step 8's numbers despite the label. Laptop rates never go here.",
+ "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+ "hfs_commit": "69cb6b312",
+ "hfs_build_profile": "release",
+ "machine": {
+  "cpu_governor": "powersave",
+  "cpu_model": "AMD Ryzen 7 5800X 8-Core Processor",
+  "cpus": 16,
+  "disk": {
+   "avail_kib": "386913752",
+   "docker_root": "/var/lib/docker",
+   "fstype": "ext4",
+   "model": "WDC WDS100T2B0C-00PXH0",
+   "rotational": "0",
+   "size_kib": "942066448",
+   "source": "/dev/nvme0n1p6"
+  },
+  "hostname": "bench-host",
+  "kernel": "#1 SMP PREEMPT_DYNAMIC Debian 6.12.118-1 (2026-11-20)",
+  "machine": "x86_64",
+  "os": "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"",
+  "ram_bytes": 67352633344,
+  "release": "6.12.118+deb13-amd64",
+  "system": "Linux"
+ },
+ "k6": "k6 v2.3.0 (commit/e088784614, go1.26.8, linux/amd64)",
+ "profile": "5g",
+ "duration_s": 60,
+ "warmup_s": 60,
+ "run_note": "CHECKPOINT RUN, NOT THE STEP 8 REPORT RUN. A comparison of the write path at one moment of the project, on one machine; the report's numbers come from Step 8's own run (roadmap row 8.4). Row 0.6 run, main 3681a42c8, PR #76 69cb6b312, runners and timers paused by Alan, option A, maxVUs 1x, window counters on",
+ "rates": {
+  "10000/create/c1": {
+   "capacity_rps": 392.0,
+   "rate_rps": 313,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/create/c32": {
+   "capacity_rps": 1478.7,
+   "rate_rps": 1182,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/create/c8": {
+   "capacity_rps": 1747.7,
+   "rate_rps": 1398,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/date/c1": {
+   "capacity_rps": 201.3,
+   "rate_rps": 161,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/date/c32": {
+   "capacity_rps": 531.2,
+   "rate_rps": 424,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/date/c8": {
+   "capacity_rps": 685.4,
+   "rate_rps": 548,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/read/c1": {
+   "capacity_rps": 3708.5,
+   "rate_rps": 2966,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/read/c32": {
+   "capacity_rps": 29147.5,
+   "rate_rps": 23317,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/read/c8": {
+   "capacity_rps": 19776.0,
+   "rate_rps": 15820,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/token/c1": {
+   "capacity_rps": 559.1,
+   "rate_rps": 447,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/token/c32": {
+   "capacity_rps": 1808.5,
+   "rate_rps": 1446,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/token/c8": {
+   "capacity_rps": 2429.6,
+   "rate_rps": 1943,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/update/c1": {
+   "capacity_rps": 352.4,
+   "rate_rps": 281,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/update/c32": {
+   "capacity_rps": 1418.7,
+   "rate_rps": 1134,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/update/c8": {
+   "capacity_rps": 1824.5,
+   "rate_rps": 1459,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/uri/c1": {
+   "capacity_rps": 562.5,
+   "rate_rps": 449,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/uri/c32": {
+   "capacity_rps": 1595.2,
+   "rate_rps": 1276,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "10000/uri/c8": {
+   "capacity_rps": 2152.1,
+   "rate_rps": 1721,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "1af3e1d39614347fb96168be86950502b67f510f87841fe761b6cea80b4029d8"
+  },
+  "100000/create/c1": {
+   "capacity_rps": 390.7,
+   "rate_rps": 312,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/create/c32": {
+   "capacity_rps": 1424.2,
+   "rate_rps": 1139,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/create/c8": {
+   "capacity_rps": 1478.2,
+   "rate_rps": 1182,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/date/c1": {
+   "capacity_rps": 27.3,
+   "rate_rps": 21,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/date/c32": {
+   "capacity_rps": 66.2,
+   "rate_rps": 53,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/date/c8": {
+   "capacity_rps": 91.7,
+   "rate_rps": 73,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/read/c1": {
+   "capacity_rps": 3664.5,
+   "rate_rps": 2931,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/read/c32": {
+   "capacity_rps": 29013.1,
+   "rate_rps": 23210,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/read/c8": {
+   "capacity_rps": 19686.4,
+   "rate_rps": 15749,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/token/c1": {
+   "capacity_rps": 665.1,
+   "rate_rps": 532,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/token/c32": {
+   "capacity_rps": 2460.4,
+   "rate_rps": 1968,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/token/c8": {
+   "capacity_rps": 3206.2,
+   "rate_rps": 2564,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/update/c1": {
+   "capacity_rps": 330.9,
+   "rate_rps": 264,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/update/c32": {
+   "capacity_rps": 1113.5,
+   "rate_rps": 890,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/update/c8": {
+   "capacity_rps": 1156.3,
+   "rate_rps": 925,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/uri/c1": {
+   "capacity_rps": 228.6,
+   "rate_rps": 182,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/uri/c32": {
+   "capacity_rps": 594.5,
+   "rate_rps": 475,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  },
+  "100000/uri/c8": {
+   "capacity_rps": 779.1,
+   "rate_rps": 623,
+   "calibrated_at_utc": "2026-12-04T02:38:49+00:00",
+   "machine": "bench-host",
+   "dataset_sha256": "fd0bb8f9762554d28c09d0ba55cc4003b8696c7467a84b58fe0c597294369a3b"
+  }
+ }
+}

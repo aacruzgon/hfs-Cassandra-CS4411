@@ -43,6 +43,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -74,8 +75,15 @@ K6_ASSETS = {
 }
 
 OPS = ("create", "read", "update", "token", "date", "uri")
-EXTRA_OPS = ("hotkey",)
+EXTRA_OPS = ("hotkey", "hotkey-marker", "has")
 SEARCH_OPS = ("token", "date", "uri")
+# The named cases of roadmap row 8.4 that run as k6 operations (README "Named cases"): none is in OPS,
+# so the matrix never runs one. Their runs also take the named readings (named_reading).
+NAMED_OPS = ("hotkey", "hotkey-marker", "has")
+NAMED_SEARCH_OPS = ("has",)
+# hotkey-marker paces itself in rounds: a closed loop of N virtual users, never an arrival rate.
+CLOSED_ONLY_OPS = ("hotkey-marker",)
+DEFAULT_ROUND_MS = 250
 
 SNAPSHOT_MARKER = ".hfsbench-snapshot-complete"
 # The index tables every Observation of the dataset writes to (code, effective date, profile),
@@ -2342,6 +2350,7 @@ def k6_command(args: argparse.Namespace, op: str, base: str, vus: int, mode: str
         "DURATION": f"{seconds}s", "IDS_FILE": dataset.ids_file,
         "BODIES_FILE": dataset.path, "SEARCH_FILE": dataset.search_file,
     }
+    environment.update(named_k6_environment(args, op, dataset))
     for key, value in environment.items():
         command += ["--env", f"{key}={value}"]
     return command + [str(HERE / "load.js")]
@@ -2544,7 +2553,10 @@ def write_run(run_dir: Path, record: dict) -> None:
 
 
 def search_probe(hfs: Hfs, op: str, dataset: Dataset) -> Tuple[int, str, Optional[int]]:
-    queries = json.loads(dataset.search_file.read_text(encoding="utf-8"))[op]
+    if op in NAMED_SEARCH_OPS:
+        queries = named_queries(dataset)[op]
+    else:
+        queries = json.loads(dataset.search_file.read_text(encoding="utf-8"))[op]
     return search_once(f"{hfs.base}/{queries[0]}")
 
 
@@ -2747,11 +2759,12 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
             try:
                 timing: dict = {}
                 early_db: Optional[dict] = None
+                args.markers_file = None  # Not a failed run's: the warm-up's markers come from load.js's setup().
                 if fresh:
                     dataset.check_before_load()
                     log(f"{backend.label} {cell_id(dataset.size, op, vus)} run {number}: reset")
                     timing.update(bring_up(run_dir))
-                    if op in SEARCH_OPS:
+                    if op in SEARCH_OPS or op in NAMED_SEARCH_OPS:
                         code, body, _ = search_probe(hfs, op, dataset)
                         if code >= 500 and code != 501:
                             raise Failure(f"search probe answered {code}: {body}")
@@ -2769,7 +2782,7 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
                         timing["load"] = load_dataset(hfs.base, dataset)
                         timing["settle_after_load"] = backend.settle(flush=True)
                         timing["load_checks"] = backend.verify_loaded()
-                    if op in SEARCH_OPS:
+                    if op in SEARCH_OPS or op in NAMED_SEARCH_OPS:
                         # After the settle, once PostgreSQL has statistics. A query
                         # that matches nothing would measure an empty answer.
                         code, _, entries = search_probe(hfs, op, dataset)
@@ -2786,12 +2799,24 @@ def run_cell(args: argparse.Namespace, backend: Backend, dataset: Dataset, op: s
                 record.update(host_fields(timing.get("host")))
                 backend_settings = backend.settings()
                 (run_dir / "db-settings.json").write_text(json.dumps(backend_settings, indent=1), encoding="utf-8")
+                if op == "hotkey-marker":
+                    # The measured run's markers, made before the window's readings so their own writes
+                    # stay out of it; the warm-up's are made by load.js's setup().
+                    args.markers_file = make_markers(args, hfs, run_dir)
                 backend.before_measure(run_dir)
+                if op in NAMED_OPS:
+                    named_reading(backend, run_dir, "before")
                 # When, on the wall clock: legs of one cell measured far apart may meet a different host.
                 record["measure_started_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 log(f"{backend.label} {cell_id(dataset.size, op, vus)} run {number}: measure ({args.mode}, rate {rate}, {args.duration} s)")
                 metrics = measure(args, backend, hfs, op, vus, args.mode, rate, args.duration, dataset, run_dir,
                                   early_db=early_db)
+                if op in NAMED_OPS:
+                    args.markers_file = None
+                    named_reading(backend, run_dir, "after")
+                    metrics["round_ms"] = round_ms(args) if op == "hotkey-marker" else None
+                    if op == "hotkey-marker":
+                        metrics.update(round_lag(run_dir / "k6.log"))
                 collector_errors = run_collectors(args, backend, run_dir)
                 environment["container"] = metrics["container"]
                 status = run_status(metrics)
@@ -2903,6 +2928,9 @@ def run_plan(args: argparse.Namespace) -> Tuple[Path, bool]:
     prepared = out_root / "prepared"
     rates = load_rates(args.rates) if args.rates else {}
     ops = expand_ops(args.ops)
+    for op in ops:
+        if op in CLOSED_ONLY_OPS and args.mode != "closed":
+            raise Failure(f"{op} paces itself in rounds of --concurrency clients: run it with --mode closed")
     args.built_snapshots = []
     # Every rate is looked up before anything starts, so a gap can't stop a long matrix halfway.
     planned = {(size, op, vus): pick_rate(args, rates, size, op, vus)
@@ -2920,6 +2948,7 @@ def run_plan(args: argparse.Namespace) -> Tuple[Path, bool]:
     environment = environment_record(args, backend)
     args.hfs_commit = environment["hfs_commit"]
     args.hfs_binary_sha256 = environment["hfs_binary_sha256"]
+    check_hfs_binary(args, environment)
     if f"v{K6_VERSION}" not in environment["k6"]:
         raise Failure(f"k6 is not the pinned v{K6_VERSION}: {environment['k6']}; see fetch-k6")
     environment_path = out_root / f"environment-{backend.label}.json"
@@ -2942,6 +2971,8 @@ def run_plan(args: argparse.Namespace) -> Tuple[Path, bool]:
                 backend.drop_snapshots(args.built_snapshots)
             environment_path.write_text(json.dumps(environment, indent=1, sort_keys=True), encoding="utf-8")
             summarize(out_root)
+            if any(op in NAMED_OPS for op in ops):
+                summarize_named(out_root)
             CLEANUP["plans"].pop(id(args), None)
     return out_root, all_ok
 
@@ -3157,6 +3188,9 @@ def add_run_arguments(parser: argparse.ArgumentParser, out_required: bool = True
                              "off is for the overhead control (default: %(default)s)")
     parser.add_argument("--skip-collectors", default="",
                         help="with --extra-metrics on, turn off some of: %s (diagnostic, for the overhead control)" % ",".join(COLLECTORS))
+    parser.add_argument("--require-hfs-sha256", metavar="HEX",
+                        help="refuse to start unless the hfs binary's SHA-256 begins with this (12 hex digits or more); "
+                             "off unless given")
     parser.add_argument("--max-vus-factor", type=int, default=1,
                         help="open loop: k6's maxVUs is the concurrency times this; 1 is row 0.6's rule "
                              "(an open question for Alan, see README \"Saturated runs\") (default: %(default)s)")
@@ -4216,6 +4250,905 @@ def cmd_fetch_k6(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- the named cases of roadmap row 8.4 --------------------------------------------
+# README "Named cases". None of this runs for the matrix's operations: the k6 operations
+# hotkey, hotkey-marker and has go through run_plan and run_cell like any other, and add
+# the named readings below; massupdate and equivalence are commands of their own.
+
+
+def round_ms(args: argparse.Namespace) -> int:
+    return int(getattr(args, "round_ms", None) or DEFAULT_ROUND_MS)
+
+
+def named_queries(dataset: "Dataset") -> Dict[str, List[str]]:
+    """The named search's queries: the broad `_has` of roadmap Step 8 (coverage.md C7).
+
+    Its terminal is the token operation's first query, the dataset's most frequent
+    Observation code, so both backends and every machine run the same request.
+    """
+    token = json.loads(dataset.search_file.read_text(encoding="utf-8"))["token"][0]
+    code = token.split("code=", 1)[1].split("&", 1)[0]
+    return {"has": [f"Patient?_has:Observation:patient:code={code}&_count=20"]}
+
+
+def named_search_file(dataset: "Dataset") -> Path:
+    """named-search.json beside the derived files, outside their manifest, so the matrix's files never change."""
+    path = dataset.root / "named-search.json"
+    text = json.dumps(named_queries(dataset), indent=1)
+    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+        path.write_text(text, encoding="utf-8")
+    return path
+
+
+def observation_count(dataset: "Dataset") -> int:
+    """How many Observations the dataset holds: the iterations of massupdate."""
+    cached = getattr(dataset, "observations", None)
+    if cached is None:
+        with dataset.path.open(encoding="utf-8") as stream:
+            cached = sum(1 for line in stream if line.strip() and json.loads(line)["resourceType"] == "Observation")
+        dataset.observations = cached
+    return cached
+
+
+def named_k6_environment(args: argparse.Namespace, op: str, dataset: "Dataset") -> Dict[str, object]:
+    """The k6 variables only the named operations read; none for the matrix's."""
+    if op in NAMED_SEARCH_OPS:
+        return {"NAMED_SEARCH_FILE": named_search_file(dataset)}
+    if op == "hotkey-marker":
+        markers = getattr(args, "markers_file", None)
+        return {"ROUND_MS": round_ms(args), **({"MARKERS_FILE": markers} if markers else {})}
+    if op == "massupdate":
+        return {"ITERATIONS": observation_count(dataset)}
+    return {}
+
+
+def k6_duration_ms(text: str) -> Optional[float]:
+    """A duration as k6's summary prints it (`812µs`, `3.3ms`, `1.05s`, `1m2s`) in milliseconds.
+
+    A bare number is already milliseconds: load.js's `round_start_lag_ms` is a plain Trend of them.
+    """
+    if re.fullmatch(r"[0-9.]+", text):
+        return float(text)
+    total, found = 0.0, False
+    for value, unit in re.findall(r"([0-9.]+)(µs|us|ms|s|m|h)", text):
+        total += float(value) * {"µs": 0.001, "us": 0.001, "ms": 1.0, "s": 1000.0, "m": 60000.0, "h": 3600000.0}[unit]
+        found = True
+    return total if found else None
+
+
+def round_lag(k6_log: Path) -> dict:
+    """hotkey-marker's step: PUTs that started more than --round-ms after their round, and the largest lag.
+
+    From the summary k6 prints at the end of the run (load.js's `late_puts` and `round_start_lag_ms`).
+    Empty when k6 printed no summary.
+    """
+    text = read_text(k6_log)
+    late = re.search(r"late_puts\.*: ([0-9]+)", text)
+    lag = re.search(r"round_start_lag_ms\.*: avg=\S+\s+min=\S+\s+med=\S+\s+max=(\S+)", text)
+    return {"late_puts": int(late.group(1)) if late else None,
+            "round_start_lag_max_ms": k6_duration_ms(lag.group(1)) if lag else None}
+
+
+def make_markers(args: argparse.Namespace, hfs: "Hfs", run_dir: Path) -> Path:
+    """hotkey-marker's delete markers for one measured run: per round, one Patient created, then deleted.
+
+    One round every --round-ms over --duration, and two more. Sequential and uncontended; written to
+    markers.json, which load.js reads (MARKERS_FILE). Made before the window's readings, so their writes
+    are not in its counters.
+    """
+    rounds = math.ceil(args.duration * 1000 / round_ms(args)) + 2
+    stamp = int(time.time() * 1000)
+    started = time.monotonic()
+    markers = []
+    for index in range(rounds):
+        marker = f"bench-hot-{stamp}-m{index}"
+        body = json.dumps({"resourceType": "Patient", "id": marker, "active": True, "birthDate": "1980-01-01"}).encode()
+        created = fetch(f"{hfs.base}/Patient/{marker}", "PUT", body)[0]
+        deleted = fetch(f"{hfs.base}/Patient/{marker}", "DELETE")[0]
+        if created != 201 or deleted not in (200, 204):
+            raise Failure(f"marker {marker}: PUT answered {created}, DELETE {deleted}")
+        markers.append(marker)
+    path = run_dir / "markers.json"
+    path.write_text(json.dumps(markers), encoding="utf-8")
+    log(f"  {len(markers)} delete markers made in {time.monotonic() - started:.1f} s")
+    return path
+
+
+def check_hfs_binary(args: argparse.Namespace, environment: dict) -> None:
+    """Refuse an hfs binary other than the one --require-hfs-sha256 names (off unless given)."""
+    wanted = (getattr(args, "require_hfs_sha256", None) or "").strip().lower()
+    if not wanted:
+        return
+    if len(wanted) < 12 or not re.fullmatch(r"[0-9a-f]+", wanted):
+        raise Failure(f"--require-hfs-sha256 {wanted!r}: give 12 hex digits or more")
+    actual = environment.get("hfs_binary_sha256", "")
+    if not actual.startswith(wanted):
+        raise Failure(f"refusing {args.hfs_bin}: its SHA-256 is {actual or 'unknown (no such file)'}, "
+                      f"and --require-hfs-sha256 asks for {wanted}")
+
+
+def parse_cqlsh_rows(text: str) -> List[List[str]]:
+    """The rows of a cqlsh table, each a list of its cells, without the header and the row count."""
+    rows = []
+    lines = [line for line in text.splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        if "|" not in line or line.strip().startswith("-"):
+            continue
+        if index + 1 < len(lines) and set(lines[index + 1].strip()) <= set("-+"):
+            continue  # the header
+        rows.append([cell.strip() for cell in line.split("|")])
+    return rows
+
+
+def parse_tablestats(text: str) -> Dict[str, Dict[str, str]]:
+    """`nodetool tablestats`: table name -> {field: value} (the value as printed)."""
+    tables: Dict[str, Dict[str, str]] = {}
+    current: Optional[Dict[str, str]] = None
+    for line in text.splitlines():
+        field, _, value = line.strip().partition(": ")
+        if field == "Table":
+            current = tables.setdefault(value.strip(), {})
+        elif field == "Keyspace":
+            current = None
+        elif current is not None and value:
+            current[field] = value.strip()
+    return tables
+
+
+def number(text: Optional[str]) -> Optional[float]:
+    try:
+        value = float(str(text).split()[0])
+    except (ValueError, IndexError, TypeError):
+        return None
+    return None if math.isnan(value) else value
+
+
+NAMED_SETTINGS = ("paxos_variant", "cas_contention_timeout", "batch_size_warn_threshold", "batch_size_fail_threshold",
+                  "unlogged_batch_across_partitions_warn_threshold", "tombstone_warn_threshold",
+                  "tombstone_failure_threshold")
+CASSANDRA_SYSTEM_LOG = "/opt/cassandra/logs/system.log"
+# The node's own warnings, counted in system.log (extended regular expressions, grep -E). The batch lines
+# are BatchStatement's "Batch for [<tables>] is of size <n>, exceeding specified threshold of <t> by <d>.",
+# a WARN above batch_size_warn_threshold and an ERROR (the batch refused) above batch_size_fail_threshold,
+# and "Unlogged batch covering <n> partitions detected …"; the tombstone lines are ReadCommand's
+# "Read <n> live rows and <m> tombstone cells … (see tombstone_warn_threshold)" above tombstone_warn_threshold
+# and "Scanned over <n> tombstones …; query aborted" above tombstone_failure_threshold. The texts are those of
+# the 5.0.9 jar (BatchStatement, ReadCommand$1MetricRecording, TombstoneOverwhelmingException).
+LOG_PATTERNS = (
+    ("batch_size_warnings", r"^WARN .*Batch for .* is of size"),
+    ("batch_size_failures", r"^ERROR .*Batch for .* is of size"),
+    ("unlogged_batch_warnings", r"Unlogged batch covering [0-9]+ partitions"),
+    ("tombstone_warnings", r"live rows and [0-9]+ tombstone cells"),
+    ("tombstone_failures", r"Scanned over [0-9]+ tombstones"),
+)
+LOG_TAIL_LINES = 200
+
+
+def cassandra_named_settings(backend: "Backend") -> Dict[str, str]:
+    names = ",".join(f"'{name}'" for name in NAMED_SETTINGS)
+    text = backend.exec_("cqlsh", "-e", f"SELECT name, value FROM system_views.settings WHERE name IN ({names});").stdout
+    return {row[0]: row[1] for row in parse_cqlsh_rows(text) if len(row) == 2}
+
+
+def cassandra_log_counts(backend: "Backend", tail_path: Path) -> Dict[str, int]:
+    """How many lines of system.log match each LOG_PATTERNS entry; the last matching lines go to tail_path."""
+    script = ('f=$1; shift; all=$1; shift; for p in "$@"; do grep -cE -- "$p" "$f"; done; '
+              f'echo "== matches"; grep -E -- "$all" "$f" | tail -n {LOG_TAIL_LINES}')
+    patterns = [pattern for _, pattern in LOG_PATTERNS]
+    result = backend.exec_("sh", "-c", script, "sh", CASSANDRA_SYSTEM_LOG, "|".join(f"({p})" for p in patterns),
+                           *patterns, check=False, timeout=300)
+    head, _, matches = result.stdout.partition("== matches\n")
+    counts = [int(line) for line in head.split() if line.isdigit()]
+    if len(counts) != len(LOG_PATTERNS):
+        raise Failure(f"grep of {CASSANDRA_SYSTEM_LOG} gave {head!r}: {result.stderr[-200:]}")
+    tail_path.write_text(matches, encoding="utf-8")
+    return {name: count for (name, _), count in zip(LOG_PATTERNS, counts)}
+
+
+def parse_mxdump(text: str) -> Dict[str, dict]:
+    """`nodetool sjk mxdump` of the ClientRequest metrics: "<scope>.<name>" -> {Count, and Mean, Max for a histogram}."""
+    document = json.loads(text[text.index("{"):])
+    metrics: Dict[str, dict] = {}
+    for bean in document.get("beans", []):
+        parts = dict(part.split("=", 1) for part in bean.get("name", "").split(":", 1)[-1].split(",") if "=" in part)
+        if "scope" not in parts or "name" not in parts:
+            continue
+        metrics[f"{parts['scope']}.{parts['name']}"] = {
+            key: bean[key] for key in ("Count", "Mean", "Max", "99thPercentile") if isinstance(bean.get(key), (int, float))}
+    return metrics
+
+
+def cassandra_client_requests(backend: "Backend") -> Dict[str, dict]:
+    """The coordinator's ClientRequest metrics over JMX (nodetool's bundled sjk), since the node started.
+
+    CASWrite.Latency's Count is one per compare-and-swap the node coordinated, whether its
+    condition held or not, ConditionNotMet one per condition that failed, and CASRead.Latency
+    one per SERIAL or LOCAL_SERIAL read. 5.0.9 has no virtual table for them.
+    """
+    result = backend.exec_("nodetool", "sjk", "mxdump", "-q", "org.apache.cassandra.metrics:type=ClientRequest,*",
+                           timeout=180)
+    return parse_mxdump(result.stdout)
+
+
+def named_reading(backend: "Backend", run_dir: Path, when: str) -> dict:
+    """The named cases' readings of the node, report-only: what fails is named in `errors`, the run goes on.
+
+    Cassandra: the settings the cases name, system.log's batch and tombstone warnings (counts, and the
+    last matching lines in named-<when>-log.txt), the ClientRequest metrics, and the batch_metrics and
+    tombstones_per_read virtual tables as text. PostgreSQL has none of these: its reading is empty.
+    """
+    reading: dict = {"when": when, "backend": backend.label, "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     "errors": []}
+    if backend.name == "cassandra":
+        steps = (("settings", lambda: cassandra_named_settings(backend)),
+                 ("log_counts", lambda: cassandra_log_counts(backend, run_dir / f"named-{when}-log.txt")),
+                 ("client_requests", lambda: cassandra_client_requests(backend)))
+        for name, step in steps:
+            try:
+                reading[name] = step()
+            except Exception as error:  # Report-only, as run_collectors.
+                reading["errors"].append(f"{name}: {type(error).__name__}: {str(error)[:200]}")
+        for table in ("batch_metrics", "tombstones_per_read"):
+            try:
+                result = backend.exec_("cqlsh", "-e", f"SELECT * FROM system_views.{table};", check=False)
+                (run_dir / f"named-{when}-{table}.txt").write_text(result.stdout + result.stderr, encoding="utf-8")
+            except Exception as error:
+                reading["errors"].append(f"{table}: {type(error).__name__}: {str(error)[:200]}")
+    for error in reading["errors"]:
+        log(f"warning: named reading {when}: {error}")
+    (run_dir / f"named-{when}.json").write_text(json.dumps(reading, indent=1, sort_keys=True), encoding="utf-8")
+    return reading
+
+
+def read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def parse_statuses(text: Optional[str]) -> Dict[str, int]:
+    """runs.csv's `statuses` ("200:5;409:1") as a dict."""
+    counts: Dict[str, int] = {}
+    for item in (text or "").split(";"):
+        status, _, count = item.partition(":")
+        if status and count.isdigit():
+            counts[status] = int(count)
+    return counts
+
+
+def counter_delta(before: dict, after: dict, key: str, field: str = "Count") -> Optional[float]:
+    first, last = (before.get(key) or {}).get(field), (after.get(key) or {}).get(field)
+    if not isinstance(first, (int, float)) or not isinstance(last, (int, float)) or last < first:
+        return None
+    return last - first
+
+
+def log_delta(before: dict, after: dict, name: str) -> Optional[int]:
+    first, last = (before.get("log_counts") or {}).get(name), (after.get("log_counts") or {}).get(name)
+    if first is None or last is None or last < first:  # A rotated log is not a negative count.
+        return None
+    return last - first
+
+
+def per(value: Optional[float], count: Optional[float]) -> Optional[float]:
+    return value / count if value is not None and count else None
+
+
+def table_reads(before_text: str, after_text: str, table: str) -> Optional[float]:
+    first = number(parse_tablestats(before_text).get(table, {}).get("Local read count"))
+    last = number(parse_tablestats(after_text).get(table, {}).get("Local read count"))
+    return last - first if first is not None and last is not None else None
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+NAMED_FIELDS = [
+    "label", "backend", "profile", "size", "op", "concurrency", "mode", "run", "status", "round_ms",
+    "completed", "throughput_rps", "success_rate_pct", "p50_ms", "p99_ms", "p50_ok_ms", "p99_ok_ms", "max_ms",
+    "s200", "s201", "s409", "s412", "s503", "s504", "s4xx_other", "s5xx_other", "s_other", "statuses",
+    "late_puts", "round_start_lag_max_ms",
+    "hfs_peak_rss_mib", "paxos_variant", "cas_contention_timeout",
+    "cas_write_requests", "cas_write_condition_not_met", "cas_write_contention", "cas_write_timeouts",
+    "cas_write_unknown_result", "cas_write_failures", "cas_write_unavailables", "cas_read_requests", "cas_read_timeouts",
+    "cas_writes_per_request", "extra_cas_writes_per_request", "serial_reads_per_request",
+    "resources_reads", "token_index_reads", "resources_reads_per_request", "token_index_reads_per_request",
+    "batch_size_warn_threshold", "batch_size_warnings", "batch_size_failures", "unlogged_batch_warnings",
+    "tombstone_warnings", "tombstone_failures", "named_errors",
+    "hfs_commit", "hfs_binary_sha256", "dataset_sha256", "dataset_verified", "measure_started_utc",
+]
+
+
+def named_row(record: dict, run_dir: Path) -> dict:
+    """One row of named-cases.csv: the run's own figures and the named readings' window."""
+    row = {field: record.get(field) for field in NAMED_FIELDS}
+    statuses = parse_statuses(record.get("statuses"))
+    for status in ("200", "201", "409", "412", "503", "504"):
+        row[f"s{status}"] = statuses.get(status, 0)
+    completed = record.get("completed") or 0
+    row["success_rate_pct"] = 100.0 * (record.get("s2xx") or 0) / completed if completed else None
+    before, after = read_json(run_dir / "named-before.json"), read_json(run_dir / "named-after.json")
+    settings = after.get("settings") or before.get("settings") or {}
+    for name in ("paxos_variant", "cas_contention_timeout", "batch_size_warn_threshold"):
+        row[name] = settings.get(name)
+    requests_before, requests_after = before.get("client_requests") or {}, after.get("client_requests") or {}
+    for column, key in (("cas_write_requests", "CASWrite.Latency"), ("cas_write_condition_not_met", "CASWrite.ConditionNotMet"),
+                        ("cas_write_contention", "CASWrite.ContentionHistogram"), ("cas_write_timeouts", "CASWrite.Timeouts"),
+                        ("cas_write_unknown_result", "CASWrite.UnknownResult"), ("cas_write_failures", "CASWrite.Failures"),
+                        ("cas_write_unavailables", "CASWrite.Unavailables"), ("cas_read_requests", "CASRead.Latency"),
+                        ("cas_read_timeouts", "CASRead.Timeouts")):
+        row[column] = counter_delta(requests_before, requests_after, key)
+    row["cas_writes_per_request"] = per(row["cas_write_requests"], completed)
+    row["extra_cas_writes_per_request"] = (row["cas_writes_per_request"] - 1.0
+                                           if row["cas_writes_per_request"] is not None else None)
+    row["serial_reads_per_request"] = per(row["cas_read_requests"], completed)
+    if record.get("backend") == "cassandra":
+        before_text, after_text = read_text(run_dir / "tablestats-before.txt"), read_text(run_dir / "tablestats.txt")
+        row["resources_reads"] = table_reads(before_text, after_text, "resources")
+        row["token_index_reads"] = table_reads(before_text, after_text, "token_system_code_index")
+        row["resources_reads_per_request"] = per(row["resources_reads"], completed)
+        row["token_index_reads_per_request"] = per(row["token_index_reads"], completed)
+    for name, _ in LOG_PATTERNS:
+        row[name] = log_delta(before, after, name)
+    row["named_errors"] = "; ".join(before.get("errors", []) + after.get("errors", []))
+    return row
+
+
+def summarize_named(out_root: Path) -> None:
+    """named-cases.csv: one row per run of a named k6 operation under out_root."""
+    rows = []
+    for path in sorted(out_root.rglob("run.json")):
+        record = read_json(path)
+        if record.get("op") in NAMED_OPS:
+            rows.append(named_row(record, path.parent))
+    rows.sort(key=lambda r: (r.get("op") or "", r.get("backend") or "", r.get("size") or 0, r.get("concurrency") or 0,
+                             r.get("run") or 0))
+    with (out_root / "named-cases.csv").open("w", encoding="utf-8", newline="") as sink:
+        writer = csv.writer(sink)
+        writer.writerow(NAMED_FIELDS)
+        for row in rows:
+            writer.writerow([fmt(row.get(field)) for field in NAMED_FIELDS])
+    log(f"wrote {out_root / 'named-cases.csv'}")
+
+
+def search_entries(bundle: Optional[dict]) -> List[str]:
+    """The "<type>/<id>" of every match in a searchset, in order (an OperationOutcome entry is not a match)."""
+    found = []
+    for entry in (bundle or {}).get("entry", []) or []:
+        resource = entry.get("resource") or {}
+        if (entry.get("search") or {}).get("mode", "match") == "match" and resource.get("id"):
+            found.append(f"{resource.get('resourceType')}/{resource['id']}")
+    return found
+
+
+def page_through(base: str, url: str, max_pages: int, timeout: float = 300) -> Tuple[List[dict], List[str], bool]:
+    """Follow a search's `next` links to its last page.
+
+    Returns each page's status, time and entry count, every id in order, and whether it got to the last
+    page. It stops at the first answer other than 200 (recorded with the start of its body), at a `next`
+    seen before, or after max_pages.
+    """
+    pages: List[dict] = []
+    ids: List[str] = []
+    seen = set()
+    while url and len(pages) < max_pages:
+        if url in seen:
+            pages.append({"page": len(pages) + 1, "status": 0, "ms": 0.0, "entries": 0, "url": url,
+                          "error": "a next link seen before"})
+            break
+        seen.add(url)
+        started = time.perf_counter()
+        try:
+            status, head, parsed = fetch(url, timeout=timeout)
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+            status, head, parsed = 0, f"{type(error).__name__}: {error}"[:600], None
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        entries = search_entries(parsed) if status == 200 else []
+        ids.extend(entries)
+        pages.append({"page": len(pages) + 1, "status": status, "ms": round(elapsed_ms, 3), "entries": len(entries),
+                      "url": url, "error": "" if status == 200 else head})
+        if status != 200:
+            break
+        following = next((link.get("url") for link in (parsed or {}).get("link", []) or []
+                          if link.get("relation") == "next"), None)
+        url = urllib.parse.urljoin(base + "/", following) if following else None
+    complete = bool(pages) and url is None and pages[-1]["status"] == 200
+    return pages, ids, complete
+
+
+PAGE_FIELDS = ["page", "status", "ms", "entries", "url", "error"]
+
+
+def write_pages(path: Path, pages: Sequence[dict]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as sink:
+        writer = csv.writer(sink)
+        writer.writerow(PAGE_FIELDS)
+        for page in pages:
+            writer.writerow([fmt(page.get(field)) for field in PAGE_FIELDS])
+
+
+def named_backend(args: argparse.Namespace, name: str) -> Tuple["Backend", argparse.Namespace]:
+    """A backend and its own copy of the options: `--project P` gives P-cassandra and P-postgres."""
+    plan = argparse.Namespace(**vars(args))
+    plan.backend = name
+    plan.baseline = "on"
+    plan.project = f"{args.project}-{name}" if getattr(args, "project", None) and getattr(args, "both_backends", False) else args.project
+    plan.built_snapshots = []
+    return (Cassandra(plan) if name == "cassandra" else Postgres(plan)), plan
+
+
+def named_datasets(args: argparse.Namespace, out_root: Path) -> Dict[int, "Dataset"]:
+    if args.unverified_dataset:
+        if args.profile != "3g":
+            raise Failure("--unverified-dataset is for development only: it requires --profile 3g, which is never reported")
+        log("WARNING: --unverified-dataset: these runs are marked unverified and never go in the report")
+    return {size: Dataset(size, args.dataset_dir.resolve(), out_root / "prepared", args.batches_tool,
+                          args.sha256sums.resolve(), verified=not args.unverified_dataset)
+            for size in args.sizes}
+
+
+def named_environment(args: argparse.Namespace, backend: "Backend", out_root: Path) -> dict:
+    """The environment record, after the checks run_plan makes: the pinned k6, and the binary if required."""
+    environment = environment_record(args, backend)
+    args.hfs_commit = environment["hfs_commit"]
+    args.hfs_binary_sha256 = environment["hfs_binary_sha256"]
+    check_hfs_binary(args, environment)
+    if f"v{K6_VERSION}" not in environment["k6"]:
+        raise Failure(f"k6 is not the pinned v{K6_VERSION}: {environment['k6']}; see fetch-k6")
+    (out_root / f"environment-{backend.label}.json").write_text(json.dumps(environment, indent=1, sort_keys=True),
+                                                                encoding="utf-8")
+    return environment
+
+
+def named_bring_up(args: argparse.Namespace, backend: "Backend", dataset: "Dataset", run_dir: Path,
+                   environment: dict) -> Tuple["Hfs", dict]:
+    """The loaded, settled database and an hfs on it, as run_cell's reset gives a run."""
+    timing: dict = {}
+
+    def before_start() -> None:
+        timing["host"] = wait_for_quiet_host(args.host_wait_cap, backend)
+
+    dataset.check_before_load()
+    started = time.monotonic()
+    if args.reset == "snapshot":
+        volume = backend.snapshot_volume(dataset, environment["hfs_commit"], environment.get("hfs_binary_sha256", ""),
+                                         backend.hfs_settings_sha256(args.hfs_port))
+        if not backend.has_snapshot(volume):
+            timing["snapshot_build"] = build_snapshot(args, backend, dataset, volume, run_dir)
+            args.built_snapshots.append(volume)
+            started = time.monotonic()
+        timing["snapshot"] = backend.snapshot_provenance(volume) or {"volume": volume, "provenance": "unrecorded"}
+        backend.restore_snapshot(volume, before_start)
+    else:
+        backend.reset(before_start)
+        timing["snapshot"] = {"volume": None, "fresh_keyspace": True, "reloaded": True}
+    hfs = Hfs(args.hfs_bin, args.hfs_port, run_dir / "hfs.log", backend.hfs_env(), backend.hfs_log_checks())
+    try:
+        if args.reset == "snapshot":
+            check_restored(hfs, dataset)
+            timing["settle_after_load"] = backend.settle(flush=False)
+        else:
+            timing["load"] = load_dataset(hfs.base, dataset)
+            timing["settle_after_load"] = backend.settle(flush=True)
+            timing["load_checks"] = backend.verify_loaded()
+    except BaseException:
+        hfs.stop()
+        raise
+    timing["reset_and_boot_s"] = time.monotonic() - started
+    return hfs, timing
+
+
+def finish_backend(backend: "Backend", plan: argparse.Namespace) -> None:
+    """Take the database down and remove the snapshots this command built, unless --keep-snapshots."""
+    with cleanup_shield():
+        backend.stop()
+        if plan.reset == "snapshot" and not getattr(plan, "keep_snapshots", False):
+            backend.drop_snapshots(plan.built_snapshots)
+        CLEANUP["plans"].pop(id(plan), None)
+
+
+# --- massupdate: walkthrough G8, ADR-aacruzgon-0027 ---------------------------------
+
+MASSUPDATE_FIELDS = [
+    "label", "backend", "profile", "size", "run", "status", "failure", "observations", "update_vus",
+    "update_seconds", "update_completed", "update_s2xx", "update_statuses", "update_rps", "update_p50_ms",
+    "update_p99_ms", "update_max_ms",
+    "count_status", "count_ms", "count_total", "count_error",
+    "scan_page_size", "scan_pages", "scan_entries", "scan_complete", "scan_statuses", "scan_first_error",
+    "scan_total_ms", "scan_page_p50_ms", "scan_page_p99_ms", "scan_page_max_ms", "scan_last_page_ms",
+    "seconds_update_start_to_scan_end", "gc_grace_seconds",
+    "rbt_tombstones_avg_after_update", "rbt_tombstones_max_after_update",
+    "rbt_tombstones_avg_after_count", "rbt_tombstones_max_after_count",
+    "rbt_tombstones_avg_after_scan", "rbt_tombstones_max_after_scan",
+    "rbt_reads_count", "rbt_reads_scan", "rbt_tombstones_per_read_max", "rbt_tombstones_per_read_p99",
+    "tombstone_warn_threshold", "tombstone_failure_threshold", "tombstone_warnings", "tombstone_failures",
+    "max_tombstones_logged", "batch_size_warn_threshold", "batch_size_warnings", "batch_size_failures",
+    "unlogged_batch_warnings", "hfs_peak_rss_mib", "pg_dead_tuples_after_scan",
+    "hfs_commit", "hfs_binary_sha256", "dataset_sha256", "dataset_verified", "started_utc", "named_errors",
+]
+MASSUPDATE_PHASES = ("0-before-update", "1-after-update", "2-after-count", "3-after-scan")
+RESOURCES_BY_TYPE = "resources_by_type"
+
+
+def tombstones_logged(text: str) -> Optional[int]:
+    """The most tombstones any matching system.log line names (warning: "and <m> tombstone cells"; failure: "Scanned over <n>")."""
+    found = [int(n) for n in re.findall(r"and (\d+) tombstone cells", text)]
+    found += [int(n) for n in re.findall(r"Scanned over (\d+) tombstones", text)]
+    return max(found) if found else None
+
+
+def tombstones_per_read(text: str, table: str) -> Dict[str, Optional[float]]:
+    """system_views.tombstones_per_read's row for helios.<table>: its count, max, p50th and p99th."""
+    rows = parse_cqlsh_rows(text)
+    for row in rows:
+        if len(row) >= 6 and row[0] == "helios" and row[1] == table:
+            return {"count": number(row[2]), "max": number(row[3]), "p50th": number(row[4]), "p99th": number(row[5])}
+    return {}
+
+
+def massupdate_phase(backend: "Backend", run_dir: Path, phase: str) -> dict:
+    """The readings between two steps of the case: the named reading and, on Cassandra, tablestats."""
+    reading = named_reading(backend, run_dir, phase)
+    if backend.name == "cassandra":
+        try:
+            result = backend.exec_("nodetool", "tablestats", "helios", check=False)
+            text = result.stdout + result.stderr
+            (run_dir / f"tablestats-{phase}.txt").write_text(text, encoding="utf-8")
+            reading["resources_by_type"] = parse_tablestats(text).get(RESOURCES_BY_TYPE, {})
+        except Exception as error:
+            reading["errors"].append(f"tablestats: {type(error).__name__}: {str(error)[:200]}")
+    return reading
+
+
+def run_massupdate(args: argparse.Namespace, backend: "Backend", plan: argparse.Namespace, dataset: "Dataset",
+                   number_: int, out_root: Path, environment: dict) -> dict:
+    """One run of the mass-update case: restore, PUT every Observation once, then `count` and an unfiltered
+    scan to its last page within gc_grace_seconds, with the node read between the steps."""
+    run_dir = out_root / backend.label / str(dataset.size) / "massupdate" / f"run{number_}"
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True)
+    record: dict = {
+        "label": args.label or "", "backend": backend.label, "profile": backend.profile, "size": dataset.size,
+        "run": number_, "status": "failed", "observations": observation_count(dataset), "update_vus": args.update_vus,
+        "scan_page_size": args.page_count, "dataset_sha256": dataset.sha256, "dataset_verified": dataset.verified,
+        "hfs_commit": environment["hfs_commit"], "hfs_binary_sha256": environment.get("hfs_binary_sha256", ""),
+    }
+    phases: Dict[str, dict] = {}
+    hfs: Optional[Hfs] = None
+    sampler: Optional[MemorySampler] = None
+    try:
+        log(f"{backend.label} {dataset.size}/massupdate run {number_}: reset")
+        hfs, timing = named_bring_up(plan, backend, dataset, run_dir, environment)
+        record["timing"] = timing
+        record.update(host_fields(timing.get("host")))
+        container = backend.container_id()
+        (run_dir / "db-settings.json").write_text(json.dumps(backend.settings(), indent=1), encoding="utf-8")
+        if backend.name == "cassandra":
+            text = backend.exec_("cqlsh", "-e", "SELECT gc_grace_seconds FROM system_schema.tables WHERE "
+                                 f"keyspace_name='helios' AND table_name='{RESOURCES_BY_TYPE}';", check=False).stdout
+            # One column, so no "|": the value is the line of digits under the header.
+            for line in text.splitlines():
+                if line.strip().isdigit():
+                    record["gc_grace_seconds"] = int(line.strip())
+        # k6's pid is set once it starts; -1 names no process, so its RSS reads 0 until then.
+        sampler = MemorySampler(container, {"hfs": hfs.process.pid, "k6": -1}, run_dir / "memory.csv")
+        sampler.start()
+        phases[MASSUPDATE_PHASES[0]] = massupdate_phase(backend, run_dir, MASSUPDATE_PHASES[0])
+
+        # 1. Every Observation PUT once (k6, shared-iterations), as fast as update_vus clients get answers.
+        record["started_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        log(f"{backend.label} {dataset.size}/massupdate run {number_}: PUT {record['observations']} Observations "
+            f"on {args.update_vus} clients")
+        k6_csv = run_dir / "k6.csv.gz"
+        update_started = time.monotonic()
+        command = k6_command(args, "massupdate", hfs.base, args.update_vus, "closed", 0, args.update_max_seconds,
+                             dataset, k6_csv)
+        with (run_dir / "k6.log").open("w", encoding="utf-8") as output:
+            process = subprocess.Popen(command, env=k6_environment(), stdout=output, stderr=subprocess.STDOUT)
+            CLEANUP["processes"][process.pid] = "k6"
+            sampler.pids["k6"] = process.pid
+            try:
+                code = process.wait(timeout=args.update_max_seconds + 900)
+            except BaseException:
+                stop_process(process)
+                raise
+            finally:
+                CLEANUP["processes"].pop(process.pid, None)
+        update_seconds = time.monotonic() - update_started
+        if code != 0:
+            raise Failure(f"k6 exited {code}; see {run_dir / 'k6.log'}")
+        metrics = analyse(k6_csv, run_dir / "requests.csv.gz", run_dir / "bins.csv", update_seconds, args.bin_seconds,
+                          run_dir / "histogram.csv")
+        k6_csv.unlink()
+        record.update(update_seconds=round(update_seconds, 3), update_completed=metrics["completed"],
+                      update_s2xx=metrics["s2xx"], update_statuses=metrics["statuses"], update_rps=metrics["throughput_rps"],
+                      update_p50_ms=metrics["p50_ms"], update_p99_ms=metrics["p99_ms"], update_max_ms=metrics["max_ms"])
+        record["update_metrics"] = metrics
+        phases[MASSUPDATE_PHASES[1]] = massupdate_phase(backend, run_dir, MASSUPDATE_PHASES[1])
+
+        # 2. count, within gc_grace_seconds.
+        started = time.perf_counter()
+        try:
+            status, head, parsed = fetch(f"{hfs.base}/Observation?_summary=count", timeout=args.read_timeout)
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+            status, head, parsed = 0, f"{type(error).__name__}: {error}"[:600], None
+        record.update(count_status=status, count_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                      count_total=(parsed or {}).get("total") if status == 200 else None,
+                      count_error="" if status == 200 else head)
+        log(f"  count: {status} in {record['count_ms']:.0f} ms, total {record['count_total']}")
+        phases[MASSUPDATE_PHASES[2]] = massupdate_phase(backend, run_dir, MASSUPDATE_PHASES[2])
+
+        # 3. An unfiltered search of the type, paged to its last page.
+        pages, ids, complete = page_through(hfs.base, f"{hfs.base}/Observation?_count={args.page_count}",
+                                            args.max_pages, timeout=args.read_timeout)
+        write_pages(run_dir / "pages.csv", pages)
+        times = sorted(page["ms"] for page in pages)
+        statuses = collections.Counter(str(page["status"]) for page in pages)
+        record.update(scan_pages=len(pages), scan_entries=len(ids), scan_complete=complete,
+                      scan_statuses=";".join(f"{k}:{statuses[k]}" for k in sorted(statuses)),
+                      scan_first_error=next((page["error"] for page in pages if page["status"] != 200), ""),
+                      scan_total_ms=round(sum(times), 3), scan_page_p50_ms=percentile(times, 0.50) if times else None,
+                      scan_page_p99_ms=percentile(times, 0.99) if times else None, scan_page_max_ms=times[-1] if times else None,
+                      scan_last_page_ms=pages[-1]["ms"] if pages else None,
+                      scan_distinct_ids=len(set(ids)))
+        record["seconds_update_start_to_scan_end"] = round(time.monotonic() - update_started, 3)
+        log(f"  scan: {len(pages)} pages, {len(ids)} entries, complete {complete}, statuses {record['scan_statuses']}, "
+            f"last page {record['scan_last_page_ms']} ms")
+        phases[MASSUPDATE_PHASES[3]] = massupdate_phase(backend, run_dir, MASSUPDATE_PHASES[3])
+        record["status"] = "ok"
+    except BudgetExhausted:
+        raise
+    except (Failure, subprocess.SubprocessError, OSError, ValueError, KeyError) as failure:
+        record["failure"] = str(failure)
+        log(f"FAILED {dataset.size}/massupdate run {number_}: {failure}")
+    finally:
+        with cleanup_shield():
+            if sampler is not None:
+                sampler.stop()
+                record["hfs_peak_rss_mib"] = sampler.peaks["hfs_rss_kib"] / 1024
+                record["k6_peak_rss_mib"] = sampler.peaks["k6_rss_kib"] / 1024
+                record["mem_peak_used_mib"] = sampler.peaks["used_bytes"] / 1024**2
+            if hfs is not None:
+                record["hfs_alive_at_end"] = hfs.process.poll() is None
+                hfs.stop()
+    record["collector_errors"] = "; ".join(run_collectors(args, backend, run_dir)) if record["status"] == "ok" else ""
+    record.update(massupdate_figures(phases, run_dir))
+    record["phases"] = phases
+    (run_dir / "massupdate.json").write_text(json.dumps(record, indent=1, sort_keys=True), encoding="utf-8")
+    return record
+
+
+def massupdate_figures(phases: Dict[str, dict], run_dir: Path) -> dict:
+    """The CSV's readings from the phases: tombstones per slice of resources_by_type, its reads, the log's counts."""
+    figures: dict = {}
+    first = phases.get(MASSUPDATE_PHASES[0], {})
+    last = next((phases[p] for p in reversed(MASSUPDATE_PHASES) if p in phases), {})
+    for phase, suffix in ((MASSUPDATE_PHASES[1], "after_update"), (MASSUPDATE_PHASES[2], "after_count"),
+                          (MASSUPDATE_PHASES[3], "after_scan")):
+        rbt = phases.get(phase, {}).get("resources_by_type") or {}
+        figures[f"rbt_tombstones_avg_{suffix}"] = number(rbt.get("Average tombstones per slice (last five minutes)"))
+        figures[f"rbt_tombstones_max_{suffix}"] = number(rbt.get("Maximum tombstones per slice (last five minutes)"))
+
+    def reads(phase_from: str, phase_to: str) -> Optional[float]:
+        a = number((phases.get(phase_from, {}).get("resources_by_type") or {}).get("Local read count"))
+        b = number((phases.get(phase_to, {}).get("resources_by_type") or {}).get("Local read count"))
+        return b - a if a is not None and b is not None else None
+
+    figures["rbt_reads_count"] = reads(MASSUPDATE_PHASES[1], MASSUPDATE_PHASES[2])
+    figures["rbt_reads_scan"] = reads(MASSUPDATE_PHASES[2], MASSUPDATE_PHASES[3])
+    vtable = tombstones_per_read(read_text(run_dir / f"named-{MASSUPDATE_PHASES[3]}-tombstones_per_read.txt"), RESOURCES_BY_TYPE)
+    figures["rbt_tombstones_per_read_max"] = vtable.get("max")
+    figures["rbt_tombstones_per_read_p99"] = vtable.get("p99th")
+    settings = last.get("settings") or first.get("settings") or {}
+    for name in ("tombstone_warn_threshold", "tombstone_failure_threshold", "batch_size_warn_threshold"):
+        figures[name] = settings.get(name)
+    for name, _ in LOG_PATTERNS:
+        figures[name] = log_delta(first, last, name)
+    figures["max_tombstones_logged"] = tombstones_logged(read_text(run_dir / f"named-{MASSUPDATE_PHASES[3]}-log.txt"))
+    figures["pg_dead_tuples_after_scan"] = None
+    stats = read_text(run_dir / "pg_stat_user_tables.txt")
+    if stats:
+        # psql's table: the header names the column, the rows follow the rule line.
+        lines = [[cell.strip() for cell in line.split("|")] for line in stats.splitlines() if "|" in line]
+        if lines and "n_dead_tup" in lines[0]:
+            column = lines[0].index("n_dead_tup")
+            dead = [int(cells[column]) for cells in lines[1:] if len(cells) > column and cells[column].isdigit()]
+            figures["pg_dead_tuples_after_scan"] = sum(dead) if dead else None
+    figures["named_errors"] = "; ".join(error for phase in phases.values() for error in phase.get("errors", []))
+    return figures
+
+
+def write_massupdate_csv(out_root: Path) -> None:
+    records = [read_json(path) for path in sorted(out_root.rglob("massupdate.json"))]
+    records.sort(key=lambda r: (r.get("backend", ""), r.get("size", 0), r.get("run", 0)))
+    with (out_root / "massupdate.csv").open("w", encoding="utf-8", newline="") as sink:
+        writer = csv.writer(sink)
+        writer.writerow(MASSUPDATE_FIELDS)
+        for record in records:
+            writer.writerow([fmt(record.get(field)) for field in MASSUPDATE_FIELDS])
+    log(f"wrote {out_root / 'massupdate.csv'}")
+
+
+def require_named_tools(args: argparse.Namespace) -> None:
+    require_free_port(args.hfs_port)
+    require_tool(args.k6, "k6 (see fetch-k6 and --k6)")
+    require_tool(args.hfs_bin, "hfs binary (see --hfs-bin)")
+
+
+@stops_cleanly
+def cmd_massupdate(args: argparse.Namespace) -> int:
+    """The mass-update tombstone case (walkthrough G8, ADR-aacruzgon-0027) on one backend."""
+    require_no_reaper([default_project(args, args.backend)], [args.out])
+    require_named_tools(args)
+    out_root = args.out.resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    datasets = named_datasets(args, out_root)
+    backend, plan = named_backend(args, args.backend)
+    environment = named_environment(plan, backend, out_root)
+    args.hfs_commit, args.hfs_binary_sha256 = plan.hfs_commit, plan.hfs_binary_sha256
+    all_ok = True
+    CLEANUP["plans"][id(plan)] = (backend, plan, out_root, [])
+    try:
+        for size in args.sizes:
+            for number_ in range(1, args.runs + 1):
+                record = run_massupdate(args, backend, plan, datasets[size], number_, out_root, environment)
+                all_ok = all_ok and record["status"] == "ok"
+    finally:
+        finish_backend(backend, plan)
+        write_massupdate_csv(out_root)
+    return 0 if all_ok else 1
+
+
+# --- equivalence: B1, the matrix's searches on both backends, untimed -------------
+
+EQUIVALENCE_FIELDS = [
+    "size", "op", "query", "same", "count_postgres", "count_cassandra", "only_in_postgres", "only_in_cassandra",
+    "duplicates_postgres", "duplicates_cassandra", "pages_postgres", "pages_cassandra",
+    "complete_postgres", "complete_cassandra", "statuses_postgres", "statuses_cassandra",
+    "only_in_postgres_sample", "only_in_cassandra_sample", "first_error_postgres", "first_error_cassandra",
+]
+EQUIVALENCE_LEGS = ("postgres", "cassandra")
+SAMPLE_IDS = 10
+
+
+def equivalence_queries(dataset: "Dataset") -> List[Tuple[str, str]]:
+    """Every search the matrix runs (token, date, uri), then the named `_has`, as (operation, query)."""
+    queries = json.loads(dataset.search_file.read_text(encoding="utf-8"))
+    listed = [(op, query) for op in SEARCH_OPS for query in queries[op]]
+    return listed + [(op, query) for op in NAMED_SEARCH_OPS for query in named_queries(dataset)[op]]
+
+
+def compare_results(size: int, op: str, query: str, results: Dict[str, dict]) -> dict:
+    """One row of equivalence.csv: each leg's ids as a set, and what only one of them returned."""
+    row: dict = {"size": size, "op": op, "query": query}
+    sets = {}
+    for leg in EQUIVALENCE_LEGS:
+        result = results.get(leg) or {"ids": [], "pages": [], "complete": False}
+        ids = result["ids"]
+        sets[leg] = set(ids)
+        statuses = collections.Counter(str(page["status"]) for page in result["pages"])
+        row[f"count_{leg}"] = len(sets[leg])
+        row[f"duplicates_{leg}"] = len(ids) - len(sets[leg])
+        row[f"pages_{leg}"] = len(result["pages"])
+        row[f"complete_{leg}"] = result["complete"]
+        row[f"statuses_{leg}"] = ";".join(f"{k}:{statuses[k]}" for k in sorted(statuses))
+        row[f"first_error_{leg}"] = next((page["error"] for page in result["pages"] if page["status"] != 200), "")
+    only_postgres = sorted(sets["postgres"] - sets["cassandra"])
+    only_cassandra = sorted(sets["cassandra"] - sets["postgres"])
+    row.update(only_in_postgres=len(only_postgres), only_in_cassandra=len(only_cassandra),
+               only_in_postgres_sample=" ".join(only_postgres[:SAMPLE_IDS]),
+               only_in_cassandra_sample=" ".join(only_cassandra[:SAMPLE_IDS]))
+    row["same"] = (not only_postgres and not only_cassandra
+                   and all(row[f"complete_{leg}"] and not row[f"duplicates_{leg}"] for leg in EQUIVALENCE_LEGS))
+    return row
+
+
+@stops_cleanly
+def cmd_equivalence(args: argparse.Namespace) -> int:
+    """B1: every search the matrix runs, and the named `_has`, on PostgreSQL and Cassandra; every page; the ids compared."""
+    args.both_backends = True
+    require_no_reaper([named_backend(args, leg)[0].project for leg in EQUIVALENCE_LEGS], [args.out])
+    require_named_tools(args)
+    out_root = args.out.resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    datasets = named_datasets(args, out_root)
+    rows: List[dict] = []
+    differences: List[dict] = []
+    all_complete = True
+    try:
+        for size in args.sizes:
+            dataset = datasets[size]
+            queries = equivalence_queries(dataset)
+            results: Dict[Tuple[str, str], Dict[str, dict]] = collections.defaultdict(dict)
+            for leg in EQUIVALENCE_LEGS:
+                backend, plan = named_backend(args, leg)
+                environment = named_environment(plan, backend, out_root)
+                leg_dir = out_root / backend.label / str(size) / "equivalence"
+                leg_dir.mkdir(parents=True, exist_ok=True)
+                CLEANUP["plans"][id(plan)] = (backend, plan, out_root, [])
+                hfs: Optional[Hfs] = None
+                try:
+                    log(f"{backend.label} {size}/equivalence: reset")
+                    hfs, timing = named_bring_up(plan, backend, dataset, leg_dir, environment)
+                    (leg_dir / "timing.json").write_text(json.dumps(timing, indent=1, sort_keys=True), encoding="utf-8")
+                    found = {}
+                    for op, query in queries:
+                        pages, ids, complete = page_through(hfs.base, f"{hfs.base}/{query}", args.max_pages,
+                                                            timeout=args.read_timeout)
+                        results[(op, query)][leg] = {"ids": ids, "pages": pages, "complete": complete}
+                        found[query] = {"op": op, "ids": ids, "complete": complete,
+                                        "pages": [{k: page[k] for k in ("status", "entries", "error")} for page in pages]}
+                        all_complete = all_complete and complete
+                        log(f"  {op} {query}: {len(ids)} ids in {len(pages)} pages{'' if complete else ', INCOMPLETE'}")
+                    (leg_dir / "ids.json").write_text(json.dumps(found, indent=1, sort_keys=True), encoding="utf-8")
+                finally:
+                    if hfs is not None:
+                        with cleanup_shield():
+                            hfs.stop()
+                    finish_backend(backend, plan)
+            for op, query in queries:
+                row = compare_results(size, op, query, results[(op, query)])
+                rows.append(row)
+                if not row["same"]:
+                    differences.append({key: row[key] for key in EQUIVALENCE_FIELDS} | {
+                        "request": f"GET /{query}",
+                        "only_in_postgres_ids": sorted(set(results[(op, query)]["postgres"]["ids"]) - set(results[(op, query)]["cassandra"]["ids"])),
+                        "only_in_cassandra_ids": sorted(set(results[(op, query)]["cassandra"]["ids"]) - set(results[(op, query)]["postgres"]["ids"]))})
+    finally:
+        with (out_root / "equivalence.csv").open("w", encoding="utf-8", newline="") as sink:
+            writer = csv.writer(sink)
+            writer.writerow(EQUIVALENCE_FIELDS)
+            for row in rows:
+                writer.writerow([fmt(row.get(field)) for field in EQUIVALENCE_FIELDS])
+        (out_root / "equivalence-differences.json").write_text(json.dumps(differences, indent=1), encoding="utf-8")
+        log(f"wrote {out_root / 'equivalence.csv'}: {len(rows)} queries, {len(differences)} differ")
+    return 0 if all_complete else 1
+
+
+def cmd_named_summary(args: argparse.Namespace) -> int:
+    out_root = args.out.resolve()
+    summarize_named(out_root)
+    if any(out_root.rglob("massupdate.json")):
+        write_massupdate_csv(out_root)
+    return 0
+
+
+def add_named_parsers(commands) -> None:
+    massupdate_parser = commands.add_parser("massupdate", help="the mass-update tombstone case (walkthrough G8): "
+                                                                "PUT every Observation once, then count and a full scan")
+    add_run_arguments(massupdate_parser)
+    massupdate_parser.add_argument("--backend", choices=("cassandra", "postgres"), required=True)
+    massupdate_parser.add_argument("--runs", type=int, default=1)
+    massupdate_parser.add_argument("--update-vus", type=int, default=32, help="clients PUTting the Observations (default: %(default)s)")
+    massupdate_parser.add_argument("--update-max-seconds", type=int, default=3600,
+                                   help="k6's maxDuration for the PUTs (default: %(default)s)")
+    massupdate_parser.add_argument("--page-count", type=int, default=100, help="_count of the unfiltered scan (default: %(default)s)")
+    massupdate_parser.add_argument("--max-pages", type=int, default=100000)
+    massupdate_parser.add_argument("--read-timeout", type=float, default=300, help="seconds per count or page request (default: %(default)s)")
+    massupdate_parser.add_argument("--keep-snapshots", action="store_true")
+    massupdate_parser.add_argument("--unverified-dataset", action="store_true")
+    massupdate_parser.set_defaults(handler=cmd_massupdate, sizes=[10000, 100000])
+
+    equivalence_parser = commands.add_parser("equivalence", help="B1: the matrix's searches and the named _has on both "
+                                                                  "backends, every page, ids compared (untimed)")
+    add_run_arguments(equivalence_parser)
+    equivalence_parser.add_argument("--max-pages", type=int, default=100000)
+    equivalence_parser.add_argument("--read-timeout", type=float, default=300)
+    equivalence_parser.add_argument("--keep-snapshots", action="store_true")
+    equivalence_parser.add_argument("--unverified-dataset", action="store_true")
+    equivalence_parser.set_defaults(handler=cmd_equivalence)
+
+    named_parser = commands.add_parser("named-summary", help="rewrite named-cases.csv and massupdate.csv from the records")
+    named_parser.add_argument("out", type=Path)
+    named_parser.set_defaults(handler=cmd_named_summary)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -4232,6 +5165,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--resume", action="store_true", help="skip runs already recorded in --out")
     run_parser.add_argument("--unverified-dataset", action="store_true",
                             help="development only, with --profile 3g: run a file that is not the published one; its runs are marked dataset_verified False")
+    run_parser.add_argument("--keep-snapshots", action="store_true",
+                            help="keep the snapshots this command builds, for the next command of a series; remove them by "
+                                 "hand afterwards (README \"Named cases\")")
+    run_parser.add_argument("--round-ms", type=int, default=DEFAULT_ROUND_MS,
+                            help="hotkey-marker: milliseconds between rounds (default: %(default)s)")
     run_parser.set_defaults(handler=cmd_run)
 
     calibrate_parser = commands.add_parser("calibrate", help="measure PostgreSQL capacity closed-loop and write the 80% rates")
@@ -4262,6 +5200,8 @@ def build_parser() -> argparse.ArgumentParser:
     # --profile: 3g on macOS, 5g elsewhere; --docker-budget-gib: 8.3 on macOS, none elsewhere.
     overnight_parser.set_defaults(handler=cmd_overnight, docker_budget_gib=None, profile=None,
                                   backend="postgres", baseline="on")
+
+    add_named_parsers(commands)
 
     summarize_parser = commands.add_parser("summarize", help="rewrite runs.csv and summary.csv from the run records")
     summarize_parser.add_argument("out", type=Path)

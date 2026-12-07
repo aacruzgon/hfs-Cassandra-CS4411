@@ -223,13 +223,18 @@ own_images() {
 	awk '/^[[:space:]]*image:.*@sha256:/ {print $2} /^FROM / {print $2}' \
 		docker/cassandra/docker-compose.yml docker/postgres/docker-compose.yml utils/inferno-test-kit/Dockerfile 2>/dev/null
 }
+# Only a run that holds the Docker lock (below) takes the snapshot, after it
+# has the lock, and removes images: a run without it (--check, a refused run,
+# one with no Docker stage) never removes an image another run built.
 images_before=$out/.images-before.$$
 : >"$images_before"
-if [ "$remove_images" = yes ]; then
+snapshot_images() {
+	[ "$remove_images" = yes ] && [ "$lock_held" = yes ] || return 0
+	local i
 	for i in $(own_images); do docker image inspect "$i" >/dev/null 2>&1 && echo "$i" >>"$images_before"; done
-fi
+}
 remove_new_images() {
-	[ "$remove_images" = yes ] || return 0
+	[ "$remove_images" = yes ] && [ "$lock_held" = yes ] || return 0
 	local i
 	for i in $(own_images); do
 		grep -qxF "$i" "$images_before" && continue
@@ -1088,6 +1093,7 @@ say "Prerequisites: all present."
 	fi
 	echo "pid $$, output $out" >"$lock.owner"
 	lock_held=yes
+	snapshot_images
 	break
 done
 BASH_VERSION_STR=$BASH_VERSION record_environment | sed 's/^/Environment: /'

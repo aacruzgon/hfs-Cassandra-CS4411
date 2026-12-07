@@ -256,7 +256,8 @@ main_exit() {
 	fi
 	remove_new_images
 	rm -f "$pids_file" "$projects_file" "$images_before"
-	[ "$lock_held" = yes ] && rm -rf "$lock"
+	# The lock itself is released by the kernel when this shell exits.
+	[ "$lock_held" = yes ] && rm -f "$lock.owner"
 	exit "$rc"
 }
 trap main_exit EXIT
@@ -965,13 +966,13 @@ numbers never go in the report. To run it, from this checkout:
   HFS_BIN=\$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release/hfs
   K6=\$(python3 docs/Cassandra/benchmark/bench.py fetch-k6 --dest $cache/k6 | tail -1)
   $0 --datasets        # or: python3 docs/Cassandra/datasets/generate_datasets.py --out-dir $data
-  python3 docs/Cassandra/benchmark/bench.py overnight --hours 20 --hfs-bin \$HFS_BIN --dataset-dir $data --k6 $k6 --out $o
+  python3 docs/Cassandra/benchmark/bench.py overnight --hours 20 --hfs-bin "\$HFS_BIN" --dataset-dir $data --k6 "$k6" --out $o
 
 or the matrix's legs one by one, with the committed rates.json:
 
-  python3 docs/Cassandra/benchmark/bench.py run --backend cassandra --hfs-bin \$HFS_BIN --k6 $k6 --dataset-dir $data --out $o/matrix
-  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline on --hfs-bin \$HFS_BIN --k6 $k6 --dataset-dir $data --out $o/matrix
-  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline off --ops create,update --hfs-bin \$HFS_BIN --k6 $k6 --dataset-dir $data --out $o/matrix
+  python3 docs/Cassandra/benchmark/bench.py run --backend cassandra --hfs-bin "\$HFS_BIN" --k6 "$k6" --dataset-dir $data --out $o/matrix
+  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline on --hfs-bin "\$HFS_BIN" --k6 "$k6" --dataset-dir $data --out $o/matrix
+  python3 docs/Cassandra/benchmark/bench.py run --backend postgres --baseline off --ops create,update --hfs-bin "\$HFS_BIN" --k6 "$k6" --dataset-dir $data --out $o/matrix
 
 The exact command of every part Step 8 ran (the three repetitions, B2, B3,
 LWT steady state and the named cases) is in the README inside the release
@@ -1066,22 +1067,20 @@ say "Environment record: $out/environment.json"
 [ "$check_only" = yes ] && exit 0
 
 # The lock (see main_exit): a second run with a Docker stage stops here, before
-# it resets or removes anything. A lock whose run has ended is taken over.
+# it resets or removes anything. It is a flock(2) lock on the open file
+# description of fd 9, taken by python3 and kept by this shell's fd 9, so the
+# kernel releases it when this run exits, however it exits: there is no stale
+# lock to detect or take over. The stages' subshells close fd 9.
 for s in "${stages[@]}"; do
 	case "$(stage_needs "$s")" in docker*) ;; *) continue ;; esac
-	if ! mkdir "$lock" 2>/dev/null; then
-		holder=$(cat "$lock/pid" 2>/dev/null) || { sleep 2; holder=$(cat "$lock/pid" 2>/dev/null); }
-		if [ -n "$holder" ] && ps -p "$holder" >/dev/null 2>&1; then
-			say "Another reproduce.sh run (pid $holder, output $(cat "$lock/out" 2>/dev/null)) is using Docker."
-			say "Its databases have the same names as this run's; run again when it has finished."
-			remove_images=no
-			exit 2
-		fi
-		rm -rf "$lock"
-		mkdir "$lock" 2>/dev/null || { say "Could not take the lock $lock; is another run starting?"; remove_images=no; exit 2; }
+	if ! { exec 9>>"$lock"; } 2>/dev/null ||
+		! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
+		say "Another reproduce.sh run ($(cat "$lock.owner" 2>/dev/null || echo "owner unknown")) is using Docker, or $lock cannot be opened."
+		say "Its databases have the same names as this run's; run again when it has finished."
+		remove_images=no
+		exit 2
 	fi
-	echo $$ >"$lock/pid"
-	echo "$out" >"$lock/out"
+	echo "pid $$, output $out" >"$lock.owner"
 	lock_held=yes
 	break
 done
@@ -1096,6 +1095,7 @@ for stage in "${stages[@]}"; do
 	t0=$(now)
 	fn=stage_$(echo "$stage" | tr - _)
 	(
+		exec 9>&-  # the lock stays with the main shell, not with what a stage starts
 		trap 'stop_hfs; cleanup_all' EXIT
 		# A command that handles SIGINT itself and exits (bench.py returns
 		# 130) would otherwise leave this subshell running the rest of the

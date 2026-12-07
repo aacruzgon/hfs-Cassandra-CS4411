@@ -276,6 +276,7 @@ fn table_of(key: &IndexKey) -> &'static str {
 #[cfg(test)]
 mod node_tests {
     use super::*;
+    use crate::backends::cassandra::search::node_tests::{plant_stale_type_rows, stale_type_rows};
     use crate::backends::cassandra::search::paging::{DateTable, Order, Position};
     use crate::backends::cassandra::search::{Candidate, FoundRow};
     use crate::backends::cassandra::session::StatementKind;
@@ -501,6 +502,26 @@ mod node_tests {
             .collect()
     }
 
+    /// The tenant's `birthdate` rows in `date_index`: the planted ones, since
+    /// the Patients have no `birthDate`.
+    async fn birthdate_rows(backend: &CassandraBackend, tenant: &TenantContext) -> usize {
+        backend
+            .session
+            .rows(
+                "SELECT id FROM date_index \
+                 WHERE tenant_id = ? AND resource_type = ? AND param = ?",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                    Value::from("birthdate"),
+                ],
+                StatementKind::Read,
+            )
+            .await
+            .expect("read the date rows")
+            .len()
+    }
+
     /// A default-order plan: every live resource once, newest first, in
     /// pages of 3 through the cursor; counted to the end.
     #[tokio::test]
@@ -652,8 +673,8 @@ mod node_tests {
     /// A module plan's repairs run by the deadline the search gives
     /// (`repair.rs`, "Step 6's contract"): one already passed still answers
     /// the page and cuts the repair queued for a stale type row, counted
-    /// failed; one in time repairs it. Planted, so the tenant is
-    /// `test-planted-` (#127).
+    /// failed, and leaves it; one in time repairs it, which deletes it.
+    /// Planted, so the tenant is `test-planted-` (#127).
     #[tokio::test]
     async fn a_plan_runs_its_repairs_by_the_search_deadline() {
         let Some(backend) = backend().await else {
@@ -661,6 +682,7 @@ mod node_tests {
             return;
         };
         let tenant = fresh_tenant("test-planted-engine-deadline");
+        let written_before = Utc::now();
         let stored = crate::core::ResourceStorage::create(
             &backend,
             &tenant,
@@ -679,25 +701,10 @@ mod node_tests {
         )
         .await
         .expect("update");
-        // A type row of version 1, below R1's 2: stale, and repairable.
-        backend
-            .session
-            .execute(
-                "INSERT INTO resources_by_type \
-                 (tenant_id, resource_type, last_updated, id, version_id, fhir_version) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                vec![
-                    Value::from(tenant.tenant_id().as_str()),
-                    Value::from("Patient"),
-                    Value::from(Utc::now() + chrono::Duration::hours(1)),
-                    Value::from(id.as_str()),
-                    Value::from(1_i32),
-                    Value::from(test_fhir_version().as_mime_param()),
-                ],
-                StatementKind::Write,
-            )
-            .await
-            .expect("plant");
+        // A type row of version 1, below R1's 2, written before R1: stale,
+        // and repairable, so the in-time search's delete removes it.
+        plant_stale_type_rows(&backend, &tenant, std::slice::from_ref(&id), written_before).await;
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 1);
         let query = SearchQuery::new("Patient").with_count(10);
 
         let before = backend.repair_stats();
@@ -708,7 +715,11 @@ mod node_tests {
             .expect("plan search");
         let ran = backend.repair_stats().since(&before);
         assert_eq!(ids(std::slice::from_ref(&page)), std::slice::from_ref(&id));
-        assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 1, 0), "{ran:?}");
+        assert_eq!((ran.queued, ran.repaired, ran.failed), (1, 0, 1), "{ran:?}");
+        // A cut repair is polled once before it is dropped (`drive_within`),
+        // and `send_repair` awaits two reads before its delete, so one poll
+        // can't reach the delete.
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 1, "cut: left");
 
         let before = backend.repair_stats();
         let page = backend
@@ -723,7 +734,8 @@ mod node_tests {
             .expect("plan search");
         let ran = backend.repair_stats().since(&before);
         assert_eq!(ids(std::slice::from_ref(&page)), [id]);
-        assert_eq!((ran.queued, ran.failed, ran.repaired), (1, 0, 1), "{ran:?}");
+        assert_eq!((ran.queued, ran.repaired, ran.failed), (1, 1, 0), "{ran:?}");
+        assert_eq!(stale_type_rows(&backend, &tenant).await, 0, "deleted");
     }
 
     /// `_lastUpdated` beside a module plan is applied on R1 only: the plan
@@ -782,29 +794,75 @@ mod node_tests {
     /// A resource the plan streams at two order keys is kept once on a page
     /// (bundle.html#bundle-unique: "A given version of a resource SHALL only
     /// appear once in each Bundle"), and a kept candidate's leftover stale
-    /// row, beside its live one, is still queued for repair (the module docs,
-    /// step 2).
+    /// row, beside its live one, is still repaired (the module docs, step 2).
+    /// The leftover is a real `date_index` row of b, tagged version 1 while b
+    /// is at version 2, and written before b, so repair's delete at version
+    /// 2's timestamp removes it (RW10). Planted, so the tenant is
+    /// `test-planted-` (#127).
     #[tokio::test]
     async fn a_resource_is_kept_once_and_its_leftover_row_repaired() {
         let Some(backend) = backend().await else {
             eprintln!("skipping: HFS_TEST_CASSANDRA_URL is not set");
             return;
         };
-        let tenant = fresh_tenant("test-engine-kept-once");
-        let made = create_patients(&backend, &tenant, 2).await;
+        let tenant = fresh_tenant("test-planted-engine-kept-once");
+        let written_before = Utc::now();
+        let made = create_patients(&backend, &tenant, 1).await;
+        let stored = crate::core::ResourceStorage::create(
+            &backend,
+            &tenant,
+            "Patient",
+            serde_json::json!({ "resourceType": "Patient" }),
+            test_fhir_version(),
+        )
+        .await
+        .expect("create");
+        let b = stored.id().to_string();
+        crate::core::ResourceStorage::update(
+            &backend,
+            &tenant,
+            &stored,
+            serde_json::json!({ "resourceType": "Patient", "id": b, "active": true }),
+        )
+        .await
+        .expect("update");
         let day = |n: i64| {
             DateTime::<Utc>::from_timestamp(0, 0).unwrap() + chrono::Duration::days(10_000 + n)
         };
-        let (a, b) = (&made[0].1, &made[1].1);
-        let mut leftover = date_candidate(day(3), b, 1);
+        let (a, b) = (&made[0].1, &b);
+        let (start, end) = (day(3).timestamp_millis(), day(3).timestamp_millis() + 1);
+        backend
+            .session
+            .execute(
+                "INSERT INTO date_index \
+                 (tenant_id, resource_type, param, start, id, end, version_id) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?) USING TIMESTAMP ?",
+                vec![
+                    Value::from(tenant.tenant_id().as_str()),
+                    Value::from("Patient"),
+                    Value::from("birthdate"),
+                    Value::from(start),
+                    Value::from(b.as_str()),
+                    Value::from(end),
+                    Value::from(1_i32),
+                    Value::from(crate::backends::cassandra::write::write_ts_of(
+                        written_before,
+                    )),
+                ],
+                StatementKind::Write,
+            )
+            .await
+            .expect("plant");
+        assert_eq!(birthdate_rows(&backend, &tenant).await, 1);
+        let mut leftover = date_candidate(day(3), b, 2);
         leftover.rows.push(FoundRow {
             key: IndexKey::Date {
                 param: "birthdate".to_string(),
-                start: day(3).timestamp_millis(),
-                end: day(3).timestamp_millis() + 1,
+                start,
+                end,
             },
             last_updated: None,
-            version_id: 99,
+            version_id: 1,
         });
         let plan = ListPlan(vec![
             date_candidate(day(1), a, 1),
@@ -816,7 +874,12 @@ mod node_tests {
         let pages = every_page(&backend, &tenant, &plan, 10).await;
         assert_eq!(ids(&pages), [a.clone(), b.clone()], "each resource once");
         let ran = backend.repair_stats().since(&before);
-        assert_eq!(ran.queued, 1, "b's leftover row was queued: {ran:?}");
+        assert_eq!(
+            (ran.queued, ran.repaired, ran.failed),
+            (1, 1, 0),
+            "b's leftover row was queued and repaired: {ran:?}"
+        );
+        assert_eq!(birthdate_rows(&backend, &tenant).await, 0, "deleted");
         assert_eq!(
             backend
                 .plan_count(

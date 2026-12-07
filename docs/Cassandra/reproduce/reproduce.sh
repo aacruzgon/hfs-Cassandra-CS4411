@@ -162,10 +162,11 @@ sha256_check() { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$@"
 # --- clean-up ----------------------------------------------------------------
 # A stage runs in a subshell (its output is tee'd to a log), so what it starts
 # is written to two files that the clean-up reads: the hfs processes, and the
-# Compose projects with their files.
+# Compose projects with their files. Named for this run's pid, so another run
+# given the same --out never truncates or reads them.
 
-pids_file=$out/.pids
-projects_file=$out/.projects
+pids_file=$out/.pids.$$
+projects_file=$out/.projects.$$
 : >"$pids_file"
 : >"$projects_file"
 track_pid() { echo "$1" >>"$pids_file"; }
@@ -222,7 +223,7 @@ own_images() {
 	awk '/^[[:space:]]*image:.*@sha256:/ {print $2} /^FROM / {print $2}' \
 		docker/cassandra/docker-compose.yml docker/postgres/docker-compose.yml utils/inferno-test-kit/Dockerfile 2>/dev/null
 }
-images_before=$out/.images-before
+images_before=$out/.images-before.$$
 : >"$images_before"
 if [ "$remove_images" = yes ]; then
 	for i in $(own_images); do docker image inspect "$i" >/dev/null 2>&1 && echo "$i" >>"$images_before"; done
@@ -301,7 +302,7 @@ stage_needs() {  # stage -> "docker rust java memMiB diskGiB minutes"
 }
 
 check_prerequisites() {
-	local s docker_needed=no rust_needed=no java_needed=no mem_needed=0 disk_needed=0 n
+	local s docker_needed=no rust_needed=no java_needed=no mem_needed=0 disk_needed=0 n u
 	for s in "${stages[@]}"; do
 		set -- $(stage_needs "$s")
 		[ "$1" = docker ] && docker_needed=yes
@@ -336,6 +337,12 @@ check_prerequisites() {
 			n=$(docker_mem_mib)
 			if [ "${n:-0}" -lt "$mem_needed" ]; then
 				need "Docker allowed at least $mem_needed MiB of memory (it has ${n:-?} MiB): raise it in Docker Desktop's or OrbStack's settings"
+			elif want failure && [ "$cluster" = yes ]; then
+				# The rows check docker_room 7200 after the single-node tests;
+				# check the room now too, so they do not fail 40 minutes in.
+				u=$(docker_used_mib)
+				[ $((${n:-0} - ${u:-0})) -ge 7200 ] ||
+					need "7,200 MiB of Docker memory free of running containers' limits for --cluster (Docker has $n MiB; running containers' limits take $u MiB): stop other containers"
 			fi
 			if docker_desktop; then
 				want inferno && need "--inferno needs OrbStack or Docker Engine on Linux: the kit reaches hfs with docker run --network host, which Docker Desktop gives only when its opt-in host networking is on (Settings > Resources > Network). Drop --inferno here, or run it with OrbStack"
@@ -452,7 +459,8 @@ record = {
     "pinned_images": images,
     "cargo_lock_sha256": run("python3", "-c", "import hashlib,sys; print(hashlib.sha256(open('Cargo.lock','rb').read()).hexdigest())"),
 }
-json.dump(record, open(out, "w"), indent=2)
+with open(out, "w") as f:  # closed here, so a failed write is an error, not ignored
+    json.dump(record, f, indent=2)
 print(f"commit {record['commit']} ({record['describe']}), {record['machine']['os']} {record['machine']['arch']}, "
       f"{record['machine']['cpu']}, {record['tools']['rustc']}, Docker {record['tools']['docker_server']}")
 PY
@@ -1039,7 +1047,8 @@ lines = ["| backend | size | op | concurrency | p95 of 2xx, mean of 3 runs (ms) 
 for r in rows:
     lines.append(f"| {r['backend']} | {r['size']} | {r['op']} | {r['concurrency']} | "
                  f"{float(r['p95_ok_ms_mean_of_per_run_values']):.2f} | {float(r['ok_rps_mean_of_per_run_values']):.1f} |")
-open(sys.argv[2], "w").write("\n".join(lines) + "\n")
+with open(sys.argv[2], "w") as f:
+    f.write("\n".join(lines) + "\n")
 print(f"  {len(rows)} cells written to {sys.argv[2]}")
 sys.exit(0 if len(rows) == 84 else 1)
 PY
@@ -1061,17 +1070,14 @@ if [ ${#missing[@]} -gt 0 ]; then
 	exit 2
 fi
 say "Prerequisites: all present."
-BASH_VERSION_STR=$BASH_VERSION record_environment | sed 's/^/Environment: /'
-[ "${PIPESTATUS[0]}" -eq 0 ] || { say "could not write $out/environment.json"; exit 2; }
-say "Environment record: $out/environment.json"
-[ "$check_only" = yes ] && exit 0
 
 # The lock (see main_exit): a second run with a Docker stage stops here, before
-# it resets or removes anything. It is a flock(2) lock on the open file
-# description of fd 9, taken by python3 and kept by this shell's fd 9, so the
-# kernel releases it when this run exits, however it exits: there is no stale
-# lock to detect or take over. The stages' subshells close fd 9.
-for s in "${stages[@]}"; do
+# it resets or removes anything or writes environment.json. It is a flock(2)
+# lock on the open file description of fd 9, taken by python3 and kept by this
+# shell's fd 9, so the kernel releases it when this run exits, however it
+# exits: there is no stale lock to detect or take over. The stages' subshells
+# close fd 9.
+[ "$check_only" = yes ] || for s in "${stages[@]}"; do
 	case "$(stage_needs "$s")" in docker*) ;; *) continue ;; esac
 	if ! { exec 9>>"$lock"; } 2>/dev/null ||
 		! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
@@ -1084,6 +1090,11 @@ for s in "${stages[@]}"; do
 	lock_held=yes
 	break
 done
+BASH_VERSION_STR=$BASH_VERSION record_environment | sed 's/^/Environment: /'
+[ "${PIPESTATUS[0]}" -eq 0 ] || { say "could not write $out/environment.json"; exit 2; }
+say "Environment record: $out/environment.json"
+[ "$check_only" = yes ] && exit 0
+
 
 results=()
 overall=0
@@ -1140,8 +1151,9 @@ say "SUMMARY ($out/summary.md)"
 } >"$out/summary.md" || { say "could not write $out/summary.md"; overall=1; }
 python3 - "$out/summary.json" "${results[@]}" <<'PY' || { say "could not write $out/summary.json"; overall=1; }
 import json, sys
-json.dump([dict(zip(("stage", "result", "seconds"), (s, r, int(t)))) for s, r, t in (x.split("|") for x in sys.argv[2:])],
-          open(sys.argv[1], "w"), indent=2)
+with open(sys.argv[1], "w") as f:
+    json.dump([dict(zip(("stage", "result", "seconds"), (s, r, int(t)))) for s, r, t in (x.split("|") for x in sys.argv[2:])],
+              f, indent=2)
 PY
 for r in "${results[@]}"; do
 	IFS='|' read -r s st secs <<<"$r"

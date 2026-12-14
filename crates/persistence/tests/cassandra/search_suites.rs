@@ -70,12 +70,13 @@ async fn cassandra_total_is_reported_only_when_requested() {
 /// `_tag` and `_security` (token, 6a), a hit and a miss each, after an
 /// unfiltered positive control.
 ///
-/// The roadmap's exit criterion for Step 6 (`development-roadmap.md:508`)
+/// The roadmap's exit criterion for Step 6 (`development-roadmap.md:509`)
 /// and row 6.4 (`:99`) send the suite's token cases to 6a and its URI cases
-/// to 6c (ADR-anastasiabryz-0016), and the suite table (`:606`) says it runs
+/// to 6c (ADR-anastasiabryz-0016), and the suite table (`:608`) says it runs
 /// on Cassandra. Its one function covers all four parameters, so it passes
 /// only as a whole; this test runs it unchanged rather than split. 6a's copy
-/// of the token half is `search_token.rs`.
+/// of the token half is `search_token.rs`; 6c's copy of the URI half is
+/// `search_uri.rs` (`cassandra_source_and_profile_match_only_their_carrier`).
 ///
 /// It runs since URI search, #166 (`f97573dc5`).
 #[tokio::test]

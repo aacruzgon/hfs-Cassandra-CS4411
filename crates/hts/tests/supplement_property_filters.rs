@@ -994,7 +994,7 @@ async fn assert_shared_imports_are_evaluated_once(app: App) {
     // value set asks for another one that declares the property too.
     let mixed = |level: usize, i: usize| match level {
         1 => vec![supp.clone()],
-        2 if i.is_multiple_of(2) => vec![second.clone()],
+        2 if i % 2 == 0 => vec![second.clone()],
         _ => own(level, i),
     };
     let cases = [

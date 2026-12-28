@@ -12,9 +12,11 @@ Use this when working in `helios-audit`. The crate emits FHIR `AuditEvent` recor
 - Off by default (`HFS_AUDIT_BACKEND=none`). Choose a backend to enable auditing.
 - BALP AuditEvents use the R4-family `AuditEvent` model. R5/R6 builds alias to R4B as the BALP baseline (R5/R6 restructured `AuditEvent`).
 - Paths can be excluded (e.g. `/health`, `/metadata`) via `HFS_AUDIT_EXCLUDE_PATHS`.
+- A scope refusal a handler decides (`RestError::Forbidden`) leaves one outcome-`8` event with the reason (#3500). The reason travels in the `ForbiddenReason` response extension. `audit_middleware` puts it in the `outcomeDesc` of its own event and marks the response `DenialRecorded`. Where that middleware records nothing (a `POST` without a resource type: `/$reindex`, `/$bulk-submit`, `/$export`, a transaction refused whole), `authz_middleware` in `helios-rest` records `Forbidden: {method} {path}: {reason}`, unless the handler recorded its own denial (`$sql-run`, `$sql-export`) or the path is excluded.
 - `AuditEvent.source.observer` defaults to `Device/hfs` (`HFS_AUDIT_SOURCE_OBSERVER`).
 - In `hfs` every real sink is wrapped in `QueuedSink` (`sinks/queued.rs`): a bounded queue drained by `HFS_AUDIT_WRITERS` tasks. The middleware awaits `sink.record` inline (no per-request `tokio::spawn`, #2234), so under `HFS_AUDIT_OVERFLOW=block` a full queue is backpressure on the response. `flush()` drains the queue.
 - Lost events are counted, not just logged: `audit_events_dropped_total{sink,reason}`, `audit_write_retries_total{sink}`, `audit_queue_depth{sink}` (`metrics.rs`). `DatabaseSink` retries `AuditStorageError::transient` (hfs maps `StorageError::is_unavailable()`) up to `HFS_AUDIT_WRITE_RETRIES`.
+- Event size is bounded (`limits.rs`, constants, no env var): the builder caps `outcome_desc` and `detail` names/values at 4 KiB (`cap_value`), and the file/database/CloudWatch sinks reduce a serialized event over 64 KiB (`bound_event`) instead of dropping it; both count in `audit_events_truncated_total{stage}`. `CloudWatchLogsSink` retries a refused batch one event per call.
 
 ## Persistence-layer operation events
 
@@ -39,7 +41,7 @@ to the batch handler.
 
 | `audit-operation` | Emitted at | Outcome codes | Other details |
 |---|---|---|---|
-| `sql-run`, `sql-export` | the handler's scope check, on a grant **and** on a refusal | `0` / `8` | `resource-type` (one per type the subject reads), `subject` (its canonical, else `type/id`), each cut to 256 characters since both come from the request body; `outcomeDesc` is `Granted: $sql-run reading Observation` or `Forbidden: …` |
+| `sql-run`, `sql-export` | the handler's scope check, on a grant **and** on a refusal | `0` / `8` | `resource-type` (one per type the subject reads), `subject` (its canonical, else `type/id`), each cut to 256 characters since both come from the request body; `subject-source` (`inline`, `canonical` or `reference`: an inline subject's `subject` is only what the request claims); `subject-version` (`type/id/_history/versionId`) for a stored subject, or `subject-digest` (`sha256:` and the hex SHA-256 of the resource as compact JSON) for an inline one; for a Library subject, one `dependency-version` per stored ViewDefinition or Library in its dependency graph and one `dependency-digest` per dependency that came from the request's inline `context` (no `dependency-digest` means every dependency was stored; at most 64 are listed, those from `context` first, and `dependencies-omitted` counts the rest; terminology dependencies are not listed); `outcomeDesc` is `Granted: $sql-run reading Observation` or `Forbidden: …` |
 
 Note the phase detail is keyed `bulk-export-operation` for export but `phase`
 for reindex — the former predates the shared helper and is kept for consumers
@@ -72,7 +74,7 @@ Two things to know when touching these:
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_AUDIT_BACKEND` | `none` | Sink selection (see table) |
-| `HFS_AUDIT_FILE_PATH` | none | File sink output path |
+| `HFS_AUDIT_FILE_PATH` | none | File sink output path. On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. When an existing file is accessible to group or others, the server logs one warning at startup with the path and the mode and leaves the mode unchanged; run `chmod 600` on a log left by an older version unless another account must read it. |
 | `HFS_AUDIT_DATABASE_URL` | none | Database sink connection |
 | `HFS_AUDIT_MONGODB_DATABASE` | none | MongoDB database name for the database sink |
 | `HFS_AUDIT_EXCLUDE_PATHS` | none | Comma-separated paths to skip |

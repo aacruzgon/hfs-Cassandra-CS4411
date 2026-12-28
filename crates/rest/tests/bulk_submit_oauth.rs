@@ -4,8 +4,9 @@
 //! verifies that [`JwtClientCredentialsTokenProvider`] discovers the token
 //! endpoint, exchanges a `private_key_jwt` client assertion for an access token,
 //! and caches it (a second request is served from cache); and that the token
-//! only ever travels to the token endpoint's origin or to an origin listed in
-//! `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`.
+//! only ever travels to the token endpoint's origin or to an origin that
+//! `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` names as a destination of that token
+//! endpoint.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +21,8 @@ use axum::{
 use helios_persistence::TenantId;
 use helios_persistence::core::{FileTokenError, FileTokenProvider};
 use helios_rest::bulk_submit_oauth::{
-    ClientTimeouts, JwtClientCredentialsTokenProvider, ProviderTenants, TrustedProviders,
+    ClientTimeouts, JwtClientCredentialsTokenProvider, ProviderClients, ProviderTenants,
+    TrustedProviders,
 };
 use serde_json::json;
 
@@ -76,12 +78,12 @@ async fn test_outbound_client_credentials_discovery_and_cache() {
 
     let file = format!("{base}/bulk/Patient.ndjson");
     let t1 = provider
-        .token(&tenant(), &discovery, "system/*.rs", &file)
+        .token(&tenant(), None, &discovery, "system/*.rs", &file)
         .await;
     assert_eq!(t1.as_deref(), Ok("tok-abc"));
 
     let t2 = provider
-        .token(&tenant(), &discovery, "system/*.rs", &file)
+        .token(&tenant(), None, &discovery, "system/*.rs", &file)
         .await;
     assert_eq!(t2.as_deref(), Ok("tok-abc"));
 
@@ -150,6 +152,7 @@ fn loopback_provider(origins: &[&str]) -> Option<Arc<JwtClientCredentialsTokenPr
         "ES384",
         TrustedProviders::default().allowing_private_networks(true),
         mapped(origins),
+        ProviderClients::default(),
         ClientTimeouts::default(),
     )
 }
@@ -162,6 +165,7 @@ async fn test_outbound_discovery_failure_returns_none() {
     let err = provider
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             "http://127.0.0.1:1/manifest.json",
@@ -229,6 +233,7 @@ fn provider(trusted: &[&str], origins: &[&str]) -> Arc<JwtClientCredentialsToken
             .expect("test origins parse")
             .allowing_private_networks(true),
         mapped(origins),
+        ProviderClients::default(),
     )
     .expect("parse ES384 key")
 }
@@ -240,6 +245,7 @@ async fn token_travels_to_the_token_endpoints_origin() {
     let token = provider(&[], &[&idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{idp}/bulk/manifest.json"),
@@ -257,6 +263,7 @@ async fn token_is_withheld_from_a_destination_on_another_origin() {
     let err = provider(&[], &[&idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{elsewhere}/bulk/manifest.json"),
@@ -277,15 +284,17 @@ async fn token_is_withheld_from_a_destination_on_another_origin() {
 }
 
 #[tokio::test]
-async fn a_trusted_provider_origin_may_receive_the_token() {
+async fn a_destination_named_for_the_provider_may_receive_the_token() {
     let (idp, _, token_hits) = spawn_idp(None).await;
     let files = other_origin().await;
     let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
-    let provider = provider(&[&idp, &files], &[&idp]);
+    let entry = format!("{idp}=>{files}");
+    let provider = provider(&[&entry], &[&idp, &files]);
 
     let token = provider
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{files}/bulk/Patient.ndjson"),
@@ -298,6 +307,7 @@ async fn a_trusted_provider_origin_may_receive_the_token() {
     let token = provider
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{idp}/bulk/manifest.json"),
@@ -310,6 +320,7 @@ async fn a_trusted_provider_origin_may_receive_the_token() {
     let err = provider
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{stranger}/bulk/Patient.ndjson"),
@@ -323,6 +334,103 @@ async fn a_trusted_provider_origin_may_receive_the_token() {
 }
 
 #[tokio::test]
+async fn one_providers_token_is_withheld_from_another_providers_destinations() {
+    let (idp_a, _, token_hits_a) = spawn_idp(None).await;
+    let (idp_b, _, token_hits_b) = spawn_idp(None).await;
+    let files_b = other_origin().await;
+    let entry_b = format!("{idp_b}=>{files_b}");
+    let provider = provider(&[&idp_a, &entry_b], &[&idp_a, &idp_b, &files_b]);
+    let discovery_a = vec![format!("{idp_a}/.well-known/smart-configuration")];
+    let discovery_b = vec![format!("{idp_b}/.well-known/smart-configuration")];
+
+    // Both of B's origins are listed, and A is mapped to the tenant: A's
+    // token still does not go to either.
+    for destination in [&files_b, &idp_b] {
+        let err = provider
+            .token(
+                &tenant(),
+                None,
+                &discovery_a,
+                "system/*.rs",
+                &format!("{destination}/bulk/Patient.ndjson"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FileTokenError::UntrustedDestination {
+                destination: destination.clone(),
+                token_origin: idp_a.clone(),
+            }
+        );
+        assert!(
+            err.to_string().contains(&format!("{idp_a}=>{destination}")),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        token_hits_a.load(Ordering::SeqCst),
+        0,
+        "no client assertion is spent on a token nobody may receive"
+    );
+
+    // B's own token reaches B's destination, and not A.
+    let token = provider
+        .token(
+            &tenant(),
+            None,
+            &discovery_b,
+            "system/*.rs",
+            &format!("{files_b}/bulk/Patient.ndjson"),
+        )
+        .await;
+    assert_eq!(token.as_deref(), Ok("tok"));
+    assert_eq!(token_hits_b.load(Ordering::SeqCst), 1);
+    let err = provider
+        .token(
+            &tenant(),
+            None,
+            &discovery_b,
+            "system/*.rs",
+            &format!("{idp_a}/bulk/manifest.json"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileTokenError::UntrustedDestination {
+            destination: idp_a.clone(),
+            token_origin: idp_b.clone(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_bare_listed_origin_receives_no_other_origins_token() {
+    let (idp, _, token_hits) = spawn_idp(None).await;
+    let files = other_origin().await;
+    let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
+    let err = provider(&[&idp, &files], &[&idp])
+        .token(
+            &tenant(),
+            None,
+            &discovery,
+            "system/*.rs",
+            &format!("{files}/bulk/Patient.ndjson"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileTokenError::UntrustedDestination {
+            destination: files.clone(),
+            token_origin: idp.clone(),
+        }
+    );
+    assert_eq!(token_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_configured_list_refuses_an_unlisted_metadata_url_before_discovery() {
     let (idp, metadata_hits, token_hits) = spawn_idp(None).await;
     let trusted = other_origin().await;
@@ -330,6 +438,7 @@ async fn a_configured_list_refuses_an_unlisted_metadata_url_before_discovery() {
     let err = provider(&[&trusted], &[&idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{trusted}/bulk/manifest.json"),
@@ -360,6 +469,7 @@ async fn a_configured_list_refuses_an_unlisted_token_endpoint() {
     let err = provider(&[&front], &[&front, &real_idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{front}/bulk/manifest.json"),
@@ -376,6 +486,110 @@ async fn a_configured_list_refuses_an_unlisted_token_endpoint() {
     assert_eq!(real_token_hits.load(Ordering::SeqCst), 0);
 }
 
+// ---- destination-only origins (#3632) -------------------------------------
+
+#[tokio::test]
+async fn a_destination_only_origin_is_refused_as_the_metadata_origin_before_discovery() {
+    // The file host answers like an authorization server; the list names it
+    // only as a destination of another origin's tokens.
+    let (files, metadata_hits, token_hits) = spawn_idp(None).await;
+    let auth = other_origin().await;
+    let entry = format!("{auth}=>{files}");
+    let discovery = vec![format!("{files}/.well-known/smart-configuration")];
+    let err = provider(&[&entry], &[&auth, &files])
+        .token(
+            &tenant(),
+            None,
+            &discovery,
+            "system/*.rs",
+            &format!("{files}/bulk/manifest.json"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileTokenError::UntrustedProvider {
+            origin: files.clone()
+        }
+    );
+    assert_eq!(metadata_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(token_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_destination_only_origin_is_refused_as_the_token_endpoint() {
+    // The provider's metadata names a token endpoint on its file host.
+    let (files, _, files_token_hits) = spawn_idp(None).await;
+    let (auth, auth_metadata_hits, _) = spawn_idp(Some(format!("{files}/token"))).await;
+    let entry = format!("{auth}=>{files}");
+    let discovery = vec![format!("{auth}/.well-known/smart-configuration")];
+    let destination = format!("{files}/bulk/Patient.ndjson");
+
+    let err = provider(&[&entry], &[&auth, &files])
+        .token(&tenant(), None, &discovery, "system/*.rs", &destination)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileTokenError::UntrustedProvider {
+            origin: files.clone()
+        }
+    );
+    assert_eq!(auth_metadata_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        files_token_hits.load(Ordering::SeqCst),
+        0,
+        "no client assertion is presented to a file host"
+    );
+
+    // Listed bare as well, the same origin is a provider.
+    let token = provider(&[&entry, &files], &[&auth, &files])
+        .token(&tenant(), None, &discovery, "system/*.rs", &destination)
+        .await;
+    assert_eq!(token.as_deref(), Ok("tok"));
+    assert_eq!(files_token_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_metadata_redirect_to_a_destination_only_origin_is_not_followed() {
+    use axum::http::{StatusCode, header};
+
+    let (files, files_metadata_hits, files_token_hits) = spawn_idp(None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth = format!("http://{}", listener.local_addr().unwrap());
+    let location = format!("{files}/.well-known/smart-configuration");
+    let app = Router::new().route(
+        "/metadata",
+        get(move || {
+            let location = location.clone();
+            async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let entry = format!("{auth}=>{files}");
+    let discovery = vec![format!("{auth}/metadata")];
+    let err = provider(&[&entry], &[&auth, &files])
+        .token(
+            &tenant(),
+            None,
+            &discovery,
+            "system/*.rs",
+            &format!("{files}/bulk/manifest.json"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, FileTokenError::Unavailable(reason)
+            if reason.contains("was redirected") && reason.contains("only as a destination")),
+        "{err:?}"
+    );
+    assert_eq!(files_metadata_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(files_token_hits.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_metadata_document_cannot_redirect_a_token_to_its_own_host() {
     // The attack: metadata on the submitter's host names a token endpoint
@@ -386,6 +600,7 @@ async fn a_metadata_document_cannot_redirect_a_token_to_its_own_host() {
     let err = provider(&[], &[&attacker, &real_idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{attacker}/bulk/manifest.json"),
@@ -419,12 +634,13 @@ async fn a_provider_not_mapped_to_the_tenant_is_refused_before_discovery() {
                 "ES384",
                 TrustedProviders::default().allowing_private_networks(true),
                 ProviderTenants::parse([format!("{idp}=other")]).unwrap(),
+                ProviderClients::default(),
             )
             .unwrap()
         }),
     ] {
         let err = provider
-            .token(&tenant(), &discovery, "system/*.rs", &destination)
+            .token(&tenant(), None, &discovery, "system/*.rs", &destination)
             .await
             .unwrap_err();
         assert_eq!(
@@ -454,6 +670,7 @@ async fn an_unmapped_token_endpoint_gets_no_client_assertion() {
     let err = provider(&[], &[&front])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{real_idp}/bulk/manifest.json"),
@@ -480,6 +697,7 @@ async fn a_token_is_cached_per_tenant() {
         "ES384",
         TrustedProviders::default().allowing_private_networks(true),
         ProviderTenants::parse([format!("{idp}=t|u")]).unwrap(),
+        ProviderClients::default(),
     )
     .unwrap();
     let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
@@ -492,6 +710,7 @@ async fn a_token_is_cached_per_tenant() {
             provider
                 .token(
                     &TenantId::new(tenant),
+                    None,
                     &discovery,
                     "system/*.rs",
                     &destination,
@@ -543,7 +762,7 @@ async fn a_huge_expires_in_is_bounded_not_a_panic() {
     let destination = format!("{base}/file.ndjson");
     assert_eq!(
         provider
-            .token(&tenant(), &discovery, "system/*.rs", &destination)
+            .token(&tenant(), None, &discovery, "system/*.rs", &destination)
             .await
             .ok()
             .as_deref(),
@@ -552,7 +771,7 @@ async fn a_huge_expires_in_is_bounded_not_a_panic() {
     // And it is cached like any other token.
     assert_eq!(
         provider
-            .token(&tenant(), &discovery, "system/*.rs", &destination)
+            .token(&tenant(), None, &discovery, "system/*.rs", &destination)
             .await
             .ok()
             .as_deref(),
@@ -579,6 +798,7 @@ async fn a_provider_that_never_answers_is_given_up_on() {
         "ES384",
         TrustedProviders::default().allowing_private_networks(true),
         mapped(&[&base]),
+        ProviderClients::default(),
         ClientTimeouts {
             connect: Duration::from_secs(1),
             read: Duration::from_secs(1),
@@ -592,6 +812,7 @@ async fn a_provider_that_never_answers_is_given_up_on() {
         Duration::from_secs(10),
         provider.token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{base}/file.ndjson"),
@@ -677,6 +898,7 @@ async fn a_configured_list_confines_the_oauth_clients_redirects() {
     let err = provider
         .token(
             &tenant(),
+            None,
             &[format!("{listed}/redirecting-metadata")],
             "system/*.rs",
             &destination,
@@ -688,6 +910,7 @@ async fn a_configured_list_confines_the_oauth_clients_redirects() {
     let err = provider
         .token(
             &tenant(),
+            None,
             &[format!("{listed}/.well-known/smart-configuration")],
             "system/*.rs",
             &destination,

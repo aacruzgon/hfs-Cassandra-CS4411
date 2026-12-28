@@ -25,8 +25,10 @@
 //!    defeating DNS rebinding), then fetch concurrently under the per-run cap,
 //!    timeout, size cap, and optional per-host bearer auth.
 //! 3. Cache results (success and miss), follow chained references up to
-//!    `max_depth`, and parse the collected JSON into [`FhirResource`]s of the
-//!    bundle's version (skipping anything that fails to parse — non-fatal).
+//!    `max_depth`, and parse the collected JSON into [`ExternalResource`]s of the
+//!    bundle's version (skipping anything that fails to parse — non-fatal), each
+//!    keyed by the URL it was fetched from: `resolve()` matches an absolute
+//!    reference to a fetched resource by that URL only (#3214).
 
 use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroUsize;
@@ -39,14 +41,15 @@ use serde_json::Value;
 use tokio::net::lookup_host;
 use url::{Host, Url};
 
-use helios_fhir::{FhirResource, FhirVersion};
+use helios_fhir::FhirVersion;
 
 use crate::reference_collector::{
     collect_reference_strings, collect_references_from_json, collect_resource_keys,
-    resolves_in_bundle,
+    resolves_in_bundle, unversioned,
 };
 use crate::remote_resolver::{RemoteResolveConfig, is_blocked_address};
-use crate::{SofBundle, parse_json_to_fhir_resource_pub};
+use crate::response_body::{ReadError, read_limited};
+use crate::{ExternalResource, SofBundle, parse_json_to_fhir_resource_pub};
 
 /// A reusable remote-resolution engine for one run (a Bundle or an NDJSON stream).
 ///
@@ -75,18 +78,19 @@ impl RemoteResolver {
 
     /// Resolves `seed_refs` — and, within `max_depth`, references discovered inside
     /// fetched resources — returning the parsed external resources to fold into a
-    /// resolution pool. References already resolvable in `local_keys` are skipped.
+    /// resolution pool, each with the URL it was fetched from as its full URL.
+    /// References already resolvable in `local_keys` are skipped.
     pub async fn resolve(
         &self,
         seed_refs: Vec<String>,
         local_keys: &BTreeSet<String>,
         version: FhirVersion,
-    ) -> Vec<FhirResource> {
+    ) -> Vec<ExternalResource> {
         if !self.config.is_active() {
             return Vec::new();
         }
 
-        let mut resolved_json: Vec<Value> = Vec::new();
+        let mut resolved_json: Vec<(String, Value)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut frontier: Vec<String> = seed_refs
             .into_iter()
@@ -100,13 +104,13 @@ impl RemoteResolver {
             depth += 1;
 
             // Partition this round into cache hits and misses.
-            let mut round_json: Vec<Value> = Vec::new();
+            let mut round_json: Vec<(String, Value)> = Vec::new();
             let mut misses: Vec<String> = Vec::new();
             {
                 let mut cache = self.cache.lock().unwrap();
                 for reference in frontier.drain(..) {
                     match cache.get(&reference) {
-                        Some(Some(json)) => round_json.push(json.clone()),
+                        Some(Some(json)) => round_json.push((reference, json.clone())),
                         Some(None) => {} // known miss — skip
                         None => misses.push(reference),
                     }
@@ -119,7 +123,7 @@ impl RemoteResolver {
                 let mut cache = self.cache.lock().unwrap();
                 for (reference, result) in fetched {
                     if let Some(json) = &result {
-                        round_json.push(json.clone());
+                        round_json.push((reference.clone(), json.clone()));
                     }
                     cache.put(reference, result);
                 }
@@ -127,7 +131,7 @@ impl RemoteResolver {
 
             // Queue chained references discovered in fetched resources.
             if depth < self.config.max_depth {
-                for json in &round_json {
+                for (_, json) in &round_json {
                     for reference in collect_references_from_json(json) {
                         if self.config.fetch_decision(&reference).is_allowed()
                             && !resolves_in_bundle(&reference, local_keys)
@@ -144,15 +148,18 @@ impl RemoteResolver {
 
         resolved_json
             .into_iter()
-            .filter_map(
-                |json| match parse_json_to_fhir_resource_pub(json, version) {
-                    Ok(resource) => Some(resource),
+            .filter_map(|(reference, json)| {
+                match parse_json_to_fhir_resource_pub(json, version) {
+                    Ok(resource) => Some(ExternalResource {
+                        resource,
+                        full_url: Some(unversioned(&reference).to_string()),
+                    }),
                     Err(err) => {
                         tracing::warn!(error = %err, "remote resolve: skipping unparseable resource");
                         None
                     }
-                },
-            )
+                }
+            })
             .collect()
     }
 
@@ -221,7 +228,7 @@ impl RemoteResolver {
 pub async fn prefetch_external_resources(
     bundle: &SofBundle,
     config: &RemoteResolveConfig,
-) -> Vec<FhirResource> {
+) -> Vec<ExternalResource> {
     if !config.is_active() {
         return Vec::new();
     }
@@ -315,7 +322,9 @@ fn host_is_allowed(reference: &str, allowed_hosts: &HashSet<String>) -> bool {
         .unwrap_or(false)
 }
 
-/// Fetches a single reference, enforcing auth, status, and size limits.
+/// Fetches a single reference, enforcing auth, status, and size limits. A body
+/// larger than `max_response_bytes` is not read past that size, with or
+/// without a `Content-Length`.
 async fn fetch_one(
     client: &reqwest::Client,
     reference: &str,
@@ -344,26 +353,77 @@ async fn fetch_one(
         return None;
     }
 
-    if response
-        .content_length()
-        .is_some_and(|len| len as usize > config.max_response_bytes)
-    {
-        tracing::warn!(
-            reference,
-            "remote resolve: response exceeds size cap (Content-Length)"
-        );
-        return None;
-    }
-
-    let bytes = response.bytes().await.ok()?;
-    if bytes.len() > config.max_response_bytes {
-        tracing::warn!(
-            reference,
-            len = bytes.len(),
-            "remote resolve: response exceeds size cap"
-        );
-        return None;
-    }
+    let limit = config.max_response_bytes as u64;
+    let bytes = match read_limited(response, limit).await {
+        Ok(bytes) => bytes,
+        Err(ReadError::TooLarge { limit }) => {
+            tracing::warn!(
+                reference,
+                limit,
+                "remote resolve: response exceeds size cap (SOF_RESOLVE_MAX_RESPONSE_BYTES)"
+            );
+            return None;
+        }
+        Err(ReadError::Transfer(err)) => {
+            tracing::debug!(reference, error = %err, "remote resolve: reading the response failed");
+            return None;
+        }
+    };
 
     serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::response_body::test_support::{chunked_body_server, padded};
+
+    fn config(max_response_bytes: usize) -> RemoteResolveConfig {
+        RemoteResolveConfig {
+            enabled: true,
+            max_response_bytes,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_declared_above_the_cap_is_not_resolved() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const CAP: usize = 4096;
+        let patient = serde_json::json!({"resourceType": "Patient", "id": "p1"});
+        let client = reqwest::Client::new();
+        for (length, accepted) in [(CAP, true), (CAP + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&patient, length), "application/fhir+json"),
+                )
+                .mount(&server)
+                .await;
+            let reference = format!("{}/Patient/p1", server.uri());
+
+            let fetched = fetch_one(&client, &reference, &config(CAP)).await;
+
+            if accepted {
+                assert_eq!(fetched, Some(patient.clone()));
+            } else {
+                assert_eq!(fetched, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_is_dropped_once_it_passes_the_cap() {
+        const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let reference = format!("{uri}/Patient/p1");
+
+        let fetched = fetch_one(&reqwest::Client::new(), &reference, &config(64 * 1024)).await;
+
+        assert_eq!(fetched, None);
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
 }

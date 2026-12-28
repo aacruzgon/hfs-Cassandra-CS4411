@@ -3,8 +3,39 @@
 //! `helios-audit` does not depend on `helios-auth`, so the mapping from a
 //! [`Principal`] to the recorded agent lives here.
 
-use helios_audit::{AuditAgent, AuditEventBuilder};
-use helios_auth::Principal;
+use std::cell::Cell;
+
+use helios_audit::{AuditAction, AuditAgent, AuditEventBuilder, AuditSink};
+use helios_auth::{AuthError, Principal, RequestOrigin, SessionPrincipal};
+
+tokio::task_local! {
+    /// Whether the handler serving the current request recorded its own
+    /// denial `AuditEvent`.
+    static HANDLER_DENIAL_RECORDED: Cell<bool>;
+}
+
+/// Notes that the handler serving the current request recorded a denial
+/// `AuditEvent` for the refusal it is about to return, so that the
+/// authorization layer does not record the same refusal again (#3500).
+///
+/// Does nothing outside [`tracking_handler_denials`].
+pub(crate) fn note_handler_denial_recorded() {
+    let _ = HANDLER_DENIAL_RECORDED.try_with(|recorded| recorded.set(true));
+}
+
+/// Runs `serve`, and returns its output with whether
+/// [`note_handler_denial_recorded`] was called while it ran.
+pub(crate) async fn tracking_handler_denials<F>(serve: F) -> (F::Output, bool)
+where
+    F: Future,
+{
+    HANDLER_DENIAL_RECORDED
+        .scope(Cell::new(false), async move {
+            let output = serve.await;
+            (output, HANDLER_DENIAL_RECORDED.with(Cell::get))
+        })
+        .await
+}
 
 /// Claims tried, in order, for `AuditEvent.agent.who.display`. Email is left
 /// out on purpose: the display only has to let a reader recognise the user,
@@ -51,6 +82,68 @@ impl AttributeToPrincipal for AuditEventBuilder {
     }
 }
 
+/// The audit agent for the user a web-UI session belongs to: `sub` scoped by
+/// `iss`, displayed as `preferred_username`, else `name`.
+fn session_agent(user: &SessionPrincipal) -> AuditAgent {
+    AuditAgent {
+        subject: user.subject.clone(),
+        issuer: Some(user.issuer.clone()).filter(|i| !i.is_empty()),
+        reference: None,
+        display: user
+            .preferred_username
+            .clone()
+            .or_else(|| user.name.clone())
+            .filter(|d| !d.is_empty()),
+    }
+}
+
+/// Records that a request was refused because it came from another origin.
+///
+/// The event is a serious failure (`outcome` 8) described by
+/// [`AuthError::CrossOriginRefused`]. Its entity details carry the `Origin`
+/// and `Sec-Fetch-Site` the request declared, under those header names in
+/// lower case, each only when the request sent it. `user` is the owner of the
+/// session cookie the request carried, when it named a live session: the
+/// user the request tried to act as, recorded as the agent.
+pub async fn record_cross_origin_refusal(
+    sink: &dyn AuditSink,
+    source_observer: &str,
+    origin: &RequestOrigin,
+    user: Option<&SessionPrincipal>,
+) {
+    let mut builder = AuditEventBuilder::new(source_observer)
+        .action(AuditAction::Execute)
+        .outcome("8")
+        .outcome_desc(AuthError::CrossOriginRefused.to_string());
+    if let Some(value) = &origin.origin {
+        builder = builder.detail("origin", value.as_str());
+    }
+    if let Some(value) = &origin.sec_fetch_site {
+        builder = builder.detail("sec-fetch-site", value.as_str());
+    }
+    if let Some(user) = user {
+        builder = builder.agent_identity(session_agent(user));
+    }
+    sink.record(builder.build()).await;
+}
+
+/// Records, as one event, `count` requests refused for their origin that were
+/// not recorded one by one because too many arrived in a short time.
+pub async fn record_suppressed_cross_origin_refusals(
+    sink: &dyn AuditSink,
+    source_observer: &str,
+    count: u64,
+) {
+    let event = AuditEventBuilder::new(source_observer)
+        .action(AuditAction::Execute)
+        .outcome("8")
+        .outcome_desc(format!(
+            "{count} further cross-origin requests were refused and not recorded individually"
+        ))
+        .build();
+    sink.record(event).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +157,31 @@ mod tests {
             custom_claims: claims.as_object().unwrap().clone(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn session_agent_is_the_subject_scoped_by_its_issuer() {
+        let mut user = SessionPrincipal {
+            subject: "937f5c4f".into(),
+            issuer: "https://idp.example.org/realms/fhir".into(),
+            name: Some("Demo User".into()),
+            preferred_username: Some("demo".into()),
+            email: Some("d@x".into()),
+            picture: None,
+        };
+        let agent = session_agent(&user);
+        assert_eq!(agent.subject, "937f5c4f");
+        assert_eq!(
+            agent.issuer.as_deref(),
+            Some("https://idp.example.org/realms/fhir")
+        );
+        assert_eq!(agent.display.as_deref(), Some("demo"));
+        assert!(agent.reference.is_none());
+
+        user.preferred_username = None;
+        assert_eq!(session_agent(&user).display.as_deref(), Some("Demo User"));
+        user.name = None;
+        assert!(session_agent(&user).display.is_none());
     }
 
     #[test]
@@ -106,6 +224,22 @@ mod tests {
             audit_agent(&p).reference.as_deref(),
             Some("Practitioner/123")
         );
+    }
+
+    #[tokio::test]
+    async fn a_handler_denial_is_seen_by_the_scope_that_tracks_it() {
+        let ((), recorded) = tracking_handler_denials(async {}).await;
+        assert!(!recorded);
+
+        let ((), recorded) = tracking_handler_denials(async {
+            note_handler_denial_recorded();
+        })
+        .await;
+        assert!(recorded);
+
+        note_handler_denial_recorded();
+        let ((), recorded) = tracking_handler_denials(async {}).await;
+        assert!(!recorded);
     }
 
     #[test]

@@ -167,6 +167,9 @@ fn reject_unsupported_metadata_modifier(
     // answered 400 (#1236). After the empty-value check, which owns an
     // empty alternative.
     crate::search::validate_composite_values(query)?;
+    // And a uri or reference `:above` value past the limits MongoDB and
+    // Elasticsearch need, refused here as on every other backend (#4000).
+    crate::search::validate_uri_above_values(query)?;
     // And a chain nobody resolved (#1389).
     if native_reverse {
         Ok(())
@@ -1315,12 +1318,26 @@ impl SearchProvider for PostgresBackend {
                     fragment.sql
                 );
                 (sql, params)
+            } else if self.has_fast_type_counts() {
+                let sql = super::schema::fast_type_count_scalar_sql(&format!(
+                    "tenant_id = $1 AND resource_type = $2{version_clause}"
+                ));
+                (sql, params)
             } else {
                 let sql = format!(
                     "SELECT COUNT(*) FROM resources WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE{version_clause}"
                 );
                 (sql, params)
             }
+        } else if self.has_fast_type_counts() {
+            let sql = super::schema::fast_type_count_scalar_sql(&format!(
+                "tenant_id = $1 AND resource_type = $2{version_clause}"
+            ));
+            let params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = vec![
+                Box::new(tenant_id.to_string()),
+                Box::new(resource_type.to_string()),
+            ];
+            (sql, params)
         } else {
             let sql = format!(
                 "SELECT COUNT(*) FROM resources WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE{version_clause}"
@@ -1344,8 +1361,10 @@ impl SearchProvider for PostgresBackend {
             .await
             .or_query_error("Failed to count resources")?;
 
+        // `COUNT(*)` is never negative; the clamp is for the opt-in counter
+        // sum, as in the other `resource_type_counts` reads.
         let count: i64 = row.get(0);
-        Ok(count as u64)
+        Ok(count.max(0) as u64)
     }
 
     /// Returns the query-resolution cache. Guarded index writes derive their

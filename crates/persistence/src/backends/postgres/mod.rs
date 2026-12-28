@@ -74,7 +74,7 @@
 
 mod backend;
 mod bulk_export;
-mod bulk_index_rebuild;
+pub(crate) mod bulk_index_rebuild;
 mod bulk_provider;
 mod bulk_submit;
 mod bundle_lock_plan;
@@ -89,16 +89,21 @@ pub mod search;
 mod search_impl;
 mod sof_terminology;
 mod storage;
+mod subscription_authority;
 mod sync_failures;
 pub mod tls;
 mod transaction;
 mod user_settings;
 
-pub use backend::{PostgresBackend, PostgresConfig};
+pub use backend::{PostgresBackend, PostgresConfig, PostgresPatientExportIndexMode};
 /// The connection pool snapshot returned by
 /// [`PostgresBackend::pool_status`], re-exported so callers need no direct
 /// deadpool dependency.
 pub use deadpool_postgres::Status as PoolStatus;
-pub use tls::{PostgresSslMode, PostgresTlsSettings};
+pub use schema::SCHEMA_VERSION;
+pub use tls::{
+    PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
+    PostgresTlsVersion,
+};
 
 pub use transaction::PostgresTransaction;

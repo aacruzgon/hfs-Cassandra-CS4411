@@ -26,6 +26,7 @@ pub mod bundle_builder;
 pub mod bundle_parser;
 pub mod dicom;
 pub mod fhir_bundle;
+pub mod hierarchy_edges;
 pub mod hl7_v2_tables;
 pub mod icd10_cm;
 pub mod icd9_cm;
@@ -61,9 +62,46 @@ pub(crate) const NATIVE_OWNED_SYSTEMS: [(&str, &str); 11] = [
     (dicom::DICOM_URL, dicom::DICOM_ID),
 ];
 
+/// `CodeSystem.caseSensitive` of the code systems the native importers load,
+/// where their publisher or the reference terminology server states one.
+///
+/// The importers write it into the CodeSystem they create
+/// ([`bundle_builder::build_code_system_resource`]). A row an earlier release
+/// imported has no `caseSensitive`; for it this is the value read (see
+/// `backends::code_case`), so that such a database does not start treating
+/// UCUM, DICOM or the HL7 v2 tables as not case sensitive, which is how a
+/// code system that says nothing is read.
+///
+/// * UCUM: the specification's case sensitive (`c/s`) codes are the FHIR
+///   codes; `mm` and `Mm` are different units.
+/// * DICOM and the HL7 v2 tables: their published CodeSystem resources state
+///   `true`.
+/// * SNOMED CT, LOINC, ICD-10-CM, ICD-9-CM and the NUCC provider taxonomy:
+///   their CodeSystem resources (LOINC's own, and tx.fhir.org's for the
+///   others) state `false`.
+///
+/// RxNorm, NDC, MeSH and the NCI Thesaurus are not listed: no statement was
+/// found for them, and they are read as any code system that states nothing.
+pub(crate) fn known_case_sensitivity(url: &str) -> Option<bool> {
+    const V2_TABLES: &str = "http://terminology.hl7.org/CodeSystem/v2-";
+    if url == ucum::UCUM_URL || url == dicom::DICOM_URL || url.starts_with(V2_TABLES) {
+        return Some(true);
+    }
+    [
+        snomed_rf2::SNOMED_URL,
+        loinc_csv::LOINC_URL,
+        icd10_cm::ICD10CM_URL,
+        icd9_cm::ICD9CM_URL,
+        nucc::NUCC_URL,
+    ]
+    .contains(&url)
+    .then_some(false)
+}
+
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 
+pub use crate::backends::concept_closure::ClosureRebuild;
 use crate::error::HtsError;
 
 /// Restricts which translation languages multilingual importers ingest.
@@ -243,6 +281,30 @@ pub struct ImportStats {
     /// again is refused the same way.
     #[serde(skip_serializing_if = "is_zero", default)]
     pub conflicts: u32,
+    /// The resources counted in `conflicts`. A chunked import lists a
+    /// resource once per chunk that was refused.
+    #[serde(skip)]
+    pub refused: Vec<RefusedResource>,
+    /// Entries of `errors` that describe a server fault, as the position in
+    /// `errors` and the text a response carries in its place. `errors` keeps
+    /// the full text, which can hold database driver text, for the CLI and
+    /// the log. A response is built from [`Self::client_errors`] (#3646).
+    #[serde(skip)]
+    pub withheld: Vec<(usize, String)>,
+}
+
+/// A resource an import left out because a REST resource holds its canonical
+/// or id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedResource {
+    /// `CodeSystem`, `ValueSet` or `ConceptMap`.
+    pub resource_type: String,
+    /// The id the resource carries in its source file.
+    pub id: String,
+    /// Canonical URL.
+    pub url: String,
+    /// Business version, if the source states one.
+    pub version: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -264,16 +326,77 @@ impl ImportStats {
         self.value_sets = self.value_sets.saturating_add(other.value_sets);
         self.concept_maps = self.concept_maps.saturating_add(other.concept_maps);
         self.concepts = self.concepts.saturating_add(other.concepts);
-        self.errors.extend(other.errors);
+        self.extend_errors(other.errors, other.withheld);
         self.conflicts = self.conflicts.saturating_add(other.conflicts);
+        self.refused.extend(other.refused);
     }
 
-    /// Count a refusal by `check_import_owner` as a conflict. Only these are
-    /// counted; a refusal by the authority check inside the writers is listed
-    /// in `errors` only.
-    pub(crate) fn count_owner_refusal(&mut self, error: &crate::error::HtsError) {
+    /// Append `errors`, keeping `withheld` pointed at the entries it describes.
+    fn extend_errors(&mut self, errors: Vec<String>, withheld: Vec<(usize, String)>) {
+        let offset = self.errors.len();
+        self.withheld.extend(
+            withheld
+                .into_iter()
+                .map(|(index, text)| (offset + index, text)),
+        );
+        self.errors.extend(errors);
+    }
+
+    /// List in `errors` that the write of one resource failed.
+    ///
+    /// `errors` gets the full text of `error`. When `error` is a server fault
+    /// it is also logged, and [`Self::client_errors`] answers
+    /// [`SERVER_FAULT_MESSAGE`](crate::error::SERVER_FAULT_MESSAGE) for the
+    /// entry instead.
+    pub(crate) fn record_failure(&mut self, resource_type: &str, url: &str, error: &HtsError) {
+        if error.is_server_fault() {
+            let span = tracing::error_span!("import_resource", resource_type, url);
+            span.in_scope(|| error.log_server_fault());
+            self.withheld.push((
+                self.errors.len(),
+                format!(
+                    "{resource_type} '{url}' import failed: {}",
+                    crate::error::SERVER_FAULT_MESSAGE
+                ),
+            ));
+        }
+        self.errors
+            .push(format!("{resource_type} '{url}' import failed: {error}"));
+    }
+
+    /// `errors` as a response may carry it: an entry for a server fault names
+    /// the resource and carries
+    /// [`SERVER_FAULT_MESSAGE`](crate::error::SERVER_FAULT_MESSAGE) in place
+    /// of the fault's own message. The other entries are unchanged.
+    pub fn client_errors(&self) -> Vec<String> {
+        let mut errors = self.errors.clone();
+        for (index, text) in &self.withheld {
+            if let Some(entry) = errors.get_mut(*index) {
+                entry.clone_from(text);
+            }
+        }
+        errors
+    }
+
+    /// Count a refusal by `check_import_owner` as a conflict and remember
+    /// which resource it was. Only these are counted; a refusal by the
+    /// authority check inside the writers is listed in `errors` only.
+    pub(crate) fn count_owner_refusal(
+        &mut self,
+        error: &crate::error::HtsError,
+        resource_type: &str,
+        id: &str,
+        url: &str,
+        version: Option<&str>,
+    ) {
         if matches!(error, crate::error::HtsError::Conflict(_)) {
             self.conflicts = self.conflicts.saturating_add(1);
+            self.refused.push(RefusedResource {
+                resource_type: resource_type.to_owned(),
+                id: id.to_owned(),
+                url: url.to_owned(),
+                version: version.map(str::to_owned),
+            });
         }
     }
 
@@ -282,8 +405,9 @@ impl ImportStats {
     /// For importers that write a terminology in several chunks and tally the
     /// resource counts themselves.
     pub fn take_errors(&mut self, chunk: ImportStats) {
-        self.errors.extend(chunk.errors);
+        self.extend_errors(chunk.errors, chunk.withheld);
         self.conflicts = self.conflicts.saturating_add(chunk.conflicts);
+        self.refused.extend(chunk.refused);
     }
 }
 
@@ -365,11 +489,11 @@ pub trait BundleImportBackend: Send + Sync {
 
     /// [`Self::import_bundle`] (or [`Self::import_bundle_deferred`] with
     /// `defer_closure`) for a bundle a native importer built from a
-    /// publisher's own distribution. Its CodeSystems are ranked
-    /// [`bundle_parser::AUTHORITY_OWNER`], as
+    /// publisher's own distribution. Its CodeSystems, ValueSets and
+    /// ConceptMaps are ranked [`bundle_parser::AUTHORITY_OWNER`], as
     /// `bundle_builder::build_parsed_code_system` ranks SNOMED CT and LOINC,
-    /// so an unattributed import of the same `(url, version)` cannot replace
-    /// them. A parsed bundle has no package canonical, which would rank them
+    /// so an unattributed import of the same canonical cannot replace them.
+    /// A parsed bundle has no package canonical, which would rank them
     /// [`bundle_parser::AUTHORITY_UNKNOWN`], the rank of any other bundle.
     async fn import_native_bundle(
         &self,
@@ -380,6 +504,12 @@ pub trait BundleImportBackend: Send + Sync {
         let mut parsed = bundle_parser::parse_bundle(data)?;
         for cs in &mut parsed.code_systems {
             cs.authority_rank = bundle_parser::AUTHORITY_OWNER;
+        }
+        for vs in &mut parsed.value_sets {
+            vs.authority_rank = bundle_parser::AUTHORITY_OWNER;
+        }
+        for cm in &mut parsed.concept_maps {
+            cm.authority_rank = bundle_parser::AUTHORITY_OWNER;
         }
         parsed.defer_closure = defer_closure;
         self.import_parsed(ctx, parsed).await
@@ -402,8 +532,25 @@ pub trait BundleImportBackend: Send + Sync {
         Ok(true)
     }
 
+    /// Like [`Self::code_system_has_concepts`], but for the one stored
+    /// version `version` of `url`.
+    ///
+    /// Importers that store several versions under one canonical URL (the
+    /// SNOMED CT editions, see [`crate::snomed_edition`]) use this, so a load
+    /// of a new version is recognised as fresh even when other versions of the
+    /// URL are populated. The default falls back to the URL-wide check, which
+    /// is correct but takes the slow path more often.
+    async fn code_system_version_has_concepts(
+        &self,
+        ctx: &TenantContext,
+        url: &str,
+        _version: &str,
+    ) -> Result<bool, HtsError> {
+        self.code_system_has_concepts(ctx, url).await
+    }
+
     /// Build `concept_closure` for every system that has hierarchy edges but no
-    /// closure rows or a stale one, and return the number of systems rebuilt.
+    /// closure rows or a stale one, and return what came of it.
     ///
     /// A deferred batch ([`Self::import_bundle_deferred`], or a parsed bundle
     /// with [`bundle_parser::ParsedBundle::defer_closure`]) keeps the closure
@@ -421,10 +568,34 @@ pub trait BundleImportBackend: Send + Sync {
     /// and only touches systems whose closure is missing or stale, so a call
     /// on an up-to-date database costs one query.
     ///
-    /// The default returns `Ok(0)`: a backend with no closure table has nothing
+    /// A system refused for the size of its closure does not stop the others.
+    /// Its content is stored, but requests that need its closure are refused
+    /// with [`HtsError::TooCostly`] until it is built or the system is
+    /// replaced. The result tells the systems refused in this call from those
+    /// refused before and not written since.
+    ///
+    /// The default does nothing: a backend with no closure table has nothing
     /// to rebuild.
+    async fn rebuild_closures(&self) -> Result<ClosureRebuild, HtsError> {
+        Ok(ClosureRebuild::default())
+    }
+
+    /// [`Self::rebuild_closures`], returning the number of systems rebuilt.
+    ///
+    /// # Errors
+    ///
+    /// [`HtsError::TooCostly`], after every other system is done, when one was
+    /// refused in this call for the size of its closure.
     async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
-        Ok(0)
+        self.rebuild_closures().await?.into_result()
+    }
+
+    /// Most `concept_closure` rows one code system may take. A write that
+    /// needs more, through import or REST, is refused with
+    /// [`HtsError::TooCostly`]; a REST write has a lower limit of its own on
+    /// top. The default is no limit, for a backend with no closure table.
+    fn max_closure_rows(&self) -> usize {
+        usize::MAX
     }
 
     /// Remove all HTS normalized rows for the resource identified by `resource_url`.
@@ -448,7 +619,113 @@ pub trait BundleImportBackend: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::LanguageFilter;
+    use super::{ImportStats, LanguageFilter};
+    use crate::error::HtsError;
+
+    #[test]
+    fn owner_refusals_are_listed_and_carried_by_merge_and_take_errors() {
+        let mut chunk = ImportStats::default();
+        chunk.count_owner_refusal(
+            &HtsError::Conflict("held".into()),
+            "ValueSet",
+            "vs",
+            "http://example.org/vs",
+            Some("1"),
+        );
+        chunk.count_owner_refusal(
+            &HtsError::StorageError("unrelated".into()),
+            "ValueSet",
+            "other",
+            "http://example.org/other",
+            None,
+        );
+        assert_eq!(chunk.conflicts, 1);
+        assert_eq!(chunk.refused.len(), 1);
+        assert_eq!(chunk.refused[0].resource_type, "ValueSet");
+        assert_eq!(chunk.refused[0].id, "vs");
+        assert_eq!(chunk.refused[0].url, "http://example.org/vs");
+        assert_eq!(chunk.refused[0].version.as_deref(), Some("1"));
+
+        let mut taken = ImportStats::default();
+        taken.take_errors(chunk.clone());
+        assert_eq!((taken.conflicts, taken.refused.len()), (1, 1));
+
+        let mut merged = ImportStats::default();
+        merged.merge(chunk);
+        merged.merge(taken);
+        assert_eq!((merged.conflicts, merged.refused.len()), (2, 2));
+    }
+
+    #[test]
+    fn client_errors_withhold_server_faults_and_keep_the_other_entries() {
+        use crate::error::SERVER_FAULT_MESSAGE;
+
+        let mut first = ImportStats::default();
+        first.errors.push("ValueSet missing url".into());
+        first.record_failure(
+            "CodeSystem",
+            "http://example.org/cs",
+            &HtsError::StorageError("no such table: concepts".into()),
+        );
+        first.record_failure(
+            "ValueSet",
+            "http://example.org/vs",
+            &HtsError::Conflict("held by a REST resource".into()),
+        );
+
+        let mut second = ImportStats::default();
+        second.record_failure(
+            "ConceptMap",
+            "http://example.org/cm",
+            &HtsError::Internal("JSON serialization failed".into()),
+        );
+
+        let full = [
+            "ValueSet missing url",
+            "CodeSystem 'http://example.org/cs' import failed: Storage error: no such table: concepts",
+            "ValueSet 'http://example.org/vs' import failed: Resource conflict: held by a REST resource",
+            "ConceptMap 'http://example.org/cm' import failed: Internal error: JSON serialization failed",
+        ];
+        let client = [
+            full[0].to_string(),
+            format!("CodeSystem 'http://example.org/cs' import failed: {SERVER_FAULT_MESSAGE}"),
+            full[2].to_string(),
+            format!("ConceptMap 'http://example.org/cm' import failed: {SERVER_FAULT_MESSAGE}"),
+        ];
+
+        let mut merged = first.clone();
+        merged.merge(second.clone());
+        assert_eq!(merged.errors, full);
+        assert_eq!(merged.client_errors(), client);
+
+        let mut taken = first;
+        taken.take_errors(second);
+        assert_eq!(taken.errors, full);
+        assert_eq!(taken.client_errors(), client);
+    }
+
+    #[test]
+    fn crud_resource_with_a_key_that_is_not_an_element_name_is_refused() {
+        let resource = serde_json::json!({
+            "resourceType": "ValueSet",
+            "id": "vs",
+            "url": "http://example.org/vs",
+            "compose": {"include": [{"system": "http://example.org/cs", "not a name": 1}]}
+        });
+        match super::parse_crud_resource("ValueSet", &resource) {
+            Err(crate::error::HtsError::InvalidRequest(message)) => {
+                assert!(message.contains("not a name"), "{message}");
+            }
+            other => panic!("expected InvalidRequest, got ok={}", other.is_ok()),
+        }
+
+        let mut valid = resource.clone();
+        valid["compose"]["include"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("not a name");
+        assert!(super::parse_crud_resource("ValueSet", &valid).is_ok());
+    }
 
     #[test]
     fn empty_spec_allows_everything() {

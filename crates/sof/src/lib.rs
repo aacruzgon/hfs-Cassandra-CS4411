@@ -201,6 +201,8 @@ mod parquet_zip;
 pub mod reference_collector;
 pub mod remote_fetch;
 pub mod remote_resolver;
+mod response_body;
+pub mod run_limits;
 pub mod sqlquery;
 pub mod traits;
 
@@ -218,6 +220,10 @@ pub use remote_fetch::{RemoteResolver, prefetch_external_resources};
 pub use remote_resolver::{
     AllowedBaseUrl, DenyReason, FetchDecision, RemoteResolveConfig, is_blocked_address,
     is_disallowed_ip, parse_allowed_base_urls,
+};
+pub use run_limits::{
+    MAX_REPEAT_NODES_PER_RUN, MAX_ROW_COMBINATIONS_PER_RESOURCE, RunLimits, run_blocking,
+    with_run_limits,
 };
 pub use sqlquery::{
     BINDABLE_PARAMETER_TYPES, BoundParam, ColumnFhirType, DependsOnView, InMemorySqlEngine,
@@ -660,6 +666,11 @@ pub enum SofError {
     /// `invalid`), not a silent empty-result.
     #[error("Referenced resource not found: {0}")]
     ReferencedResourceNotFound(String),
+
+    /// The run was cancelled through its [`RunLimits`] before it finished,
+    /// because the caller that was waiting for it went away.
+    #[error("View execution was cancelled")]
+    Cancelled,
 }
 
 /// Supported output content types for ViewDefinition transformations.
@@ -1773,6 +1784,8 @@ pub struct PreparedViewDefinition {
     column_names: Vec<String>,
     /// Terminology session shared by every chunk this prepared view processes (#1802).
     terminology_session: std::sync::Arc<TerminologySession>,
+    /// The server's own base URL; see [`Self::with_local_base_url`].
+    local_base_url: Option<std::sync::Arc<str>>,
 }
 
 impl PreparedViewDefinition {
@@ -1858,7 +1871,19 @@ impl PreparedViewDefinition {
             variables,
             column_names,
             terminology_session: std::sync::Arc::new(TerminologySession::default()),
+            local_base_url: None,
         })
+    }
+
+    /// Sets the base URL of the server the processed resources are stored on,
+    /// such as `https://example.org/fhir`.
+    ///
+    /// `resolve()` then reads an absolute reference `<base>/Type/id` as the
+    /// relative `Type/id`. Without it, an absolute reference resolves only to a
+    /// resource fetched from that exact URL (#3214).
+    pub fn with_local_base_url(mut self, base_url: impl Into<std::sync::Arc<str>>) -> Self {
+        self.local_base_url = Some(base_url.into());
+        self
     }
 
     /// Get the column names that will be produced by this ViewDefinition.
@@ -1876,17 +1901,17 @@ impl PreparedViewDefinition {
     /// Returns a `ChunkedResult` containing the rows generated from the chunk.
     /// Uses parallel processing via rayon for improved throughput.
     pub fn process_chunk(&self, chunk: ResourceChunk) -> Result<ChunkedResult, SofError> {
-        self.process_chunk_with_external(chunk, Vec::new())
+        self.process_chunk_with_external(chunk, Vec::<ExternalResource>::new())
     }
 
     /// Like [`Self::process_chunk`], but folds `external` resources into this
     /// chunk's resolution pool. Used by the streaming remote-`resolve()` driver
     /// ([`process_ndjson_chunked_remote`]) to inject resources prefetched from
     /// trusted servers for references found in the chunk.
-    pub fn process_chunk_with_external(
+    pub fn process_chunk_with_external<E: Into<ExternalResource>>(
         &self,
         chunk: ResourceChunk,
-        external: Vec<helios_fhir::FhirResource>,
+        external: Vec<E>,
     ) -> Result<ChunkedResult, SofError> {
         // Build the resolution pool for `resolve()` from the resources in this chunk
         // plus any remotely-prefetched `external` resources.
@@ -1898,14 +1923,15 @@ impl PreparedViewDefinition {
         // `external` resources prefetched per chunk with a cross-chunk cache. The
         // non-streaming Bundle path resolves across the entire bundle.
         let version = self.view_definition.version();
-        let mut pool: Vec<helios_fhir::FhirResource> = chunk
+        let pool: Vec<helios_fhir::FhirResource> = chunk
             .resources
             .iter()
             .filter_map(|json| parse_json_to_fhir_resource(json.clone(), version).ok())
             .collect();
-        pool.extend(external);
-        let resolution_scope: std::sync::Arc<Vec<helios_fhir::FhirResource>> =
-            std::sync::Arc::new(pool);
+        let mut resolution_scope = ResolutionScope::new(pool, Vec::new(), external);
+        resolution_scope.local_base_url = self.local_base_url.clone();
+
+        let limits = run_limits::current();
 
         // Process resources in parallel using rayon
         let results: Result<Vec<Vec<ProcessedRow>>, SofError> = chunk
@@ -1922,7 +1948,10 @@ impl PreparedViewDefinition {
                     None
                 } else {
                     // Process single resource based on version
-                    Some(self.process_single_resource(resource_json, &resolution_scope))
+                    Some(run_limits::scope(limits.clone(), || {
+                        run_limits::check_cancelled()?;
+                        self.process_single_resource(resource_json, &resolution_scope)
+                    }))
                 }
             })
             .collect();
@@ -1943,7 +1972,7 @@ impl PreparedViewDefinition {
     fn process_single_resource(
         &self,
         resource_json: &serde_json::Value,
-        resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+        resolution_scope: &ResolutionScope,
     ) -> Result<Vec<ProcessedRow>, SofError> {
         match &self.view_definition {
             #[cfg(feature = "R4")]
@@ -1969,7 +1998,7 @@ impl PreparedViewDefinition {
         &self,
         view_definition: &VD,
         resource_json: &serde_json::Value,
-        resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+        resolution_scope: &ResolutionScope,
     ) -> Result<Vec<ProcessedRow>, SofError>
     where
         VD: ViewDefinitionTrait,
@@ -1982,7 +2011,7 @@ impl PreparedViewDefinition {
         // ViewDefinition paths are user-authored: report a typo'd leading identifier.
         context.set_unresolved_identifier_policy(UnresolvedIdentifierPolicy::Error);
         // Expose the chunk-wide pool so `resolve()` can reach sibling resources.
-        context.set_resolution_scope(std::sync::Arc::clone(resolution_scope));
+        resolution_scope.install(&mut context);
         context.set_terminology_session(std::sync::Arc::clone(&self.terminology_session));
 
         // Add variables to the context
@@ -2597,7 +2626,7 @@ fn run_view_definition_inner(
     bundle: SofBundle,
     content_type: ContentType,
     options: RunOptions,
-    external: Vec<helios_fhir::FhirResource>,
+    external: Vec<ExternalResource>,
 ) -> Result<Vec<u8>, SofError> {
     // Declared column types fix the Parquet / Arrow schema, as on the REST path.
     let declared = view_definition.try_declared_columns()?;
@@ -2625,16 +2654,16 @@ pub fn process_view_definition(
     view_definition: SofViewDefinition,
     bundle: SofBundle,
 ) -> Result<ProcessedResult, SofError> {
-    process_view_definition_with_external(view_definition, bundle, Vec::new())
+    process_view_definition_with_external(view_definition, bundle, Vec::<ExternalResource>::new())
 }
 
 /// Like [`process_view_definition`], but folds `external` resources (fetched by the
 /// remote `resolve()` prefetch) into the resolution pool. `external` must already
 /// be parsed in the bundle's FHIR version.
-pub fn process_view_definition_with_external(
+pub fn process_view_definition_with_external<E: Into<ExternalResource>>(
     view_definition: SofViewDefinition,
     bundle: SofBundle,
-    external: Vec<helios_fhir::FhirResource>,
+    external: Vec<E>,
 ) -> Result<ProcessedResult, SofError> {
     // Ensure both resources use the same FHIR version
     if view_definition.version() != bundle.version() {
@@ -2642,6 +2671,7 @@ pub fn process_view_definition_with_external(
             "ViewDefinition and Bundle must use the same FHIR version".to_string(),
         ));
     }
+    let external: Vec<ExternalResource> = external.into_iter().map(Into::into).collect();
 
     match (view_definition, bundle) {
         #[cfg(feature = "R4")]
@@ -2708,7 +2738,7 @@ fn extract_view_definition_constants<VD: ViewDefinitionTrait>(
 pub(crate) fn process_view_definition_generic<VD, B>(
     view_definition: VD,
     bundle: B,
-    external: Vec<helios_fhir::FhirResource>,
+    external: Vec<ExternalResource>,
 ) -> Result<ProcessedResult, SofError>
 where
     VD: ViewDefinitionTrait + Serialize,
@@ -2862,6 +2892,10 @@ fn validate_view_definition<VD: ViewDefinitionTrait + Serialize>(
             let messages: Vec<String> = error_diagnostics.iter().map(at_pointer).collect();
             Err(SofError::InvalidViewDefinition(messages.join("; ")))
         };
+    }
+
+    if let Some(selects) = json.get("select").and_then(serde_json::Value::as_array) {
+        check_crossed_iterations(selects)?;
     }
 
     // Checks that depend on the relationship between selects — how a
@@ -3031,7 +3065,8 @@ fn get_column_names<S: ViewDefinitionSelectTrait>(select: &S) -> Result<Vec<Stri
 /// `contained` children of the resource under evaluation).
 ///
 /// The returned pool is installed on each evaluation context via
-/// [`EvaluationContext::set_resolution_scope`].
+/// [`ResolutionScope::install`]. Each entry's `fullUrl` goes with it, so an
+/// absolute reference equal to that `fullUrl` resolves to the entry (#3214).
 ///
 /// `external` holds resources fetched from trusted remote servers (the remote
 /// `resolve()` prefetch, [`remote_fetch::prefetch_external_resources`]); they are
@@ -3039,15 +3074,72 @@ fn get_column_names<S: ViewDefinitionSelectTrait>(select: &S) -> Result<Vec<Stri
 /// wins over a remotely-fetched copy of the same `Type/id`.
 fn build_resolution_scope<B: BundleTrait>(
     bundle: &B,
-    external: Vec<helios_fhir::FhirResource>,
-) -> std::sync::Arc<Vec<helios_fhir::FhirResource>> {
-    let mut resources: Vec<helios_fhir::FhirResource> = bundle
+    external: Vec<ExternalResource>,
+) -> ResolutionScope {
+    let resources: Vec<helios_fhir::FhirResource> = bundle
         .entries()
         .into_iter()
         .map(|resource| resource.to_fhir_resource())
         .collect();
-    resources.extend(external);
-    std::sync::Arc::new(resources)
+    ResolutionScope::new(resources, bundle.entry_full_urls(), external)
+}
+
+/// A resource added to the `resolve()` pool of a run from outside its input,
+/// such as one read from storage or fetched from a trusted server.
+pub struct ExternalResource {
+    /// The resource, parsed in the run's FHIR version.
+    pub resource: helios_fhir::FhirResource,
+    /// The absolute URL the resource was fetched from. An absolute reference
+    /// reaches the resource only through this URL (#3214). `None` for a
+    /// resource that only a relative `Type/id` reaches.
+    pub full_url: Option<String>,
+}
+
+impl From<helios_fhir::FhirResource> for ExternalResource {
+    fn from(resource: helios_fhir::FhirResource) -> Self {
+        Self {
+            resource,
+            full_url: None,
+        }
+    }
+}
+
+/// The pool `resolve()` searches during a run: its resources, the absolute
+/// URL each is known by (index-aligned), and the server's own base URL.
+struct ResolutionScope {
+    resources: std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+    full_urls: std::sync::Arc<Vec<Option<String>>>,
+    local_base_url: Option<std::sync::Arc<str>>,
+}
+
+impl ResolutionScope {
+    /// `resources` with their `full_urls` (index-aligned, possibly shorter),
+    /// followed by `external`.
+    fn new<E: Into<ExternalResource>>(
+        mut resources: Vec<helios_fhir::FhirResource>,
+        mut full_urls: Vec<Option<String>>,
+        external: Vec<E>,
+    ) -> Self {
+        full_urls.resize(resources.len(), None);
+        for external in external.into_iter().map(Into::into) {
+            resources.push(external.resource);
+            full_urls.push(external.full_url);
+        }
+        Self {
+            resources: std::sync::Arc::new(resources),
+            full_urls: std::sync::Arc::new(full_urls),
+            local_base_url: None,
+        }
+    }
+
+    /// Makes this pool the one `resolve()` searches in `context`.
+    fn install(&self, context: &mut EvaluationContext) {
+        context.set_resolution_scope(std::sync::Arc::clone(&self.resources));
+        context.set_resolution_full_urls(std::sync::Arc::clone(&self.full_urls));
+        if let Some(base_url) = &self.local_base_url {
+            context.set_local_base_url(std::sync::Arc::clone(base_url));
+        }
+    }
 }
 
 // Generic resource filtering
@@ -3067,7 +3159,7 @@ fn apply_where_clauses<'a, R, W>(
     resources: Vec<&'a R>,
     where_clauses: Option<&[W]>,
     variables: &HashMap<String, EvaluationResult>,
-    resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+    resolution_scope: &ResolutionScope,
     terminology: &std::sync::Arc<TerminologySession>,
 ) -> Result<Vec<&'a R>, SofError>
 where
@@ -3078,6 +3170,7 @@ where
         let mut filtered = Vec::new();
 
         for resource in resources {
+            run_limits::check_cancelled()?;
             let mut include_resource = true;
 
             // All where clauses must evaluate to true for the resource to be included
@@ -3087,7 +3180,7 @@ where
                 // ViewDefinition paths are user-authored: report a typo'd leading identifier.
                 context.set_unresolved_identifier_policy(UnresolvedIdentifierPolicy::Error);
                 // Expose the whole bundle so `where` clauses can use `resolve()`.
-                context.set_resolution_scope(std::sync::Arc::clone(resolution_scope));
+                resolution_scope.install(&mut context);
                 context.set_terminology_session(std::sync::Arc::clone(terminology));
 
                 // Add variables to the context
@@ -3263,7 +3356,7 @@ fn generate_rows_from_selects<R, S>(
     resources: &[&R],
     selects: &[S],
     variables: &HashMap<String, EvaluationResult>,
-    resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+    resolution_scope: &ResolutionScope,
     terminology: &std::sync::Arc<TerminologySession>,
 ) -> Result<(Vec<String>, Vec<ProcessedRow>), SofError>
 where
@@ -3271,21 +3364,26 @@ where
     S: ViewDefinitionSelectTrait + Sync,
     S::Select: ViewDefinitionSelectTrait,
 {
+    let limits = run_limits::current();
+
     // Process resources in parallel
     let resource_results: Result<Vec<_>, _> = resources
         .par_iter()
         .map(|resource| {
-            // Each thread gets its own local column vector
-            let mut local_columns = Vec::new();
-            let resource_rows = generate_rows_for_resource(
-                *resource,
-                selects,
-                &mut local_columns,
-                variables,
-                resolution_scope,
-                terminology,
-            )?;
-            Ok::<(Vec<String>, Vec<ProcessedRow>), SofError>((local_columns, resource_rows))
+            run_limits::scope(limits.clone(), || {
+                run_limits::check_cancelled()?;
+                // Each thread gets its own local column vector
+                let mut local_columns = Vec::new();
+                let resource_rows = generate_rows_for_resource(
+                    *resource,
+                    selects,
+                    &mut local_columns,
+                    variables,
+                    resolution_scope,
+                    terminology,
+                )?;
+                Ok::<(Vec<String>, Vec<ProcessedRow>), SofError>((local_columns, resource_rows))
+            })
         })
         .collect();
 
@@ -3314,7 +3412,7 @@ fn generate_rows_for_resource<R, S>(
     selects: &[S],
     all_columns: &mut Vec<String>,
     variables: &HashMap<String, EvaluationResult>,
-    resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+    resolution_scope: &ResolutionScope,
     terminology: &std::sync::Arc<TerminologySession>,
 ) -> Result<Vec<ProcessedRow>, SofError>
 where
@@ -3328,7 +3426,7 @@ where
     context.set_unresolved_identifier_policy(UnresolvedIdentifierPolicy::Error);
     // Expose the whole bundle so column/forEach paths can use `resolve()`. `this`
     // stays the current resource, so `%resource`/root semantics are unchanged.
-    context.set_resolution_scope(std::sync::Arc::clone(resolution_scope));
+    resolution_scope.install(&mut context);
     context.set_terminology_session(std::sync::Arc::clone(terminology));
 
     // Add variables to the context
@@ -3361,14 +3459,18 @@ where
     collect_all_columns(selects, all_columns)?;
 
     // Second pass: generate all row combinations
-    let mut row_combinations = vec![RowCombination {
-        values: vec![None; all_columns.len()],
-    }];
+    let columns: &[String] = all_columns;
+    let row_combinations = run_limits::resource_scope(|| {
+        let mut row_combinations = vec![RowCombination {
+            values: vec![None; columns.len()],
+        }];
 
-    for select in selects {
-        row_combinations =
-            expand_select_combinations(context, select, &row_combinations, all_columns, variables)?;
-    }
+        for select in selects {
+            row_combinations =
+                expand_select_combinations(context, select, &row_combinations, columns, variables)?;
+        }
+        Ok::<_, SofError>(row_combinations)
+    })?;
 
     // Convert to ProcessedRow format
     Ok(row_combinations
@@ -3419,6 +3521,8 @@ where
     S: ViewDefinitionSelectTrait,
     S::Select: ViewDefinitionSelectTrait,
 {
+    run_limits::check_cancelled()?;
+
     // Handle forEach and forEachOrNull
     if let Some(for_each_path) = select.for_each() {
         return expand_for_each_combinations(
@@ -3460,6 +3564,7 @@ where
     let mut new_combinations = Vec::new();
 
     for existing_combo in existing_combinations {
+        run_limits::charge_row_combination()?;
         let mut new_combo = existing_combo.clone();
 
         // Add values from this select's columns
@@ -3587,6 +3692,7 @@ where
             let item_vars = vars_with_row_index(variables, 0);
             let mut new_combinations = Vec::new();
             for existing_combo in existing_combinations {
+                run_limits::charge_row_combination()?;
                 let mut new_combo = existing_combo.clone();
 
                 if let Some(columns) = select.column() {
@@ -3635,6 +3741,7 @@ where
         let item_vars = vars_with_row_index(variables, idx);
 
         for existing_combo in existing_combinations {
+            run_limits::charge_row_combination()?;
             let mut new_combo = existing_combo.clone();
 
             // Evaluate columns in the context of the iteration item
@@ -3688,6 +3795,7 @@ where
             // For each iteration item, we need to start with the combinations that have
             // the correct column values for this forEach scope
             for existing_combo in existing_combinations {
+                run_limits::charge_row_combination()?;
                 // Find the combination that corresponds to this iteration item
                 // by looking at the values we set for columns in this forEach scope
                 let mut base_combo = existing_combo.clone();
@@ -3757,6 +3865,7 @@ where
 
             // For each iteration item, process all unionAll selects
             for existing_combo in existing_combinations {
+                run_limits::charge_row_combination()?;
                 let mut base_combo = existing_combo.clone();
 
                 // Update the base combination with column values for this iteration item
@@ -3861,6 +3970,186 @@ pub const MAX_REPEAT_DEPTH: usize = 64;
 /// every level, so the list can grow exponentially with the data's depth.
 pub const MAX_REPEAT_NODES: usize = 10_000;
 
+/// Most iterations one output row may cross (#3130). Sibling `forEach`,
+/// `forEachOrNull` and `repeat` clauses form a cross product, so the rows of
+/// one resource grow as the product of their sizes. See
+/// [`crossed_iterations`] for how a view is counted.
+pub const MAX_CROSSED_ITERATIONS: usize = 8;
+
+/// Number of iterations each output row of `selects` crosses: the
+/// `forEach`, `forEachOrNull` and `repeat` clauses a row takes one element
+/// from and that multiply each other's rows.
+///
+/// Sibling clauses add up. An iterating clause counts once, or as the
+/// iterations nested in it when there are any, since those already run once
+/// per element of it. That holds only for a nested clause whose paths
+/// navigate from the element it is nested in: member steps, `$this`,
+/// indexers, `as`/`is` and `where`, `ofType`, `extension`, `first`, `last`,
+/// `tail`, `skip`, `take`, `single` and `distinct`, with no union or other
+/// operator. A nested clause with any other path, such as `%resource.name` or
+/// `(1 | 2)`, yields the same elements for every element of its parent, so it
+/// multiplies the parent's rows and counts in addition to it (#3777). A
+/// `unionAll` counts as its widest branch, because its branches add rows
+/// rather than multiply them.
+pub fn crossed_iterations(selects: &[serde_json::Value]) -> usize {
+    CrossedIterations::of_siblings(selects.iter().map(clause_crossed_iterations)).rows
+}
+
+/// The iterations a group of clauses crosses, on its own and inside an
+/// iterating clause.
+#[derive(Clone, Copy)]
+struct CrossedIterations {
+    /// Iterations each row crosses.
+    rows: usize,
+    /// The count once an iterating clause encloses the group: `rows` when
+    /// one of the iterations navigates from that clause's element and so
+    /// stands for it, one more when none does.
+    enclosed: usize,
+}
+
+impl CrossedIterations {
+    fn of_siblings(siblings: impl Iterator<Item = Self>) -> Self {
+        let mut rows = 0usize;
+        let mut stands_for_parent = false;
+        for sibling in siblings {
+            rows = rows.saturating_add(sibling.rows);
+            stands_for_parent |= sibling.enclosed == sibling.rows;
+        }
+        let enclosed = if stands_for_parent {
+            rows
+        } else {
+            rows.saturating_add(1)
+        };
+        Self { rows, enclosed }
+    }
+
+    fn widest(self, other: Self) -> Self {
+        Self {
+            rows: self.rows.max(other.rows),
+            enclosed: self.enclosed.max(other.enclosed),
+        }
+    }
+}
+
+fn clause_crossed_iterations(clause: &serde_json::Value) -> CrossedIterations {
+    let Some(clause) = clause.as_object() else {
+        return CrossedIterations::of_siblings(std::iter::empty());
+    };
+    let nested = clause
+        .get("select")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(clause_crossed_iterations);
+    let widest_branch = clause
+        .get("unionAll")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|branches| {
+            branches
+                .iter()
+                .map(clause_crossed_iterations)
+                .reduce(CrossedIterations::widest)
+        });
+    let inner = CrossedIterations::of_siblings(nested.chain(widest_branch));
+
+    let mut iterates = false;
+    let mut navigates = true;
+    for key in ["forEach", "forEachOrNull", "repeat"] {
+        let Some(value) = clause.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        iterates = true;
+        navigates &= match value {
+            serde_json::Value::String(path) => is_plain_navigation(path),
+            serde_json::Value::Array(paths) => paths
+                .iter()
+                .all(|path| path.as_str().is_some_and(is_plain_navigation)),
+            _ => false,
+        };
+    }
+    if !iterates {
+        return inner;
+    }
+    let rows = inner.enclosed;
+    let enclosed = if navigates {
+        rows
+    } else {
+        rows.saturating_add(1)
+    };
+    CrossedIterations { rows, enclosed }
+}
+
+/// Functions that return items of their focus, or extensions of them,
+/// whatever their arguments are.
+const NAVIGATION_FUNCTIONS: [&str; 11] = [
+    "where",
+    "ofType",
+    "as",
+    "extension",
+    "first",
+    "last",
+    "tail",
+    "skip",
+    "take",
+    "single",
+    "distinct",
+];
+
+/// Whether an iteration path is known to navigate from the element it is
+/// evaluated on. A path that does not parse is not.
+fn is_plain_navigation(path: &str) -> bool {
+    helios_fhirpath::parse_expression(path)
+        .is_ok_and(|expression| navigates_from_focus(&expression))
+}
+
+/// Whether `expression` only steps from its focus to the focus itself or to
+/// elements under it: member steps, `$this`, indexers, `as`/`is` and the
+/// [`NAVIGATION_FUNCTIONS`]. Everything else is taken not to: an environment
+/// variable (`%resource`, `%rootResource`, `%context` and constants all
+/// ignore the focus), a literal, a union or other operator, and any other
+/// function.
+fn navigates_from_focus(expression: &helios_fhirpath::parser::Expression) -> bool {
+    use helios_fhirpath::parser::{Expression, Term};
+    match expression {
+        Expression::Term(Term::Invocation(step)) => is_navigation_step(step),
+        Expression::Term(Term::Parenthesized(inner)) => navigates_from_focus(inner),
+        Expression::Invocation(base, step) => {
+            navigates_from_focus(base) && is_navigation_step(step)
+        }
+        Expression::Indexer(base, _) | Expression::Type(base, _, _) => navigates_from_focus(base),
+        _ => false,
+    }
+}
+
+fn is_navigation_step(step: &helios_fhirpath::parser::Invocation) -> bool {
+    use helios_fhirpath::parser::Invocation;
+    match step {
+        // The parser may hand a `%name` variable over as a member.
+        Invocation::Member(name) => !name.starts_with('%'),
+        Invocation::This => true,
+        Invocation::Function(name, _) => NAVIGATION_FUNCTIONS.contains(&name.as_str()),
+        Invocation::Index | Invocation::Total => false,
+    }
+}
+
+/// Refuses `selects` with [`SofError::InvalidViewDefinition`] when its rows
+/// cross more than [`MAX_CROSSED_ITERATIONS`] iterations. Every runner
+/// checks this before it reads a resource: the in-process engine in
+/// [`PreparedViewDefinition::new`], and the SQLite, PostgreSQL and MongoDB
+/// runners when they compile the view.
+pub fn check_crossed_iterations(selects: &[serde_json::Value]) -> Result<(), SofError> {
+    let count = crossed_iterations(selects);
+    if count > MAX_CROSSED_ITERATIONS {
+        return Err(SofError::InvalidViewDefinition(format!(
+            "each row of this view crosses {count} iterations, more than the limit of \
+             {MAX_CROSSED_ITERATIONS}: sibling forEach, forEachOrNull and repeat clauses \
+             multiply each other's rows, and so does a nested one whose path does not \
+             navigate from its parent element"
+        )));
+    }
+    Ok(())
+}
+
 /// Flatten a `repeat` recursive traversal into a pre-order list of descendant nodes.
 ///
 /// Mirrors the reference implementation's `recursiveTraverse`: starting from `context`'s node,
@@ -3870,7 +4159,8 @@ pub const MAX_REPEAT_NODES: usize = 10_000;
 /// what `%rowIndex` enumerates over.
 ///
 /// A traversal deeper than [`MAX_REPEAT_DEPTH`] or longer than [`MAX_REPEAT_NODES`] is an
-/// [`SofError::InvalidViewDefinition`].
+/// [`SofError::InvalidViewDefinition`]. Under [`RunLimits`] every collected node also counts
+/// against the run's budget, and a cancelled run stops here with [`SofError::Cancelled`].
 fn collect_repeat_nodes(
     context: &EvaluationContext,
     repeat_paths: &[&str],
@@ -3911,6 +4201,7 @@ fn collect_repeat_nodes_at(
                     "repeat traversal collected more than {MAX_REPEAT_NODES} nodes"
                 )));
             }
+            run_limits::charge_repeat_node()?;
             let child_context = create_iteration_context(&child_item, variables, context);
             out.push(child_item);
             collect_repeat_nodes_at(&child_context, repeat_paths, variables, out, depth + 1)?;
@@ -3947,6 +4238,7 @@ where
     // Process each existing combination, emitting one row per traversed node (cross product).
     for existing_combo in existing_combinations {
         for (idx, node) in nodes.iter().enumerate() {
+            run_limits::charge_row_combination()?;
             // Each traversed node gets its own `%rowIndex` (its position in the flattened list).
             let item_vars = vars_with_row_index(variables, idx);
             let node_context = create_iteration_context(node, &item_vars, context);
@@ -4050,8 +4342,7 @@ fn evaluate_path_on_item(
     // item came from, so chained `resolve()` calls (e.g. `forEach: list.resolve()`
     // then a column that resolves a nested reference) can still reach sibling
     // resources, and terminology lookups share the run's cache and call budget.
-    temp_context.set_resolution_scope(std::sync::Arc::clone(&parent.resources));
-    temp_context.inherit_resolution_root(parent);
+    temp_context.inherit_resolution_scope(parent);
     temp_context.set_terminology_session(parent.terminology_session());
 
     // Add variables to the temporary context
@@ -4097,8 +4388,7 @@ fn create_iteration_context(
     // Keep the run's resolution pool available to nested selects/columns evaluated
     // against this iteration item, so `resolve()` still works here, and share the
     // run's terminology session so lookups use one cache and call budget.
-    context.set_resolution_scope(std::sync::Arc::clone(&parent.resources));
-    context.inherit_resolution_root(parent);
+    context.inherit_resolution_scope(parent);
     context.set_terminology_session(parent.terminology_session());
 
     // Preserve variables from the parent context
@@ -4995,6 +5285,232 @@ mod tests {
             "select": [{ "column": [{ "name": "id", "path": "id" }] }]
         }));
         assert!(validate_view_definition(&vd).is_ok());
+    }
+
+    /// A nested iteration whose path ignores the element it is nested in
+    /// multiplies its parent's rows, so it counts in addition to the parent
+    /// (#3777).
+    #[test]
+    fn crossed_iterations_counts_nested_paths_that_ignore_their_parent() {
+        use serde_json::json;
+        let column = json!([{ "name": "c", "path": "id" }]);
+        let nest = |paths: &[&str]| {
+            paths.iter().rev().fold(
+                json!({ "column": column.clone() }),
+                |inner, path| json!({ "forEach": path, "select": [inner] }),
+            )
+        };
+        let cases = [
+            (json!([nest(&["%resource.name"])]), 1),
+            (json!([nest(&["name", "%resource.name"])]), 2),
+            (json!([nest(&["name", "%rootResource.name"])]), 2),
+            (json!([nest(&["name", "%context.name"])]), 2),
+            (json!([nest(&["name", "(1 | 2 | 3)"])]), 2),
+            (json!([nest(&["name", "given | %resource.telecom"])]), 2),
+            (json!([nest(&["name", "iif(true, %resource.name)"])]), 2),
+            (json!([nest(&["name", "given.select(%resource.name)"])]), 2),
+            (json!([nest(&["name", "%resource.name", "given"])]), 2),
+            (json!([nest(&["name", "given", "%resource.telecom"])]), 2),
+            (json!([nest(&["name", "%resource.name", "(1 | 2)"])]), 3),
+            (json!([nest(&["%resource.name"; 9])]), 9),
+            (json!([nest(&["(1 | 2)"; 9])]), 9),
+            (
+                json!([{ "forEachOrNull": "name", "select": [
+                    { "forEachOrNull": "%resource.telecom", "column": column.clone() }
+                ] }]),
+                2,
+            ),
+            (
+                json!([{ "forEach": "name", "select": [
+                    { "repeat": ["%resource.contact"], "column": column.clone() }
+                ] }]),
+                2,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [
+                    { "forEach": "telecom", "column": column.clone() },
+                    { "forEach": "%resource.name", "column": column.clone() }
+                ] }]),
+                2,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [
+                    { "forEach": "%resource.telecom", "column": column.clone() },
+                    { "forEach": "%resource.name", "column": column.clone() }
+                ] }]),
+                3,
+            ),
+            (
+                json!([{ "forEach": "contact", "unionAll": [
+                    { "forEach": "telecom", "column": column.clone() },
+                    { "forEach": "%resource.name", "column": column.clone() }
+                ] }]),
+                2,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [
+                    { "select": [{ "forEach": "%resource.name", "column": column.clone() }] }
+                ] }]),
+                2,
+            ),
+        ];
+        for (selects, expected) in cases {
+            let selects = selects.as_array().expect("cases are select arrays").clone();
+            assert_eq!(crossed_iterations(&selects), expected, "{selects:?}");
+        }
+    }
+
+    /// Nested iterations whose paths navigate from their parent element
+    /// count as one, however deep they nest (#3777).
+    #[test]
+    fn crossed_iterations_counts_nested_navigation_as_one() {
+        use serde_json::json;
+        let column = json!([{ "name": "c", "path": "id" }]);
+        let paths = [
+            "name",
+            "name.given",
+            "$this",
+            "$this.name",
+            "telecom.where(system='phone')",
+            "name.where(use = %name_use)",
+            "name.where(use = 'official').first()",
+            "name.where(use = 'official' or use = 'nickname')[1]",
+            "where(%resource.active)",
+            "extension('http://example.org/a')",
+            "extension('http://example.org/a').extension('b')",
+            "ofType(Quantity)",
+            "value.ofType(Quantity)",
+            "value as Quantity",
+            "component.where(code.coding.exists(system='http://loinc.org')).first()",
+            "name[0]",
+            "contained.ofType(Patient).name",
+        ];
+        let nested = paths.iter().rev().fold(
+            json!({ "column": column.clone() }),
+            |inner, path| json!({ "forEachOrNull": path, "select": [inner] }),
+        );
+        assert_eq!(crossed_iterations(&[nested]), 1);
+        for path in paths {
+            let selects = [json!({ "forEach": "contact", "select": [
+                { "forEach": path, "column": column.clone() },
+                { "repeat": ["item", "answer.item"], "column": column.clone() }
+            ] })];
+            assert_eq!(crossed_iterations(&selects), 2, "{path}");
+            let selects = [json!({ "repeat": ["item"], "select": [
+                { "forEach": path, "select": [
+                    { "repeat": ["extension"], "column": column.clone() }
+                ] }
+            ] })];
+            assert_eq!(crossed_iterations(&selects), 1, "{path}");
+        }
+    }
+
+    /// Nine nested levels that each restart from the resource are refused
+    /// like nine sibling iterations (#3777).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn validate_view_definition_refuses_nested_iterations_that_ignore_their_parent() {
+        let view = |levels: usize, path: &str| {
+            let select = (0..levels).fold(
+                serde_json::json!({ "column": [{ "name": "family", "path": "family" }] }),
+                |inner, _| serde_json::json!({ "forEach": path, "select": [inner] }),
+            );
+            view_definition_from_json(serde_json::json!({
+                "status": "active",
+                "resource": "Patient",
+                "select": [select]
+            }))
+        };
+        assert!(validate_view_definition(&view(MAX_CROSSED_ITERATIONS + 1, "name")).is_ok());
+        assert!(validate_view_definition(&view(MAX_CROSSED_ITERATIONS, "%resource.name")).is_ok());
+        let message = invalid_view_definition_message(
+            validate_view_definition(&view(MAX_CROSSED_ITERATIONS + 1, "%resource.name"))
+                .expect_err("one iteration over the limit must fail"),
+        );
+        assert!(
+            message.contains(&format!(
+                "crosses {} iterations, more than the limit of {MAX_CROSSED_ITERATIONS}",
+                MAX_CROSSED_ITERATIONS + 1
+            )),
+            "got: {message}"
+        );
+    }
+
+    /// Sibling iterations add up, nested ones count as the deepest
+    /// iterations under them, and a `unionAll` as its widest branch (#3130).
+    #[test]
+    fn crossed_iterations_counts_siblings_not_nesting() {
+        use serde_json::json;
+        let column = json!([{ "name": "c", "path": "id" }]);
+        let each = |path: &str| json!({ "forEach": path, "column": column.clone() });
+        let cases = [
+            (json!([{ "column": column.clone() }]), 0),
+            (json!([each("name")]), 1),
+            (json!([each("name"), each("telecom"), each("address")]), 3),
+            (
+                json!([{ "forEachOrNull": "contact", "select": [{ "forEach": "telecom",
+                    "select": [{ "repeat": ["extension"], "column": column.clone() }] }] }]),
+                1,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [each("telecom"), each("name.given")] }]),
+                2,
+            ),
+            (
+                json!([each("name"), { "unionAll": [
+                    each("telecom"),
+                    { "select": [each("address"), each("identifier")] },
+                    { "column": column.clone() }
+                ] }]),
+                3,
+            ),
+            (
+                json!([{ "forEach": "contact", "unionAll": [
+                    { "column": column.clone() },
+                    { "select": [each("telecom"), each("name.given")] }
+                ] }]),
+                2,
+            ),
+        ];
+        for (selects, expected) in cases {
+            let selects = selects.as_array().expect("cases are select arrays").clone();
+            assert_eq!(crossed_iterations(&selects), expected, "{selects:?}");
+        }
+    }
+
+    /// A view whose rows cross more sibling iterations than
+    /// `MAX_CROSSED_ITERATIONS` is refused before any resource is read, with
+    /// a message that names the limit (#3130).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn validate_view_definition_refuses_more_crossed_iterations_than_the_limit() {
+        let view = |iterations: usize| {
+            let select: Vec<serde_json::Value> = (0..iterations)
+                .map(|index| {
+                    serde_json::json!({
+                        "forEach": "name",
+                        "column": [{ "name": format!("family_{index}"), "path": "family" }]
+                    })
+                })
+                .collect();
+            view_definition_from_json(serde_json::json!({
+                "status": "active",
+                "resource": "Patient",
+                "select": select
+            }))
+        };
+        assert!(validate_view_definition(&view(MAX_CROSSED_ITERATIONS)).is_ok());
+        let message = invalid_view_definition_message(
+            validate_view_definition(&view(MAX_CROSSED_ITERATIONS + 1))
+                .expect_err("one iteration over the limit must fail"),
+        );
+        assert!(
+            message.contains(&format!(
+                "crosses {} iterations, more than the limit of {MAX_CROSSED_ITERATIONS}",
+                MAX_CROSSED_ITERATIONS + 1
+            )),
+            "got: {message}"
+        );
     }
 
     /// #821: the generated FHIR struct's own `Serialize` impl carries no

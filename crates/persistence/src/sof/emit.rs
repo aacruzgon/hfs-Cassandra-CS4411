@@ -10,6 +10,8 @@
 //! Stages 2–5 progressively add IR-variant coverage. Anything the emitter
 //! doesn't yet understand returns [`SofError::Uncompilable`].
 
+use helios_sof::{MAX_REPEAT_DEPTH, MAX_REPEAT_NODES};
+
 use crate::core::sof_runner::SofError;
 
 use super::decode::ColumnDecode;
@@ -25,6 +27,114 @@ use super::ir::{
 /// ranking it per resource yields the 0-based `%rowIndex`.
 const REPEAT_ORD_PATH_COL: &str = "ord_path";
 
+/// Column of a recursive `repeat` CTE holding the level of its node: 1 for a
+/// node the seed reaches, one more for each step below it.
+const REPEAT_DEPTH_COL: &str = "depth";
+
+/// PostgreSQL column of a recursive `repeat` CTE: the nodes the traversal of
+/// this row has collected up to and including the row's level.
+const REPEAT_SEEN_COL: &str = "seen";
+
+/// Start of the error a `repeat` traversal raises inside the database when it
+/// passes [`MAX_REPEAT_DEPTH`] or [`MAX_REPEAT_NODES`]. The runners turn an
+/// error carrying it into the refusal the in-process engine gives for the
+/// same traversal.
+pub(super) const REPEAT_LIMIT_MARKER: &str = "sof-repeat-limit: ";
+
+/// What a traversal deeper than [`MAX_REPEAT_DEPTH`] is refused with.
+pub(super) fn repeat_depth_message() -> String {
+    format!(
+        "repeat traversal is deeper than {MAX_REPEAT_DEPTH} levels; \
+         check that its paths only descend"
+    )
+}
+
+/// What a traversal of more than [`MAX_REPEAT_NODES`] nodes is refused with.
+pub(super) fn repeat_nodes_message() -> String {
+    format!("repeat traversal collected more than {MAX_REPEAT_NODES} nodes")
+}
+
+/// The refusal a database error stands for, when its text carries
+/// [`REPEAT_LIMIT_MARKER`] followed by one of the two limit messages.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mongodb", test))]
+pub(super) fn repeat_limit_refusal(text: &str) -> Option<SofError> {
+    let at = text.find(REPEAT_LIMIT_MARKER)?;
+    let tail = &text[at + REPEAT_LIMIT_MARKER.len()..];
+    [repeat_depth_message(), repeat_nodes_message()]
+        .into_iter()
+        .find(|message| tail.starts_with(message.as_str()))
+        .map(SofError::InvalidViewDefinition)
+}
+
+/// Last projection of a SQLite `repeat` CTE row: the node's level, computed by
+/// the `sof_repeat_guard` function, which fails the statement when the level
+/// reaches [`MAX_REPEAT_DEPTH`] or the traversal `(rid, pkey)` of the CTE
+/// `out_alias` has produced more than [`MAX_REPEAT_NODES`] rows.
+fn sqlite_repeat_guard(out_alias: &str, rid: &str, pkey: &str, parent_depth: &str) -> String {
+    format!("sof_repeat_guard('{out_alias}', {rid}, {pkey}, {parent_depth}) AS {REPEAT_DEPTH_COL}")
+}
+
+/// PostgreSQL expression of type `bigint` that fails the statement with
+/// `message` when it is evaluated. `anchor` is a column of the row: it keeps
+/// the planner from evaluating the cast ahead of the `CASE` arm it sits in.
+fn pg_repeat_refusal(message: &str, anchor: &str) -> String {
+    format!("('{REPEAT_LIMIT_MARKER}{message}' || left({anchor}::text, 0))::bigint")
+}
+
+/// PostgreSQL `seen` projection: `count`, or the node-limit refusal once it
+/// passes [`MAX_REPEAT_NODES`].
+fn pg_repeat_seen(count: &str, anchor: &str) -> String {
+    format!(
+        "CASE WHEN {count} > {MAX_REPEAT_NODES} THEN {refusal} ELSE {count} END AS {REPEAT_SEEN_COL}",
+        refusal = pg_repeat_refusal(&repeat_nodes_message(), anchor),
+    )
+}
+
+/// PostgreSQL non-recursive term of a `repeat` CTE: every seed branch, with
+/// the level and the per-traversal node count of the seed level appended.
+fn pg_repeat_seeds(seed_branches: &[String], with_pkey: bool) -> String {
+    let partition = if with_pkey { "s.rid, s.pkey" } else { "s.rid" };
+    format!(
+        "SELECT s.*, 1::bigint AS {REPEAT_DEPTH_COL}, {seen}\n  FROM (\n  {seeds}\n  ) s",
+        seen = pg_repeat_seen(
+            &format!("count(*) OVER (PARTITION BY {partition})"),
+            "s.rid"
+        ),
+        seeds = seed_branches.join("\n  UNION ALL\n  "),
+    )
+}
+
+/// PostgreSQL projections a recursive `repeat` term ends with: the next level
+/// (refused at [`MAX_REPEAT_DEPTH`]) and the running node count of the
+/// traversal. The count is a window over the whole level, which PostgreSQL
+/// builds from the previous one in a single pass of the recursive term.
+fn pg_repeat_step_tail(out_alias: &str, with_pkey: bool) -> String {
+    let anchor = format!("{out_alias}.rid");
+    let partition = if with_pkey {
+        format!("{out_alias}.rid, {out_alias}.pkey")
+    } else {
+        anchor.clone()
+    };
+    let next = format!("{out_alias}.{REPEAT_DEPTH_COL} + 1");
+    format!(
+        ", CASE WHEN {next} >= {MAX_REPEAT_DEPTH} THEN {refusal} ELSE {next} END AS {REPEAT_DEPTH_COL}, {seen}",
+        refusal = pg_repeat_refusal(&repeat_depth_message(), &anchor),
+        seen = pg_repeat_seen(
+            &format!("{out_alias}.{REPEAT_SEEN_COL} + count(*) OVER (PARTITION BY {partition})"),
+            &anchor
+        ),
+    )
+}
+
+/// Names of the limit columns a `repeat` CTE declares after its own.
+fn repeat_limit_cols(is_sqlite: bool) -> String {
+    if is_sqlite {
+        format!(", {REPEAT_DEPTH_COL}")
+    } else {
+        format!(", {REPEAT_DEPTH_COL}, {REPEAT_SEEN_COL}")
+    }
+}
+
 /// Table every compiled view scans. Expressions always read it as `r`.
 const RESOURCES_TABLE: &str = "resources";
 
@@ -32,52 +142,253 @@ const RESOURCES_TABLE: &str = "resources";
 const RESOURCE_ALIAS: &str = "r";
 
 /// Alias of the `resources` table itself in a PostgreSQL flat / `forEach`
-/// select, where `r` is the detoasted copy (see [`ResourceScan`]).
+/// select when the detoast fence is active (see [`ResourceScan`]).
 const PG_SCAN_ALIAS: &str = "res";
+
+/// SQL expression for the resource row's `id` column when the PostgreSQL
+/// detoast fence aliases `resources` as [`PG_SCAN_ALIAS`].
+const PG_RESOURCE_ID_COLUMN: &str = "res.id";
 
 /// How one flat / `forEach` select reads `resources`.
 ///
 /// SQLite scans the table as `r` directly. PostgreSQL scans it as
-/// [`PG_SCAN_ALIAS`] and exposes `r` through a one-row lateral subquery:
+/// [`PG_SCAN_ALIAS`] and exposes `r(data)` through a parallel-safe lateral
+/// function scan whenever the query can touch `r.data` more than once per row
+/// (multiple columns, filters, compound expressions, or any `forEach`):
 ///
 /// ```sql
 /// FROM resources res
-/// CROSS JOIN LATERAL (SELECT res.data #> '{}' AS data, res.id AS id OFFSET 0) r
+/// CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)
 /// ```
 ///
 /// A resource large enough to be stored out of line (TOAST) is fetched and
 /// decompressed again by every `r.data` operator that touches it: once per
-/// column, and once per column per row of a `forEach`. `#> '{}'` returns the
-/// whole document already detoasted, and `OFFSET 0` keeps the planner from
-/// inlining the subquery back into each reference, so the document is
-/// unpacked once per resource whatever the number of columns or unnested
-/// rows (#2574). Row predicates and the ordering stay on the table alias, so
-/// index scans, keyset pages and sort-before-detoast plans are unchanged.
+/// column, and once per column per row of a `forEach`. `jsonb_extract_path`
+/// with an empty path returns the whole document already detoasted, and as an
+/// `RTE_FUNCTION` it is `PARALLEL SAFE` (unlike `LATERAL (... OFFSET 0)`,
+/// which is `PARALLEL RESTRICTED` and disabled parallel scans, joins, and
+/// aggregates), so the document is unpacked once per resource whatever the
+/// number of columns or unnested rows (#2574) while keeping parallel execution.
+///
+/// When a flat select (no `forEach`) reads `r.data` at most once per row, the
+/// table is scanned directly as `r`: a single operator detoasts at most once
+/// anyway, avoiding a full-document copy on 1-column views and avoiding
+/// touching `data` at all on id-only views. Row predicates and ordering always
+/// stay on the table alias, so index scans, keyset pages, and sort-before-
+/// detoast plans are unchanged.
 struct ResourceScan {
     /// Alias carrying the table's own columns (tenant, type, id, timestamps).
     alias: &'static str,
     /// `FROM` item(s) that bring both that alias and `r` into scope.
     from: String,
+    /// SQL expression for [`super::compile_path::RESOURCE_ID_COLUMN`].
+    resource_id_col: &'static str,
 }
 
 impl ResourceScan {
-    fn new(table: &str, dialect: &dyn Dialect) -> Self {
-        if dialect.name() == "postgres" {
+    fn new(table: &str, dialect: &dyn Dialect, detoast_fence: bool) -> Self {
+        if dialect.name() == "postgres" && detoast_fence {
             let alias = PG_SCAN_ALIAS;
             Self {
                 alias,
                 from: format!(
-                    "{table} {alias}\nCROSS JOIN LATERAL (SELECT {alias}.data #> '{{}}' AS data, \
-                     {alias}.id AS id OFFSET 0) {RESOURCE_ALIAS}"
+                    "{table} {alias}\nCROSS JOIN LATERAL jsonb_extract_path({alias}.data, \
+                     VARIADIC '{{}}'::text[]) AS {RESOURCE_ALIAS}(data)"
                 ),
+                resource_id_col: PG_RESOURCE_ID_COLUMN,
             }
         } else {
             Self {
                 alias: RESOURCE_ALIAS,
                 from: format!("{table} {RESOURCE_ALIAS}"),
+                resource_id_col: super::compile_path::RESOURCE_ID_COLUMN,
             }
         }
     }
+}
+
+/// Conservative upper bound on how many times a single PostgreSQL `emit_select`
+/// evaluates an operator on `r.data` per resource row, clamped at 2 (since
+/// callers only distinguish 0, 1, and > 1).
+///
+/// - `0`: the query never touches `r.data` (e.g. `id` and constant columns only),
+///   so PostgreSQL can skip both the `#2574` detoast fence and the
+///   `generate_series(1, 1)` projection barrier (unlocking Index-Only Scans for
+///   `SELECT COUNT(*)` over a view).
+/// - `1`: at most one `r.data` operator per row, so the detoast fence is skipped
+///   while the projection barrier stays active to keep `r.data` out of upstream
+///   joins/sorts.
+/// - `>= 2`: `LateralUnnest` is present or multiple `r.data` reads exist across
+///   columns/filters, so the `#2574` detoast-once fence is emitted.
+fn root_data_reads_for_select(project_cols: &[Column], body: &PlanNode) -> usize {
+    let mut reads = 0usize;
+    let mut node = body;
+    loop {
+        match node {
+            PlanNode::LateralUnnest { .. } => return 2,
+            PlanNode::Filter { parent, predicate } => {
+                reads = reads.saturating_add(count_root_data_reads(predicate));
+                if reads > 1 {
+                    return 2;
+                }
+                node = parent.as_ref();
+            }
+            PlanNode::Scan { .. } => break,
+            _ => return 2,
+        }
+    }
+    for col in project_cols {
+        let col_reads = count_root_data_reads(&col.expr);
+        // Boolean projection emits `CASE WHEN (x)::boolean IS TRUE ... WHEN (x)::boolean IS FALSE ...`.
+        let multiplied = if col.ty == SqlType::Boolean || col.decode == ColumnDecode::Boolean {
+            col_reads.saturating_mul(2)
+        } else {
+            col_reads
+        };
+        reads = reads.saturating_add(multiplied);
+        if reads > 1 {
+            return 2;
+        }
+    }
+    reads
+}
+
+/// True when `focus` reads `r.data` after unnest lowering — including bare root
+/// `ColRef(RESOURCE_ID_COLUMN)`, which `emit_pg_unnest_source_with_id` falls
+/// back to `r.data->'id'` inside `CASE WHEN jsonb_typeof(...)`.
+fn unnest_focus_reads_root_data(focus: &SqlExpr) -> bool {
+    matches!(focus, SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN)
+        || count_root_data_reads(focus) > 0
+}
+
+/// Conservative upper bound on how many SQL references to `r.data` lowering
+/// `expr` emits (saturated once > 1).
+fn count_root_data_reads(expr: &SqlExpr) -> usize {
+    match expr {
+        SqlExpr::Lit(_) | SqlExpr::Param(_) | SqlExpr::RowIndex(_) => 0,
+        SqlExpr::ColRef(name) => usize::from(name == "r.data"),
+        SqlExpr::JsonPath {
+            root,
+            path,
+            first_is_array,
+        } => {
+            if root != "r.data" {
+                0
+            } else if json_path_emits_coalesce(path, *first_is_array) {
+                2
+            } else {
+                1
+            }
+        }
+        SqlExpr::Cast { inner, ty } => {
+            let n = count_root_data_reads(inner);
+            if *ty == SqlType::Boolean {
+                n.saturating_mul(2)
+            } else {
+                n
+            }
+        }
+        SqlExpr::UnaryOp { inner, .. } | SqlExpr::AsJson(inner) | SqlExpr::Alias { inner, .. } => {
+            count_root_data_reads(inner)
+        }
+        SqlExpr::BinOp { lhs, rhs, .. } => {
+            count_root_data_reads(lhs).saturating_add(count_root_data_reads(rhs))
+        }
+        SqlExpr::Case { arms, else_ } => {
+            let mut total = 0usize;
+            for (c, v) in arms {
+                total = total
+                    .saturating_add(count_root_data_reads(c))
+                    .saturating_add(count_root_data_reads(v));
+            }
+            if let Some(e) = else_ {
+                total = total.saturating_add(count_root_data_reads(e));
+            }
+            total
+        }
+        SqlExpr::Coalesce(parts) => parts.iter().fold(0usize, |acc, p| {
+            acc.saturating_add(count_root_data_reads(p))
+        }),
+        SqlExpr::NullIf(a, b) => count_root_data_reads(a).saturating_add(count_root_data_reads(b)),
+        SqlExpr::ReferenceKey {
+            reference,
+            expected_type,
+        } => {
+            let n = count_root_data_reads(reference);
+            if expected_type.is_some() {
+                n.saturating_mul(3)
+            } else {
+                n
+            }
+        }
+        SqlExpr::Boundary { source, .. } => count_root_data_reads(source).saturating_mul(2),
+        // The PostgreSQL containment form tests one pattern per storage
+        // shape, so it reads the focus as often as the `EXISTS` form does.
+        SqlExpr::WhereExists {
+            focus, predicate, ..
+        } => {
+            if unnest_focus_reads_root_data(focus) || count_root_data_reads(predicate) > 0 {
+                2
+            } else {
+                0
+            }
+        }
+        SqlExpr::WhereScalar {
+            focus,
+            predicate,
+            projection,
+            ..
+        } => {
+            if unnest_focus_reads_root_data(focus)
+                || count_root_data_reads(predicate) > 0
+                || count_root_data_reads(projection) > 0
+            {
+                2
+            } else {
+                0
+            }
+        }
+        SqlExpr::CollectionAgg { root, .. } => usize::from(root == "r.data") * 2,
+        SqlExpr::JoinAggregate { outer_focus, .. } => {
+            if unnest_focus_reads_root_data(outer_focus) {
+                2
+            } else {
+                0
+            }
+        }
+        SqlExpr::ChainArray { .. }
+        | SqlExpr::ScalarFromChain { .. }
+        | SqlExpr::JsonAgg(_)
+        | SqlExpr::Scalar(_)
+        | SqlExpr::Exists(_)
+        | SqlExpr::CountSub(_) => 2,
+    }
+}
+
+/// True when [`lower_json_path_with`] emits a `coalesce(<array-first>, <plain>)`
+/// pair for `path`, reading its JSON root twice.
+fn json_path_emits_coalesce(path: &JsonPath, first_is_array: Option<bool>) -> bool {
+    if first_is_array == Some(false) {
+        return false;
+    }
+    let field_count = path
+        .0
+        .iter()
+        .filter(|s| matches!(s, PathStep::Field(_)))
+        .count();
+    let trailing_zero_from_first =
+        matches!(path.0.last(), Some(PathStep::Index(0))) && field_count >= 2;
+    if trailing_zero_from_first {
+        return false;
+    }
+    let other_indices = path
+        .0
+        .iter()
+        .enumerate()
+        .any(|(i, s)| matches!(s, PathStep::Index(_)) && i + 1 != path.0.len());
+    let already_indexed =
+        other_indices || matches!(path.0.last(), Some(PathStep::Index(_))) && field_count < 2;
+    field_count >= 2 && !already_indexed
 }
 
 /// Collation under which resource ids are ordered and range-compared.
@@ -120,6 +431,24 @@ fn resource_scan_predicate(filter: &ResourceFilter, dialect: &dyn Dialect, r: &s
             dialect.placeholder(after),
             dialect.placeholder(through)
         ));
+    }
+    if let Some(slot) = filter.ids {
+        let placeholder = dialect.placeholder(slot);
+        let id_match = if dialect.name() == "postgres" {
+            format!("{r}.id = ANY({placeholder}::text[])")
+        } else {
+            format!("{r}.id IN (SELECT value FROM json_each({placeholder}))")
+        };
+        predicate.push_str(&format!("\n  AND {id_match}"));
+    }
+    if let Some(slot) = filter.prefilter_ids {
+        let placeholder = dialect.placeholder(slot);
+        let id_match = if dialect.name() == "postgres" {
+            format!("{r}.id = ANY({placeholder}::text[])")
+        } else {
+            format!("{r}.id IN (SELECT value FROM json_each({placeholder}))")
+        };
+        predicate.push_str(&format!("\n  AND {id_match}"));
     }
     if let Some(compartment) = &filter.compartment {
         let list_match = |expr: &str, slot| {
@@ -169,6 +498,11 @@ pub struct EmittedSql {
     /// Expression-local parameter allocation marker (`$N` / `?N`). Runtime
     /// filters allocate from the view's consumed constant bindings instead.
     pub next_param_index: usize,
+    /// Whether the emitted SQL reads `resources.data` at all. False only for
+    /// flat views whose columns and filters touch native columns / constants
+    /// exclusively (e.g. `id`, `'1'`), allowing native query composition to
+    /// skip PostgreSQL's narrow-projection barrier and unlock Index-Only Scans.
+    pub reads_resource_data: bool,
 }
 
 /// Lowers a plan tree to SQL for the given dialect.
@@ -217,8 +551,16 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
         }
     };
 
+    let root_data_reads = root_data_reads_for_select(project_cols, body);
+    let detoast_fence = dialect.name() == "postgres" && root_data_reads > 1;
+    let resource_id_col = if detoast_fence {
+        PG_RESOURCE_ID_COLUMN
+    } else {
+        super::compile_path::RESOURCE_ID_COLUMN
+    };
+
     // Walk down through Filter / LateralUnnest / Scan, collecting pieces.
-    let mut frame = Frame::new();
+    let mut frame = Frame::new_with_resource_id(resource_id_col);
     walk_body(body, dialect, &mut frame)?;
 
     let scan = frame
@@ -231,7 +573,8 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
     let mut columns: Vec<String> = Vec::with_capacity(project_cols.len());
     let mut column_decodes: Vec<ColumnDecode> = Vec::with_capacity(project_cols.len());
     for col in project_cols {
-        let mut expr_ctx = ExprCtx::new(dialect, frame.next_param);
+        let mut expr_ctx =
+            ExprCtx::new_with_resource_id(dialect, frame.next_param, resource_id_col);
         let (casted, decode) = project_column(col, &mut expr_ctx)?;
         frame.next_param = expr_ctx.next_param;
         select_parts.push(format!("{casted} AS \"{}\"", sanitize_ident(&col.name)?));
@@ -248,7 +591,8 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
 
     // Build FROM clause: the resource scan + any LATERAL joins, in order of
     // appearance from the bottom of the tree upward (Scan first, then unnests).
-    let resource = ResourceScan::new(scan.table, dialect);
+    let resource = ResourceScan::new(scan.table, dialect, detoast_fence);
+    debug_assert_eq!(resource.resource_id_col, resource_id_col);
     let r = resource.alias;
     let mut from_clause = resource.from;
     for join in &frame.joins {
@@ -266,10 +610,11 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
     // Keep occurrences in the evaluator's declaration/chain order. Order
     // metadata belongs to each live join: indexed SQLite lowering can hoist
     // joins into a subquery and must remove their outer alias references too.
-    // A keyset page is ordered by id alone, the order its index serves.
+    // A keyset page or cohort ID slice is ordered by id alone, the order its
+    // index serves.
     let id_collation = id_collation(dialect);
     let mut order_parts = vec![format!("{r}.id COLLATE {id_collation}")];
-    if scan.filter.id_range.is_none() {
+    if scan.filter.id_range.is_none() && scan.filter.ids.is_none() {
         order_parts.insert(0, format!("{r}.last_updated"));
     }
     order_parts.extend(
@@ -289,6 +634,7 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
         columns,
         column_decodes,
         next_param_index: frame.next_param,
+        reads_resource_data: root_data_reads > 0,
     })
 }
 
@@ -357,18 +703,20 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
         let src = SqlExpr::JsonPath {
             root: "r.data".to_string(),
             path: path.clone(),
+            first_is_array: None,
         };
         let branch = if is_sqlite {
             // SQLite carries a zero-padded `ord_path` of the element's `json_each`
             // array index so the outer query can rank traversal nodes in
             // pre-order for `%rowIndex` (see REPEAT_ORD_PATH_COL).
             format!(
-                "SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS {ord}\n  \
+                "SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS {ord}, {guard}\n  \
                  FROM {} r, {} je\n  WHERE {}",
                 scan.table,
                 emit_sqlite_unnest_source(&src)?,
                 where_pred,
                 ord = REPEAT_ORD_PATH_COL,
+                guard = sqlite_repeat_guard(out_alias, "r.id", "''", "0"),
             )
         } else {
             // PostgreSQL: `WITH ORDINALITY` exposes the 1-based element position
@@ -397,6 +745,9 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
     }
 
     let step_branches = build_step_branches(step_paths, out_alias, dialect, emit_ord_path, false)?;
+    if !is_sqlite {
+        seed_branches = vec![pg_repeat_seeds(&seed_branches, false)];
+    }
 
     let cte_body = assemble_cte_body(seed_branches, step_branches, dialect);
 
@@ -449,11 +800,12 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
 
     // The CTE carries the extra `ord_path` column (used by `%rowIndex` ranking)
     // whenever we emit it; otherwise it keeps the original `(rid, node)` shape.
-    let cte_cols = if emit_ord_path {
+    let mut cte_cols = if emit_ord_path {
         format!("rid, node, {REPEAT_ORD_PATH_COL}")
     } else {
         "rid, node".to_string()
     };
+    cte_cols.push_str(&repeat_limit_cols(is_sqlite));
     let sql = format!(
         "WITH RECURSIVE {out_alias}({cte_cols}) AS (\n  {cte_body}\n)\nSELECT\n  {}\nFROM {from_clause}",
         select_parts.join(",\n  ")
@@ -464,6 +816,7 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
         columns,
         column_decodes,
         next_param_index: frame.next_param,
+        reads_resource_data: true,
     })
 }
 
@@ -482,6 +835,22 @@ fn build_step_branches(
         format!(", {out_alias}.pkey")
     } else {
         String::new()
+    };
+    let tail = if is_sqlite {
+        let pkey = if with_pkey {
+            format!("{out_alias}.pkey")
+        } else {
+            "''".to_string()
+        };
+        let guard = sqlite_repeat_guard(
+            out_alias,
+            &format!("{out_alias}.rid"),
+            &pkey,
+            &format!("{out_alias}.{REPEAT_DEPTH_COL}"),
+        );
+        format!("{pk}, {guard}")
+    } else {
+        format!("{pk}{}", pg_repeat_step_tail(out_alias, with_pkey))
     };
     let mut step_branches: Vec<String> = Vec::with_capacity(step_paths.len());
     // Step branches — walk each path off `<alias>.node`. Multi-segment
@@ -513,6 +882,7 @@ fn build_step_branches(
             let src = SqlExpr::JsonPath {
                 root: prev_root.clone(),
                 path: super::ir::JsonPath(vec![PathStep::Field((*field).to_string())]),
+                first_is_array: None,
             };
             if is_sqlite {
                 from_parts.push(format!("{} {alias}", emit_sqlite_unnest_source(&src)?));
@@ -559,7 +929,7 @@ fn build_step_branches(
             let from_clause = format!("{out_alias}, {}", from_parts.join(", "));
             step_branches.push(format!(
                 "SELECT {out_alias}.rid, {leaf_alias}.value AS node, \
-                 {out_alias}.{ord} || '.' || printf('%010d', {leaf_alias}.key) AS {ord}{pk}\n  \
+                 {out_alias}.{ord} || '.' || printf('%010d', {leaf_alias}.key) AS {ord}{tail}\n  \
                  FROM {from_clause}",
                 ord = REPEAT_ORD_PATH_COL,
             ));
@@ -574,13 +944,13 @@ fn build_step_branches(
                 // Extend the parent's `ord_path` with this child's position.
                 step_branches.push(format!(
                     "SELECT {out_alias}.rid, {leaf_alias}.value AS node, \
-                     {out_alias}.{ord} || '.' || lpad(({leaf_alias}.ord - 1)::text, 10, '0') AS {ord}{pk}\n  \
+                     {out_alias}.{ord} || '.' || lpad(({leaf_alias}.ord - 1)::text, 10, '0') AS {ord}{tail}\n  \
                      FROM {s}",
                     ord = REPEAT_ORD_PATH_COL,
                 ));
             } else {
                 step_branches.push(format!(
-                    "SELECT {out_alias}.rid, {leaf_alias}.value AS node{pk}\n  FROM {s}"
+                    "SELECT {out_alias}.rid, {leaf_alias}.value AS node{tail}\n  FROM {s}"
                 ));
             }
         }
@@ -590,7 +960,7 @@ fn build_step_branches(
         // explores all step paths via a lateral UNION ALL of leaf values.
         let unioned = pg_lateral_branches.join("\n    UNION ALL\n    ");
         step_branches.push(format!(
-            "SELECT {out_alias}.rid, _step.value AS node{pk}\n  \
+            "SELECT {out_alias}.rid, _step.value AS node{tail}\n  \
              FROM {out_alias}, LATERAL ({unioned}) AS _step(value)"
         ));
     }
@@ -959,13 +1329,15 @@ fn emit_recurse_general(
             let src = SqlExpr::JsonPath {
                 root: seed_root.clone(),
                 path: path.clone(),
+                first_is_array: None,
             };
             let branch = if is_sqlite {
                 format!(
                     "SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS {ord}, \
-                     {key} AS pkey\n  FROM {table} r{prefix}\n  JOIN {} je ON 1=1\n  WHERE {seed_where}",
+                     {key} AS pkey, {guard}\n  FROM {table} r{prefix}\n  JOIN {} je ON 1=1\n  WHERE {seed_where}",
                     emit_sqlite_unnest_source(&src)?,
                     ord = REPEAT_ORD_PATH_COL,
+                    guard = sqlite_repeat_guard(out_alias, "r.id", &key, "0"),
                 )
             } else {
                 let unnest = dialect.unnest_array(&emit_pg_unnest_source(&src)?);
@@ -991,12 +1363,16 @@ fn emit_recurse_general(
         }
         let step_branches =
             build_step_branches(step_paths, out_alias, dialect, emit_ord_path, true)?;
+        if !is_sqlite {
+            seeds = vec![pg_repeat_seeds(&seeds, true)];
+        }
         let cte_body = assemble_cte_body(seeds, step_branches, dialect);
-        let cols = if emit_ord_path {
+        let mut cols = if emit_ord_path {
             format!("rid, node, {REPEAT_ORD_PATH_COL}, pkey")
         } else {
             "rid, node, pkey".to_string()
         };
+        cols.push_str(&repeat_limit_cols(is_sqlite));
         ctes.push(format!("{out_alias}({cols}) AS (\n  {cte_body}\n)"));
         keyed.push(out_alias.clone());
     }
@@ -1051,6 +1427,7 @@ fn emit_recurse_general(
         columns,
         column_decodes,
         next_param_index: frame.next_param,
+        reads_resource_data: true,
     })
 }
 
@@ -1187,12 +1564,14 @@ fn emit_union(branches: &[PlanNode], dialect: &dyn Dialect) -> Result<EmittedSql
         }
     }
 
+    let reads_resource_data = emitted_branches.iter().any(|b| b.reads_resource_data);
     let sql = branch_sqls.join("\nUNION ALL\n");
     Ok(EmittedSql {
         sql,
         columns,
         column_decodes,
         next_param_index: next_param,
+        reads_resource_data,
     })
 }
 
@@ -1211,6 +1590,10 @@ struct Frame {
     /// so that predicates and column expressions allocate non-overlapping
     /// `$N` / `?N` slots.
     next_param: usize,
+    /// SQL expression for [`super::compile_path::RESOURCE_ID_COLUMN`] in this
+    /// SELECT (`"res.id"` when PostgreSQL's detoast fence aliases `resources`
+    /// as `res`, `"r.id"` otherwise).
+    resource_id_col: &'static str,
 }
 
 #[derive(Debug)]
@@ -1228,12 +1611,17 @@ struct JoinClause {
 
 impl Frame {
     fn new() -> Self {
+        Self::new_with_resource_id(super::compile_path::RESOURCE_ID_COLUMN)
+    }
+
+    fn new_with_resource_id(resource_id_col: &'static str) -> Self {
         Self {
             scan: None,
             joins: Vec::new(),
             predicates: Vec::new(),
             // $1 = tenant_id, $2 = resource_type — both reserved by emit_select.
             next_param: 3,
+            resource_id_col,
         }
     }
 }
@@ -1256,7 +1644,8 @@ fn walk_body(node: &PlanNode, dialect: &dyn Dialect, frame: &mut Frame) -> Resul
         }
         PlanNode::Filter { parent, predicate } => {
             walk_body(parent, dialect, frame)?;
-            let mut ctx = ExprCtx::new(dialect, frame.next_param);
+            let mut ctx =
+                ExprCtx::new_with_resource_id(dialect, frame.next_param, frame.resource_id_col);
             let pred_sql = lower_expr(predicate, &mut ctx)?;
             frame.next_param = ctx.next_param;
             // FHIRPath three-valued boundary — empty / NULL filters the row
@@ -1297,6 +1686,11 @@ fn walk_body(node: &PlanNode, dialect: &dyn Dialect, frame: &mut Frame) -> Resul
                     "({} IS NOT NULL OR {missed})",
                     miss_signal(out_alias, is_sqlite)
                 ));
+            } else if !*left_join
+                && dialect.name() == "postgres"
+                && let Some(prefilter) = pg_root_foreach_prefilter(source)
+            {
+                frame.predicates.push(prefilter);
             }
             Ok(())
         }
@@ -1310,6 +1704,70 @@ fn walk_body(node: &PlanNode, dialect: &dyn Dialect, frame: &mut Frame) -> Resul
             reason: "Recurse (repeat:) is not yet implemented in the emitter".to_string(),
         }),
     }
+}
+
+/// For a PostgreSQL inner `forEach` over a plain `JsonPath` rooted at `r.data`
+/// (e.g. `r.data->'component'`), returns a `WHERE` pre-filter that skips
+/// `jsonb_array_elements` when the field is absent (`IS NULL`) or an empty
+/// array (`'[]'::jsonb`).
+///
+/// Exact for every JSONB value shape handled by
+/// [`emit_pg_unnest_source_with_id_pin`]:
+/// - missing key (`NULL`): filtered out (0 rows, matches `ELSE '[]'::jsonb`);
+/// - empty array (`'[]'::jsonb`): filtered out (0 rows, matches
+///   `jsonb_array_elements('[]')`);
+/// - JSON `null` (`'null'::jsonb`): kept (`'null'::jsonb IS NOT NULL AND
+///   'null'::jsonb <> '[]'::jsonb`), preserving the 1-row `jsonb_build_array`
+///   behavior;
+/// - non-array singleton object or scalar: kept, preserving the 1-row
+///   `jsonb_build_array` behavior;
+/// - non-empty array: kept, producing all N elements.
+///
+/// A fused multi-field path (`code.coding`, see
+/// [`emit_pg_plain_path_unnest_expr`]) also keeps every row in which an
+/// intermediate field holds a non-empty array: `#>` reads nothing through an
+/// array, so the leaf test alone would drop rows that the unnest's
+/// `jsonb_path_query_array` branch still expands.
+///
+/// Evaluated against `r.data` (after the `#2574` detoast-once lateral
+/// `jsonb_extract_path`), so wide/TOASTed resources are still detoasted once.
+fn pg_root_foreach_prefilter(source: &SqlExpr) -> Option<String> {
+    let SqlExpr::JsonPath { root, path, .. } = source else {
+        return None;
+    };
+    if root != "r.data" || path.0.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::with_capacity(path.0.len());
+    let mut all_plain_fields = true;
+    for step in &path.0 {
+        match step {
+            PathStep::Field(n) => segments.push(n.clone()),
+            PathStep::Index(n) => {
+                all_plain_fields = false;
+                segments.push(n.to_string());
+            }
+            _ => return None,
+        }
+    }
+    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let raw = pg_jsonb_nav(root, &segs);
+    if all_plain_fields && segs.len() >= 2 {
+        // Conformant rows (object intermediates) short-circuit on the leaf
+        // test; a row with a non-empty array in an intermediate field must
+        // reach the unnest's fallback branch instead.
+        let intermediate_is_array: Vec<String> = (1..segs.len())
+            .map(|prefix_len| {
+                let prefix = pg_jsonb_nav(root, &segs[..prefix_len]);
+                format!("(jsonb_typeof({prefix}) = 'array' AND {prefix} <> '[]'::jsonb)")
+            })
+            .collect();
+        return Some(format!(
+            "(({raw} IS NOT NULL AND {raw} <> '[]'::jsonb) OR {})",
+            intermediate_is_array.join(" OR ")
+        ));
+    }
+    Some(format!("{raw} IS NOT NULL AND {raw} <> '[]'::jsonb"))
 }
 
 /// Renders one `LateralUnnest` as a FROM-clause join and pushes it onto
@@ -1336,7 +1794,8 @@ fn push_lateral_unnest(
     // Lower the optional ON-clause filter (used by `forEach` paths
     // that contain a trailing `where(crit)`).
     let extra_on = if let Some(filter) = on_filter {
-        let mut ctx = ExprCtx::new(dialect, frame.next_param);
+        let mut ctx =
+            ExprCtx::new_with_resource_id(dialect, frame.next_param, frame.resource_id_col);
         let sql = lower_expr(filter, &mut ctx)?;
         frame.next_param = ctx.next_param;
         Some(sql)
@@ -1348,7 +1807,7 @@ fn push_lateral_unnest(
         // source is a simple JSON path off the resource document;
         // falls back to `json_each(<sql_expr>)` for anything richer.
         let array_sql = match source {
-            SqlExpr::JsonPath { root, path } if *array_source => {
+            SqlExpr::JsonPath { root, path, .. } if *array_source => {
                 sqlite_array_unnest_source(root, path)
             }
             _ => None,
@@ -1393,7 +1852,7 @@ fn push_lateral_unnest(
     } else {
         // PostgreSQL — `jsonb_array_elements(<json_value>)` over the
         // JSON-valued navigation (note: must use `->`, not `->>`).
-        let source_sql = emit_pg_unnest_source(source)?;
+        let source_sql = emit_pg_unnest_source_with_id_pin(source, frame.resource_id_col, true)?;
         let unnest = dialect.unnest_array(&source_sql);
         let on = match &extra_on {
             Some(f) => format!("TRUE AND {f}"),
@@ -1448,14 +1907,25 @@ struct ExprCtx<'a> {
     /// Aliases of keyed `repeat` CTEs (those carrying a `pkey` scope column);
     /// their `%rowIndex` ranks restart per seed scope.
     keyed_repeats: Vec<String>,
+    /// SQL expression for [`super::compile_path::RESOURCE_ID_COLUMN`].
+    resource_id_col: &'static str,
 }
 
 impl<'a> ExprCtx<'a> {
     fn new(dialect: &'a dyn Dialect, next_param: usize) -> Self {
+        Self::new_with_resource_id(dialect, next_param, super::compile_path::RESOURCE_ID_COLUMN)
+    }
+
+    fn new_with_resource_id(
+        dialect: &'a dyn Dialect,
+        next_param: usize,
+        resource_id_col: &'static str,
+    ) -> Self {
         Self {
             dialect,
             next_param,
             keyed_repeats: Vec::new(),
+            resource_id_col,
         }
     }
 }
@@ -1504,8 +1974,15 @@ fn lower_row_index(
 fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError> {
     match expr {
         SqlExpr::Lit(v) => lower_lit(v, ctx.dialect),
-        SqlExpr::JsonPath { root, path } => Ok(lower_json_path(root, path, ctx.dialect)),
+        SqlExpr::JsonPath {
+            root,
+            path,
+            first_is_array,
+        } => Ok(lower_json_path(root, path, *first_is_array, ctx.dialect)),
         SqlExpr::Param(n) => Ok(ctx.dialect.placeholder(*n)),
+        SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+            Ok(ctx.resource_id_col.to_string())
+        }
         SqlExpr::ColRef(name) => Ok(name.clone()),
         SqlExpr::RowIndex(scope) => lower_row_index(scope, ctx.dialect, &ctx.keyed_repeats),
         SqlExpr::Cast { inner, ty } => {
@@ -1667,6 +2144,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                 let src = SqlExpr::JsonPath {
                     root: root.clone(),
                     path: super::ir::JsonPath(vec![PathStep::Field(field_steps[0].to_string())]),
+                    first_is_array: None,
                 };
                 let from = if lateral.is_empty() {
                     format!("{} ca0", emit_sqlite_unnest_source(&src)?)
@@ -1674,7 +2152,10 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                     format!(
                         "{}{} WITH ORDINALITY AS ca0(value, ordinality)",
                         lateral,
-                        ctx.dialect.unnest_array(&emit_pg_unnest_source(&src)?)
+                        ctx.dialect.unnest_array(&emit_pg_unnest_source_with_id(
+                            &src,
+                            ctx.resource_id_col
+                        )?)
                     )
                 };
                 let agg = ctx
@@ -1688,6 +2169,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
             let outer_src = SqlExpr::JsonPath {
                 root: root.clone(),
                 path: super::ir::JsonPath(vec![PathStep::Field(field_steps[0].to_string())]),
+                first_is_array: None,
             };
             let leaf_field = field_steps[field_steps.len() - 1];
             let middle_fields = &field_steps[1..field_steps.len() - 1];
@@ -1713,8 +2195,10 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                 format!(
                     "{}{} WITH ORDINALITY AS ca0(value, ordinality)",
                     lateral,
-                    ctx.dialect
-                        .unnest_array(&emit_pg_unnest_source(&outer_src)?)
+                    ctx.dialect.unnest_array(&emit_pg_unnest_source_with_id(
+                        &outer_src,
+                        ctx.resource_id_col
+                    )?)
                 )
             };
             // Guard-unnest: if the leaf value is an array, iterate; otherwise
@@ -1784,7 +2268,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                 let src = emit_sqlite_unnest_source(outer_focus)?;
                 format!("FROM {src} {outer_alias}")
             } else {
-                let src = emit_pg_unnest_source(outer_focus)?;
+                let src = emit_pg_unnest_source_with_id(outer_focus, ctx.resource_id_col)?;
                 format!(
                     "FROM {}{} WITH ORDINALITY AS {outer_alias}(value, ordinality)",
                     ctx.dialect.lateral_keyword(),
@@ -1797,12 +2281,13 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                     let inner_src = SqlExpr::JsonPath {
                         root: format!("{outer_alias}.value"),
                         path: super::ir::JsonPath(vec![PathStep::Field(field.clone())]),
+                        first_is_array: None,
                     };
                     let unnest_inner = if ctx.dialect.lateral_keyword().is_empty() {
                         let src = emit_sqlite_unnest_source(&inner_src)?;
                         format!(", {src} {inner_alias}")
                     } else {
-                        let src = emit_pg_unnest_source(&inner_src)?;
+                        let src = emit_pg_unnest_source_with_id(&inner_src, ctx.resource_id_col)?;
                         format!(
                             " JOIN {}{} WITH ORDINALITY AS {inner_alias}(value, ordinality) ON TRUE",
                             ctx.dialect.lateral_keyword(),
@@ -1842,7 +2327,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                 let src = emit_sqlite_unnest_source(focus)?;
                 format!("FROM {src} {iter_alias}")
             } else {
-                let src = emit_pg_unnest_source(focus)?;
+                let src = emit_pg_unnest_source_with_id(focus, ctx.resource_id_col)?;
                 format!(
                     "FROM {}{} WITH ORDINALITY AS {iter_alias}(value, ordinality)",
                     ctx.dialect.lateral_keyword(),
@@ -1861,7 +2346,48 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
             iter_alias,
             predicate,
             negate,
+            contains_pattern,
         } => {
+            if ctx.dialect.name() == "postgres"
+                && let Some(pattern) = contains_pattern
+                && let Some(first_step) = emit_pg_first_focus_step(focus)
+            {
+                // One `@>` per storage shape the `EXISTS` form accepts; see
+                // `ContainsPattern`.
+                let mut tests = Vec::with_capacity(pattern.variants.len());
+                for variant in &pattern.variants {
+                    let json =
+                        serde_json::to_string(variant).map_err(|e| SofError::Uncompilable {
+                            reason: format!("containment pattern is not serializable: {e}"),
+                        })?;
+                    let lit = lower_string_literal(&json, ctx.dialect)?;
+                    tests.push(format!("({first_step}) @> {lit}::jsonb"));
+                }
+                let mut expr = format!("COALESCE({}, false)", tests.join(" OR "));
+                if !pattern.non_string_guards.is_empty() {
+                    // A literal that is also the text of a JSON number or
+                    // boolean: `->>` matches that stored value and no
+                    // pattern above does. Where the focus holds one, the
+                    // `EXISTS` form decides.
+                    let mut guards = Vec::with_capacity(pattern.non_string_guards.len());
+                    for guard in &pattern.non_string_guards {
+                        let lit = lower_string_literal(guard, ctx.dialect)?;
+                        guards.push(format!("({first_step}) @> {lit}::jsonb"));
+                    }
+                    let unnest = emit_where_exists_unnest(focus, iter_alias, ctx)?;
+                    let pred_sql = lower_expr(predicate, ctx)?;
+                    expr = format!(
+                        "({expr} OR (COALESCE({}, false) \
+                         AND EXISTS (SELECT 1 {unnest} WHERE {pred_sql})))",
+                        guards.join(" OR ")
+                    );
+                }
+                return Ok(if *negate {
+                    format!("NOT ({expr})")
+                } else {
+                    expr
+                });
+            }
             let unnest = emit_where_exists_unnest(focus, iter_alias, ctx)?;
             let pred_sql = lower_expr(predicate, ctx)?;
             let kw = if *negate { "NOT EXISTS" } else { "EXISTS" };
@@ -1913,12 +2439,17 @@ fn project_column(
     }
     if col.decode == ColumnDecode::Auto
         && col.ty == SqlType::Text
-        && let SqlExpr::JsonPath { root, path } = &col.expr
+        && let SqlExpr::JsonPath {
+            root,
+            path,
+            first_is_array,
+        } = &col.expr
         && !path.is_empty()
     {
-        let repr = lower_json_path_with(root, path, ctx.dialect, |d, base, segs| {
-            d.json_path_repr(base, segs)
-        });
+        let repr =
+            lower_json_path_with(root, path, *first_is_array, ctx.dialect, |d, base, segs| {
+                d.json_path_repr(base, segs)
+            });
         return Ok((repr, ColumnDecode::Json));
     }
     let expr_sql = lower_expr(&col.expr, ctx)?;
@@ -1955,6 +2486,9 @@ fn project_text(expr: &SqlExpr, lowered: &str, dialect: &dyn Dialect) -> String 
             }
         }
         SqlExpr::JsonPath { .. } | SqlExpr::Lit(_) => lowered.to_string(),
+        SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+            lowered.to_string()
+        }
         _ => dialect.cast(lowered, SqlType::Text),
     }
 }
@@ -2013,8 +2547,13 @@ fn lower_lit(v: &LitValue, dialect: &dyn Dialect) -> Result<String, SofError> {
     })
 }
 
-fn lower_json_path(root: &str, path: &JsonPath, dialect: &dyn Dialect) -> String {
-    lower_json_path_with(root, path, dialect, |d, base, segs| {
+fn lower_json_path(
+    root: &str,
+    path: &JsonPath,
+    first_is_array: Option<bool>,
+    dialect: &dyn Dialect,
+) -> String {
+    lower_json_path_with(root, path, first_is_array, dialect, |d, base, segs| {
         d.json_path_text(base, segs)
     })
 }
@@ -2025,6 +2564,7 @@ fn lower_json_path(root: &str, path: &JsonPath, dialect: &dyn Dialect) -> String
 fn lower_json_path_with(
     root: &str,
     path: &JsonPath,
+    first_is_array: Option<bool>,
     dialect: &dyn Dialect,
     access: impl Fn(&dyn Dialect, &str, &[&str]) -> String,
 ) -> String {
@@ -2101,8 +2641,9 @@ fn lower_json_path_with(
 
     // Multi-Field paths (no explicit Index) get an `array-first → plain`
     // coalesce — `[0]` is inserted after the first Field so that paths like
-    // `name.family` or `link.other.reference` traverse arrays of objects.
-    if field_count >= 2 && !already_indexed {
+    // `name.family` or `link.other.reference` traverse arrays of objects —
+    // unless the FHIR schema proves the first field is a non-array singleton.
+    if field_count >= 2 && !already_indexed && first_is_array != Some(false) {
         let array_segs: Vec<String> = path
             .0
             .iter()
@@ -2342,7 +2883,7 @@ fn emit_where_exists_unnest(
         if sqlite {
             Ok(format!("{} {alias}", emit_sqlite_unnest_source(source)?))
         } else {
-            let src = emit_pg_unnest_source(source)?;
+            let src = emit_pg_unnest_source_with_id(source, ctx.resource_id_col)?;
             Ok(format!(
                 "{}{} AS {alias}(value)",
                 ctx.dialect.lateral_keyword(),
@@ -2350,7 +2891,7 @@ fn emit_where_exists_unnest(
             ))
         }
     };
-    if let SqlExpr::JsonPath { root, path } = focus {
+    if let SqlExpr::JsonPath { root, path, .. } = focus {
         let segments = super::compile_view::split_path_into_segments(path);
         let fields = path
             .0
@@ -2370,6 +2911,7 @@ fn emit_where_exists_unnest(
                 let source = SqlExpr::JsonPath {
                     root: prev_root.clone(),
                     path: seg,
+                    first_is_array: None,
                 };
                 parts.push(one(&source, &alias)?);
                 prev_root = format!("{alias}.value");
@@ -2378,6 +2920,142 @@ fn emit_where_exists_unnest(
         }
     }
     Ok(format!("FROM {}", one(focus, iter_alias)?))
+}
+
+/// Emits `<root>->'<first field>'` for a focus path of plain field steps:
+/// the value a [`ContainsPattern`](super::ir::ContainsPattern) is tested on.
+fn emit_pg_first_focus_step(focus: &SqlExpr) -> Option<String> {
+    let SqlExpr::JsonPath { root, path, .. } = focus else {
+        return None;
+    };
+    if !path.0.iter().all(|s| matches!(s, PathStep::Field(_))) {
+        return None;
+    }
+    let PathStep::Field(first) = path.0.first()? else {
+        return None;
+    };
+    Some(format!("{root}->{}", pg_key_literal(first)))
+}
+
+/// Field names of `path` when every step is a plain field, else `None`.
+fn plain_field_names(path: &JsonPath) -> Option<Vec<&str>> {
+    path.0
+        .iter()
+        .map(|step| match step {
+            PathStep::Field(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PostgreSQL JSONB navigation expression (`->` for one step, `#>` for more).
+fn pg_jsonb_nav(root: &str, segs: &[&str]) -> String {
+    if segs.len() == 1 {
+        format!("{root}->{}", pg_key_literal(segs[0]))
+    } else {
+        format!("{root}#>{}", pg_path_array_literal(segs))
+    }
+}
+
+/// Builds a strict-mode PostgreSQL `jsonb_path_query_array` fallback expression
+/// that flattens a multi-step plain-field path `segs` (`segs.len() >= 2`) with
+/// exact 1-level unwrapping per step, matching the flattened element sequence
+/// and order of chained `LATERAL jsonb_array_elements(wrap(...))`:
+/// - each step applies
+///   `'strict $[*] ? (@.type() == "object" && exists(@."field"))."field"'`
+///   with `silent = true`, skipping non-objects (nested arrays, scalars, JSON
+///   `null`) and objects missing `"field"` without aborting evaluation of later
+///   array elements and without lax recursive array unwrapping;
+/// - then `'$[*][*]'` unwraps at most one array level per resulting value while
+///   preserving singleton objects, scalars, and JSON `null` as single elements
+///   and dropping empty arrays.
+///
+/// Only executed when a non-conformant row stores a JSON array in a `0..1`
+/// intermediate field; conformant rows take the direct `#>` fast path.
+/// Flattening collapses intermediate unnest boundaries (and thus per-intermediate
+/// `ordinality` restarts), so `compile_view` skips fusion whenever the clause's
+/// iteration scope reads `%rowIndex`.
+fn pg_jsonpath_chain_fallback(root: &str, segs: &[&str]) -> String {
+    debug_assert!(segs.len() >= 2);
+    let step_path = |seg: &str| {
+        let quoted_member =
+            serde_json::to_string(seg).expect("JSON-escaping a UTF-8 field name cannot fail");
+        pg_key_literal(&format!(
+            "strict $[*] ? (@.type() == \"object\" && exists(@.{quoted_member})).{quoted_member}"
+        ))
+    };
+    let (mut acc, remaining) = if segs.len() == 2 {
+        // For a 2-step path, the caller's `WHEN jsonb_typeof(root->p0) = 'array'`
+        // guard already proved step 0 is an array, so it is the initial sequence.
+        (pg_jsonb_nav(root, &segs[..1]), &segs[1..])
+    } else {
+        (format!("jsonb_build_array({root})"), segs)
+    };
+    for seg in remaining {
+        let path_lit = step_path(seg);
+        acc = format!(
+            "jsonb_path_query_array(jsonb_path_query_array({acc}, {path_lit}, '{{}}', true), '$[*][*]')"
+        );
+    }
+    acc
+}
+
+/// The `jsonb` array `jsonb_array_elements(...)` iterates for the value at
+/// `nav`: an array as stored, any other present value (object, scalar, JSON
+/// `null`) as a one-element array, and a missing value as `[]`.
+///
+/// `first_guard` is spliced in front of the first `WHEN` condition; callers
+/// pass [`pg_memoize_guard`] or an empty string.
+fn pg_array_or_singleton(first_guard: &str, nav: &str) -> String {
+    format!(
+        "(CASE WHEN {first_guard}jsonb_typeof({nav}) = 'array' THEN {nav} \
+         WHEN jsonb_typeof({nav}) IS NOT NULL THEN jsonb_build_array({nav}) \
+         ELSE '[]'::jsonb END)"
+    )
+}
+
+/// Emits the PostgreSQL `jsonb` array expression passed to
+/// `jsonb_array_elements(...)` for a plain-field path `segs` off `root`.
+///
+/// For a single step (`segs.len() == 1`), emits the standard `jsonb_typeof`
+/// array/singleton guard. For a fused multi-step path (`segs.len() >= 2`, e.g.
+/// `Condition.code.coding`), emits a type-guarded fast path when every
+/// intermediate step is a JSON object (the conformant FHIR shape, running zero
+/// set-returning functions for the intermediates) and falls back to
+/// [`pg_jsonpath_chain_fallback`] only when an intermediate holds a
+/// non-conformant JSON array. This yields the exact flattened element sequence
+/// of chained unnests; clauses whose scope observes `%rowIndex` are left
+/// unfused by `compile_view` so per-intermediate `ordinality` restarts are
+/// preserved.
+pub(super) fn emit_pg_plain_path_unnest_expr(
+    root: &str,
+    segs: &[&str],
+    memoize_guard: &str,
+) -> String {
+    debug_assert!(!segs.is_empty());
+    let leaf = pg_jsonb_nav(root, segs);
+    if segs.len() == 1 {
+        return pg_array_or_singleton(memoize_guard, &leaf);
+    }
+    let intermediates: Vec<String> = (1..segs.len())
+        .map(|prefix_len| pg_jsonb_nav(root, &segs[..prefix_len]))
+        .collect();
+    let type_tests = |json_type: &str, joiner: &str| {
+        intermediates
+            .iter()
+            .map(|prefix| format!("jsonb_typeof({prefix}) = '{json_type}'"))
+            .collect::<Vec<_>>()
+            .join(joiner)
+    };
+    let all_objects = type_tests("object", " AND ");
+    let any_array = type_tests("array", " OR ");
+    let conformant = pg_array_or_singleton("", &leaf);
+    let fallback = pg_jsonpath_chain_fallback(root, segs);
+    format!(
+        "(CASE WHEN {memoize_guard}{all_objects} THEN {conformant} \
+         WHEN {any_array} THEN {fallback} \
+         ELSE '[]'::jsonb END)"
+    )
 }
 
 /// Two-argument `json_each(<root>, '$.field')` over a field the schema says is
@@ -2402,7 +3080,19 @@ fn sqlite_array_unnest_source(root: &str, path: &JsonPath) -> Option<String> {
 /// single-element array; missing intermediates produce zero rows.
 /// Computed sources propagate lowering errors instead of becoming empty.
 fn emit_sqlite_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
-    if let SqlExpr::JsonPath { root, path } = source {
+    let id_fallback;
+    let source = match source {
+        SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+            id_fallback = SqlExpr::JsonPath {
+                root: "r.data".to_string(),
+                path: JsonPath(vec![PathStep::Field("id".to_string())]),
+                first_is_array: Some(false),
+            };
+            &id_fallback
+        }
+        other => other,
+    };
+    if let SqlExpr::JsonPath { root, path, .. } = source {
         let segments_owned: Vec<String> = path
             .0
             .iter()
@@ -2460,7 +3150,42 @@ fn emit_sqlite_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
 /// runtime.
 /// Computed sources propagate lowering errors instead of becoming empty.
 fn emit_pg_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
-    let raw = if let SqlExpr::JsonPath { root, path } = source {
+    emit_pg_unnest_source_with_id(source, super::compile_path::RESOURCE_ID_COLUMN)
+}
+
+fn emit_pg_unnest_source_with_id(
+    source: &SqlExpr,
+    resource_id_col: &'static str,
+) -> Result<String, SofError> {
+    emit_pg_unnest_source_with_id_pin(source, resource_id_col, false)
+}
+
+fn emit_pg_unnest_source_with_id_pin(
+    source: &SqlExpr,
+    resource_id_col: &'static str,
+    pin_root_id: bool,
+) -> Result<String, SofError> {
+    let id_fallback;
+    let source = match source {
+        SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+            id_fallback = SqlExpr::JsonPath {
+                root: "r.data".to_string(),
+                path: JsonPath(vec![PathStep::Field("id".to_string())]),
+                first_is_array: Some(false),
+            };
+            &id_fallback
+        }
+        other => other,
+    };
+    if pin_root_id
+        && let SqlExpr::JsonPath { root, path, .. } = source
+        && let Some(segs) = plain_field_names(path)
+        && segs.len() >= 2
+    {
+        let memoize_guard = pg_memoize_guard(pin_root_id, resource_id_col, root == "r.data");
+        return Ok(emit_pg_plain_path_unnest_expr(root, &segs, &memoize_guard));
+    }
+    let raw = if let SqlExpr::JsonPath { root, path, .. } = source {
         let segments: Vec<String> = path
             .0
             .iter()
@@ -2484,15 +3209,37 @@ fn emit_pg_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
         // are lowered as text via `->>`/`#>>`; an explicit `::jsonb` cast
         // re-parses the JSON text so the surrounding `jsonb_typeof` /
         // `jsonb_array_elements` operators type-check.
-        let mut ctx = ExprCtx::new(&super::dialect::PgDialect, 3);
+        let mut ctx = ExprCtx::new_with_resource_id(&super::dialect::PgDialect, 3, resource_id_col);
         let inner = lower_expr(source, &mut ctx)?;
         format!("({inner})::jsonb")
     };
-    Ok(format!(
-        "(CASE WHEN jsonb_typeof({raw}) = 'array' THEN {raw} \
-         WHEN jsonb_typeof({raw}) IS NOT NULL THEN jsonb_build_array({raw}) \
-         ELSE '[]'::jsonb END)"
-    ))
+    let reads_root_data = match source {
+        SqlExpr::JsonPath { root, .. } => root == "r.data",
+        _ => raw.contains("r.data"),
+    };
+    let memoize_guard = pg_memoize_guard(pin_root_id, resource_id_col, reads_root_data);
+    Ok(pg_array_or_singleton(&memoize_guard, &raw))
+}
+
+/// Condition spliced in front of a root unnest's first `WHEN` so PostgreSQL
+/// does not wrap the unnest in a `Memoize` node; empty when the unnest does
+/// not read `r.data` under a pinned `res.id`.
+///
+/// PostgreSQL estimates ndistinct=200 for `r.data` emitted by
+/// `Function Scan on jsonb_extract_path` (no pg_statistic entry), so it wraps
+/// `LATERAL jsonb_array_elements(...)` in a `Memoize` node keyed on the full
+/// resource JSONB. Every FHIR resource is unique, so that cache gets 0% hits
+/// while hashing and evicting megabytes of JSONB (especially on wide/TOASTed
+/// resources). Referencing `res.id` (unique per `(tenant_id, resource_type)`)
+/// adds a known-unique column to the lateral parameter set so the planner's
+/// own cost model rejects `Memoize` without disabling `enable_memoize`
+/// globally.
+fn pg_memoize_guard(pin_root_id: bool, resource_id_col: &str, reads_root_data: bool) -> String {
+    if pin_root_id && resource_id_col == "res.id" && reads_root_data {
+        format!("{resource_id_col} IS NOT DISTINCT FROM {resource_id_col} AND ")
+    } else {
+        String::new()
+    }
 }
 
 /// Lowers a [`SqlExpr::Boundary`] to a CASE expression. Decimal expands the
@@ -2786,6 +3533,7 @@ mod tests {
         SqlExpr::JsonPath {
             root: root.to_string(),
             path: JsonPath(steps),
+            first_is_array: None,
         }
     }
 
@@ -2829,11 +3577,32 @@ mod tests {
         }
     }
 
-    /// #2574: a PostgreSQL flat / `forEach` select unpacks the document once
-    /// per resource, and keeps its row predicates and ordering on the table.
+    /// #2574: a PostgreSQL flat multi-read / `forEach` select unpacks the
+    /// document once per resource through a parallel-safe `jsonb_extract_path`
+    /// lateral function scan, while a flat select with at most one `r.data`
+    /// read scans `resources r` directly. Row predicates and ordering always
+    /// stay on the table alias.
     #[test]
     fn postgres_selects_read_one_detoasted_copy_of_the_resource() {
-        let flat = project(scan(), json_path("r.data", vec![field("id")]));
+        let flat_multi = PlanNode::Project {
+            parent: Box::new(scan()),
+            columns: vec![
+                Column {
+                    name: "c".to_string(),
+                    expr: json_path("r.data", vec![field("id")]),
+                    collection: false,
+                    ty: SqlType::Text,
+                    decode: super::super::decode::ColumnDecode::Text,
+                },
+                Column {
+                    name: "g".to_string(),
+                    expr: json_path("r.data", vec![field("gender")]),
+                    collection: false,
+                    ty: SqlType::Text,
+                    decode: super::super::decode::ColumnDecode::Text,
+                },
+            ],
+        };
         let for_each = project(
             unnest(json_path("r.data", vec![field("name")])),
             json_path("r.data", vec![field("id")]),
@@ -2842,7 +3611,7 @@ mod tests {
             since: Some(3),
             ..Default::default()
         };
-        for mut plan in [flat, for_each] {
+        for mut plan in [flat_multi, for_each] {
             if let PlanNode::Project { parent, .. } = &mut plan {
                 let mut node = parent.as_mut();
                 while let PlanNode::LateralUnnest { parent, .. } = node {
@@ -2855,11 +3624,12 @@ mod tests {
             let pg = emit_plan(&plan, &PgDialect).unwrap().sql;
             assert!(
                 pg.contains(
-                    "FROM resources res\nCROSS JOIN LATERAL (SELECT res.data #> '{}' AS data, \
-                     res.id AS id OFFSET 0) r\n"
+                    "FROM resources res\nCROSS JOIN LATERAL jsonb_extract_path(res.data, \
+                     VARIADIC '{}'::text[]) AS r(data)\n"
                 ),
                 "{pg}"
             );
+            assert!(!pg.contains("OFFSET 0"), "{pg}");
             // Every document read goes through the copy, never the table.
             assert_eq!(pg.matches("res.data").count(), 1, "{pg}");
             assert!(pg.contains("r.data->>'id' AS \"c\""), "{pg}");
@@ -2882,6 +3652,22 @@ mod tests {
             assert!(!sqlite.contains("LATERAL"), "{sqlite}");
             assert!(sqlite.contains("r.last_updated >= ?3"), "{sqlite}");
         }
+
+        // Single-read flat select skips the lateral copy altogether on PG.
+        let mut flat_single = project(scan(), json_path("r.data", vec![field("gender")]));
+        if let PlanNode::Project { parent, .. } = &mut flat_single
+            && let PlanNode::Scan { filter, .. } = parent.as_mut()
+        {
+            *filter = since;
+        }
+        let pg_single = emit_plan(&flat_single, &PgDialect).unwrap().sql;
+        assert!(pg_single.contains("FROM resources r\n"), "{pg_single}");
+        assert!(!pg_single.contains("LATERAL"), "{pg_single}");
+        assert!(pg_single.contains("r.last_updated >= $3"), "{pg_single}");
+        assert!(
+            pg_single.contains("\nORDER BY r.last_updated, r.id COLLATE \"C\""),
+            "{pg_single}"
+        );
     }
 
     #[test]
@@ -2972,7 +3758,7 @@ mod tests {
             let sql = emit_plan(&plan, dialect).unwrap().sql;
             assert_eq!(sql.matches("WITH RECURSIVE").count(), 1, "{label}: {sql}");
             assert!(
-                sql.contains("rec_1(rid, node, ord_path, pkey)"),
+                sql.contains("rec_1(rid, node, ord_path, pkey, depth"),
                 "{label}: {sql}"
             );
             // The seed replays the enclosing forEach before descending.
@@ -3015,7 +3801,7 @@ mod tests {
             );
             // The parent CTE keeps the resource-level (empty) scope key.
             assert!(
-                sql.contains("rec_0(rid, node, ord_path, pkey)"),
+                sql.contains("rec_0(rid, node, ord_path, pkey, depth"),
                 "{label}: {sql}"
             );
         }
@@ -3102,6 +3888,142 @@ mod tests {
         for (label, dialect, _) in targets() {
             let sql = emit_plan(&plan, dialect).unwrap().sql;
             assert!(sql.contains("JOIN rec_0 ON"), "{label}: {sql}");
+        }
+    }
+
+    /// Every row a SQLite `repeat` CTE produces, seed or step, goes through
+    /// the guard that counts it and checks its level.
+    #[test]
+    fn sqlite_repeat_rows_all_pass_the_limit_guard() {
+        let each = unnest(json_path("r.data", vec![field("item")]));
+        let cases = [
+            (rec(scan(), "r.data", &[&["item"]], "rec_0"), "rec_0", 2),
+            (
+                rec(scan(), "r.data", &[&["item"], &["item"]], "rec_0"),
+                "rec_0",
+                4,
+            ),
+            (rec(each, "fe.value", &[&["item"]], "rec_1"), "rec_1", 2),
+        ];
+        for (body, alias, rows) in cases {
+            let keyed = alias == "rec_1";
+            let sql = emit_plan(
+                &project(body, link_of(&format!("{alias}.node"))),
+                &SqliteDialect,
+            )
+            .unwrap()
+            .sql;
+            let guard = format!("sof_repeat_guard('{alias}', ");
+            assert_eq!(sql.matches(&guard).count(), rows, "{sql}");
+            let seed_scope = if keyed {
+                "r.id, '' || '/' || "
+            } else {
+                "r.id, '', 0)"
+            };
+            assert!(sql.contains(&format!("{guard}{seed_scope}")), "{sql}");
+            let step_scope = if keyed {
+                format!("{alias}.rid, {alias}.pkey, {alias}.depth) AS depth")
+            } else {
+                format!("{alias}.rid, '', {alias}.depth) AS depth")
+            };
+            assert!(sql.contains(&format!("{guard}{step_scope}")), "{sql}");
+            assert!(sql.contains(", depth) AS (\n"), "{sql}");
+            assert!(!sql.contains("seen"), "{sql}");
+        }
+    }
+
+    /// A PostgreSQL `repeat` CTE counts the nodes of each traversal level by
+    /// level and refuses the level that passes a limit.
+    #[test]
+    fn postgres_repeat_counts_nodes_per_traversal_and_checks_the_level() {
+        let each = unnest(json_path("r.data", vec![field("item")]));
+        let cases = [
+            (rec(scan(), "r.data", &[&["item"]], "rec_0"), "rec_0", false),
+            (
+                rec(scan(), "r.data", &[&["item"], &["item"]], "rec_0"),
+                "rec_0",
+                false,
+            ),
+            (rec(each, "fe.value", &[&["item"]], "rec_1"), "rec_1", true),
+        ];
+        for (body, alias, keyed) in cases {
+            let sql = emit_plan(
+                &project(body, link_of(&format!("{alias}.node"))),
+                &PgDialect,
+            )
+            .unwrap()
+            .sql;
+            assert!(sql.contains(", depth, seen) AS (\n"), "{sql}");
+            let (seed_partition, step_partition) = if keyed {
+                (
+                    "s.rid, s.pkey".to_string(),
+                    format!("{alias}.rid, {alias}.pkey"),
+                )
+            } else {
+                ("s.rid".to_string(), format!("{alias}.rid"))
+            };
+            assert!(
+                sql.contains(&format!(
+                    "SELECT s.*, 1::bigint AS depth, CASE WHEN count(*) OVER (PARTITION BY \
+                     {seed_partition}) > {MAX_REPEAT_NODES} THEN "
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "CASE WHEN {alias}.depth + 1 >= {MAX_REPEAT_DEPTH} THEN "
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "CASE WHEN {alias}.seen + count(*) OVER (PARTITION BY {step_partition}) > \
+                     {MAX_REPEAT_NODES} THEN "
+                )),
+                "{sql}"
+            );
+            // One non-recursive and one recursive term, so the window of the
+            // recursive term spans the whole level.
+            let cte = sql.split("\n)\nSELECT").next().unwrap();
+            assert_eq!(cte.matches(&format!("FROM {alias}")).count(), 1, "{sql}");
+            for message in [repeat_depth_message(), repeat_nodes_message()] {
+                assert!(
+                    sql.contains(&format!("('{REPEAT_LIMIT_MARKER}{message}' || left(")),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_limit_error_from_the_database_is_read_back_as_a_refusal() {
+        let nodes = repeat_nodes_message();
+        let depth = repeat_depth_message();
+        for (text, message) in [
+            (format!("row error: {REPEAT_LIMIT_MARKER}{nodes}"), &nodes),
+            (
+                format!(
+                    "ERROR (SQLSTATE 22P02): invalid input syntax for type bigint: \
+                     \"{REPEAT_LIMIT_MARKER}{depth}\""
+                ),
+                &depth,
+            ),
+            (
+                format!("Error: {REPEAT_LIMIT_MARKER}{nodes} :\nvisit@:12:5"),
+                &nodes,
+            ),
+        ] {
+            match repeat_limit_refusal(&text) {
+                Some(SofError::InvalidViewDefinition(got)) => assert_eq!(&got, message),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        for text in [
+            "row error: malformed JSON".to_string(),
+            format!("{REPEAT_LIMIT_MARKER}something else"),
+            nodes.clone(),
+        ] {
+            assert!(repeat_limit_refusal(&text).is_none(), "{text}");
         }
     }
 
@@ -3360,6 +4282,7 @@ mod tests {
                         iter_alias: "w0".to_string(),
                         predicate: Box::new(json_path("w0.value", vec![n()])),
                         negate: false,
+                        contains_pattern: None,
                     }),
                     json_path("r.data", vec![]),
                 ),
@@ -3436,6 +4359,7 @@ mod tests {
                         iter_alias: "w0".to_string(),
                         predicate: Box::new(binop(BinOp::Eq, url(), lit(value))),
                         negate: false,
+                        contains_pattern: None,
                     }),
                     id(),
                 ),
@@ -3767,6 +4691,7 @@ mod tests {
             iter_alias: "w1".to_string(),
             predicate: Box::new(SqlExpr::Lit(LitValue::Bool(true))),
             negate: false,
+            contains_pattern: None,
         };
         let join = SqlExpr::JoinAggregate {
             outer_focus: Box::new(invalid_focus.clone()),
@@ -3899,6 +4824,7 @@ mod tests {
                     lit("8480-6"),
                 )),
                 negate: false,
+                contains_pattern: None,
             }),
             json_path("r.data", vec![field("id")]),
         )
@@ -3933,9 +4859,13 @@ mod tests {
         assert!(pg.contains("AS w0_0(value), "), "{pg}");
         assert!(pg.contains("AS w0_1(value), "), "{pg}");
         assert!(pg.contains("AS w0(value) WHERE "), "{pg}");
-        // The only `#>` is the scan's whole-document read; no step is a path.
-        assert_eq!(pg.matches("#>").count(), 1, "{pg}");
-        assert!(pg.contains("res.data #> '{}' AS data"), "{pg}");
+        // No step is a multi-segment `#>` path, and the scan unpacks once via
+        // `jsonb_extract_path`.
+        assert_eq!(pg.matches("#>").count(), 0, "{pg}");
+        assert!(
+            pg.contains("jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)"),
+            "{pg}"
+        );
     }
 
     #[test]

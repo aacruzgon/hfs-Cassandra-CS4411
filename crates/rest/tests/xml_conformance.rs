@@ -1073,3 +1073,354 @@ mod mixed_format {
         assert_eq!(body["active"], true);
     }
 }
+
+// =============================================================================
+// Narrative Tests
+// =============================================================================
+
+/// GHSA-h2vw-29cv-v5v5: a browser renders `application/fhir+xml` as a
+/// document, and the narrative `div` is the one string of a resource written
+/// into it as markup.
+mod narrative {
+    use super::*;
+
+    const HOSTILE_DIV: &str = "<div xmlns=\"http://www.w3.org/1999/xhtml\">\
+        <p onclick=\"alert(1)\">Seen</p>\
+        <script>fetch('/Patient')</script>\
+        <a href=\"javascript:alert(1)\">link</a></div>";
+
+    fn assert_inert(xml: &str) {
+        assert!(!xml.contains("<script"), "script in {xml}");
+        assert!(!xml.contains("onclick"), "event handler in {xml}");
+        assert!(!xml.contains("javascript:"), "script URL in {xml}");
+        assert!(
+            xml.contains(
+                "<div xmlns=\"http://www.w3.org/1999/xhtml\"><p>Seen</p><a>link</a></div>"
+            ),
+            "narrative text lost in {xml}"
+        );
+    }
+
+    async fn seed_hostile_patient(backend: &SqliteBackend) {
+        backend
+            .create(
+                &test_tenant(),
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "hostile",
+                    "text": {"status": "generated", "div": HOSTILE_DIV},
+                    "name": [{"family": "Hostile"}]
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("Failed to seed patient");
+    }
+
+    #[tokio::test]
+    async fn test_read_as_xml_writes_only_allowed_narrative() {
+        let (server, backend) = create_test_server().await;
+        seed_hostile_patient(&backend).await;
+
+        let response = server
+            .get("/Patient/hostile")
+            .add_query_param("_format", "xml")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .await;
+
+        response.assert_status_ok();
+        assert_inert(&response.text());
+    }
+
+    #[tokio::test]
+    async fn test_search_bundle_as_xml_writes_only_allowed_narrative() {
+        let (server, backend) = create_test_server().await;
+        seed_hostile_patient(&backend).await;
+
+        let response = server
+            .get("/Patient")
+            .add_query_param("family", "Hostile")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(ACCEPT, HeaderValue::from_static("application/fhir+xml"))
+            .await;
+
+        response.assert_status_ok();
+        let xml = response.text();
+        assert!(xml.contains("<Bundle"), "{xml}");
+        assert_inert(&xml);
+    }
+
+    /// The same narrative sent as XML is stored through the XML reader and
+    /// comes back the same way.
+    #[tokio::test]
+    async fn test_narrative_written_as_xml_is_read_back_inert() {
+        let (server, _backend) = create_test_server().await;
+
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Patient xmlns="http://hl7.org/fhir">
+  <id value="hostile-xml"/>
+  <text><status value="generated"/>{HOSTILE_DIV}</text>
+</Patient>"#
+        );
+        server
+            .put("/Patient/hostile-xml")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/fhir+xml"),
+            )
+            .add_header(ACCEPT, HeaderValue::from_static("application/fhir+xml"))
+            .bytes(Bytes::from(body))
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        let response = server
+            .get("/Patient/hostile-xml")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(ACCEPT, HeaderValue::from_static("application/fhir+xml"))
+            .await;
+
+        response.assert_status_ok();
+        assert_inert(&response.text());
+    }
+
+    /// A `div` that is not one XHTML element used to fail the whole response.
+    /// It is written as text, so the search that returns it still answers.
+    #[tokio::test]
+    async fn test_malformed_narrative_does_not_break_the_bundle() {
+        let (server, backend) = create_test_server().await;
+        backend
+            .create(
+                &test_tenant(),
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "malformed",
+                    "text": {
+                        "status": "generated",
+                        "div": "</div></text><active value=\"true\"/><text><div><p>open"
+                    },
+                    "name": [{"family": "Malformed"}]
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("Failed to seed patient");
+
+        let response = server
+            .get("/Patient")
+            .add_query_param("family", "Malformed")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(ACCEPT, HeaderValue::from_static("application/fhir+xml"))
+            .await;
+
+        response.assert_status_ok();
+        let xml = response.text();
+        assert!(
+            !xml.contains("<active"),
+            "element from the narrative in {xml}"
+        );
+        assert!(
+            xml.contains("&lt;/div&gt;&lt;/text&gt;&lt;active value="),
+            "narrative not written as text in {xml}"
+        );
+    }
+
+    /// The second barrier: a FHIR response opened as a document may not run
+    /// scripts or act as the server's origin, in either format.
+    #[tokio::test]
+    async fn test_fhir_responses_are_inert_documents() {
+        let (server, backend) = create_test_server().await;
+        seed_hostile_patient(&backend).await;
+
+        for path in [
+            "/Patient/hostile?_format=xml",
+            "/Patient/hostile",
+            "/Patient?family=Hostile&_format=xml",
+            "/metadata",
+            "/Patient/missing?_format=xml",
+        ] {
+            let response = server
+                .get(path)
+                .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+                .await;
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_string())
+            };
+            assert_eq!(
+                header("x-content-type-options").as_deref(),
+                Some("nosniff"),
+                "{path}"
+            );
+            assert_eq!(
+                header("content-security-policy").as_deref(),
+                Some(helios_rest::routing::fhir_routes::FHIR_CONTENT_SECURITY_POLICY),
+                "{path}"
+            );
+        }
+    }
+}
+
+// =============================================================================
+// Batch and Transaction Tests
+// =============================================================================
+
+mod bundle {
+    use super::*;
+
+    /// A Bundle of `bundle_type` that creates one Patient per `families` and
+    /// updates `Patient/put-1`.
+    fn bundle_xml(bundle_type: &str, families: &[&str]) -> String {
+        let creates: String = families
+            .iter()
+            .map(|family| {
+                format!(
+                    r#"<entry>
+    <resource><Patient><name><family value="{family}"/></name></Patient></resource>
+    <request><method value="POST"/><url value="Patient"/></request>
+  </entry>"#
+                )
+            })
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Bundle xmlns="http://hl7.org/fhir">
+  <type value="{bundle_type}"/>
+  {creates}
+  <entry>
+    <resource><Patient><id value="put-1"/><active value="true"/></Patient></resource>
+    <request><method value="PUT"/><url value="Patient/put-1"/></request>
+  </entry>
+</Bundle>"#
+        )
+    }
+
+    async fn post_bundle(
+        server: &TestServer,
+        content_type: &'static str,
+        body: impl Into<Bytes>,
+    ) -> axum_test::TestResponse {
+        server
+            .post("/")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(CONTENT_TYPE, HeaderValue::from_static(content_type))
+            .bytes(body.into())
+            .await
+    }
+
+    async fn assert_processed(bundle_type: &str, content_type: &'static str) {
+        let (server, backend) = create_test_server().await;
+
+        let response = post_bundle(
+            &server,
+            content_type,
+            bundle_xml(bundle_type, &["One", "Two"]),
+        )
+        .await;
+
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+        let answer: Value = response.json();
+        assert_eq!(answer["type"], format!("{bundle_type}-response"));
+        let entries = answer["entry"].as_array().expect("entries");
+        assert_eq!(entries.len(), 3, "{answer}");
+        for entry in entries {
+            let status = entry["response"]["status"].as_str().unwrap_or_default();
+            assert!(status.starts_with("201"), "{answer}");
+        }
+
+        // What was stored is what the XML said, with JSON types.
+        let tenant = test_tenant();
+        for (entry, family) in entries.iter().zip(["One", "Two"]) {
+            let location = entry["response"]["location"].as_str().expect("location");
+            let id = location
+                .split("Patient/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .expect("id in location");
+            let stored = backend
+                .read(&tenant, "Patient", id)
+                .await
+                .expect("read")
+                .expect("created patient");
+            assert_eq!(stored.content()["resourceType"], "Patient");
+            assert_eq!(stored.content()["name"][0]["family"], family);
+        }
+        let updated = backend
+            .read(&tenant, "Patient", "put-1")
+            .await
+            .expect("read")
+            .expect("updated patient");
+        assert_eq!(updated.content()["active"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn test_xml_batch_is_processed() {
+        assert_processed("batch", "application/fhir+xml").await;
+    }
+
+    #[tokio::test]
+    async fn test_xml_transaction_is_processed() {
+        assert_processed("transaction", "application/fhir+xml; charset=utf-8").await;
+    }
+
+    #[tokio::test]
+    async fn test_unreadable_xml_bundle_is_400_and_not_called_json() {
+        let (server, _backend) = create_test_server().await;
+
+        for body in [
+            &b"<Bundle xmlns=\"http://hl7.org/fhir\"><type value="[..],
+            &b"<Bundle xmlns=\"http://hl7.org/fhir\"><type value=\"\xff\"/></Bundle>"[..],
+        ] {
+            let response =
+                post_bundle(&server, "application/fhir+xml", Bytes::from_static(body)).await;
+            let text = response.text();
+            assert_eq!(response.status_code(), StatusCode::BAD_REQUEST, "{text}");
+            assert!(text.contains("OperationOutcome"), "{text}");
+            assert!(text.contains("XML"), "{text}");
+            assert!(!text.contains("Invalid JSON"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_xml_that_is_not_a_bundle_is_refused() {
+        let (server, _backend) = create_test_server().await;
+
+        let response = post_bundle(&server, "application/fhir+xml", patient_xml("Single")).await;
+
+        response.assert_status(StatusCode::BAD_REQUEST);
+        assert!(
+            response.text().contains("Expected Bundle, got Patient"),
+            "{}",
+            response.text()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_bundle_is_still_read_as_json() {
+        let (server, _backend) = create_test_server().await;
+
+        let response = post_bundle(
+            &server,
+            "application/fhir+json",
+            json!({"resourceType": "Bundle", "type": "batch", "entry": []}).to_string(),
+        )
+        .await;
+
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+    }
+}

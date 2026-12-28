@@ -98,7 +98,36 @@ pub struct AuditResponseContext {
     pub patient_reference: Option<String>,
 }
 
+/// The reason a handler gave for refusing a request with `403`, placed in the
+/// response extensions by whatever renders the refusal.
+///
+/// [`audit_middleware`] records it as the `outcomeDesc` of the event it writes
+/// for that response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForbiddenReason(pub String);
+
+impl ForbiddenReason {
+    /// The most characters of a refusal an audit event records. The text can
+    /// quote values the request supplied.
+    pub const MAX_CHARS: usize = 512;
+
+    /// The reason as an audit event records it: its first
+    /// [`Self::MAX_CHARS`] characters.
+    pub fn capped(&self) -> String {
+        self.0.chars().take(Self::MAX_CHARS).collect()
+    }
+}
+
+/// Marks a `403` response whose refusal [`audit_middleware`] recorded with
+/// its [`ForbiddenReason`], so that an outer layer does not record the same
+/// refusal again (#3500).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenialRecorded;
+
 /// Axum middleware function that records audit events for FHIR operations.
+///
+/// A `403` whose response carries a [`ForbiddenReason`] is recorded with that
+/// reason as its `outcomeDesc`, and the response is marked [`DenialRecorded`].
 ///
 /// Register with:
 /// ```rust,ignore
@@ -126,15 +155,25 @@ pub async fn audit_middleware(
     }
 
     let resource_id = extract_resource_id(&path);
+    let compartment_search =
+        matches!(method.as_str(), "GET" | "HEAD") && balp::is_compartment_search_path(&path);
     let query_params = request.uri().query().map(parse_query_params);
     let agent = request.extensions().get::<AuditAgent>().cloned();
     let tenant = AuditTenant::default();
     request.extensions_mut().insert(tenant.clone());
 
     // Execute the actual handler
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
     let status = response.status().as_u16();
     let audit_ctx = response.extensions().get::<AuditResponseContext>().cloned();
+    let forbidden_reason = if status == 403 {
+        response
+            .extensions()
+            .get::<ForbiddenReason>()
+            .map(ForbiddenReason::capped)
+    } else {
+        None
+    };
 
     let mut resource_type = resource_type;
     let mut resource_id = resource_id;
@@ -172,10 +211,15 @@ pub async fn audit_middleware(
         .action(action)
         .outcome(outcome);
 
-    if let Some(rt) = &resource_type {
-        if let Some(rid) = &resource_id {
-            builder = builder.resource(rt, rid);
-        }
+    // A compartment search reads the target type, not the resource that names
+    // the compartment, so it records no resource entity.
+    let entity = if compartment_search {
+        None
+    } else {
+        resource_type.as_deref().zip(resource_id.as_deref())
+    };
+    if let Some((rt, rid)) = entity {
+        builder = builder.resource(rt, rid);
     }
     if let Some(pr) = patient_ref {
         builder = builder.patient(pr);
@@ -185,6 +229,10 @@ pub async fn audit_middleware(
     }
     if let Some(t) = tenant.get() {
         builder = builder.tenant(t);
+    }
+    if let Some(reason) = forbidden_reason {
+        builder = builder.outcome_desc(reason);
+        response.extensions_mut().insert(DenialRecorded);
     }
 
     state.sink.record(builder.build()).await;
@@ -329,6 +377,15 @@ mod tests {
         let params = parse_query_params("");
         // Empty string produces one entry with empty key
         assert!(params.is_empty() || params[0].0.is_empty());
+    }
+
+    #[test]
+    fn test_forbidden_reason_is_capped_by_characters() {
+        let short = ForbiddenReason("the `system/reindex` scope is required".to_string());
+        assert_eq!(short.capped(), short.0);
+
+        let long = ForbiddenReason("é".repeat(ForbiddenReason::MAX_CHARS + 10));
+        assert_eq!(long.capped().chars().count(), ForbiddenReason::MAX_CHARS);
     }
 
     #[test]

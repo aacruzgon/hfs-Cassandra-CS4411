@@ -57,7 +57,7 @@ every variant helios-fhir is built with (#2051).
 | `/ui/resources` | GET | Resources workspace — type rail, search, edit modal |
 | `/ui/editor` | GET | Standalone schema-driven resource editor |
 | `/ui/editor/render` | POST | Applies every structural mutation and re-renders; the document rides with the request |
-| `/ui/editor/expand` | GET | ValueSet expansion proxy to `HFS_TERMINOLOGY_SERVER` |
+| `/ui/editor/expand` | GET | ValueSet expansion proxy to `HFS_TERMINOLOGY_SERVER`. Answers `204` with no terminology server, and for a caller who may not search `ValueSet` (#3773) |
 | `/ui/queries` | GET | Saved queries + visual search builder |
 | `/ui/queries/params` | GET | Per-type search-parameter catalog (datalist) |
 | `/ui/search` | GET | Natural-language search — **only registered when NL search is enabled** |
@@ -71,7 +71,7 @@ every variant helios-fhir is built with (#2051).
 | `/ui/version` | POST | Persists the sidebar FHIR-version choice, redirects back |
 | `/ui/tenant`, `/ui/tenant/options` | POST/GET | Tenant selector |
 | `/ui/login` | GET | Interactive login (#1449): starts Authorization Code + PKCE, redirects to the IdP. 404 unless `HFS_UI_LOGIN_CLIENT_ID` is set |
-| `/ui/callback` | GET | The IdP's redirect back: verifies `state`, exchanges the code, sets the `hfs_session` cookie |
+| `/ui/callback` | GET | The IdP's redirect back: verifies `state`, exchanges the code, sets the session cookie (`__Host-hfs_session`; `hfs_session` when `HFS_UI_LOGIN_COOKIE_SECURE=false`) |
 | `/ui/logout` | POST | Ends the session (and the IdP's, via end-session); the account menu's Sign out form posts here |
 | `/ui/assets/*` | GET | Embedded htmx, CSS, JS, fonts, logo |
 
@@ -247,12 +247,12 @@ The UI reads no configuration of its own; `hfs` passes it in at `mount()`.
 | Variable | Effect on the UI |
 |---|---|
 | `HFS_DATA_DIR` | Spec bundle behind the SearchParameter / CompartmentDefinition viewers |
-| `HFS_TERMINOLOGY_SERVER` | Backs `/ui/editor/expand` (binding lookups in the editor) |
+| `HFS_TERMINOLOGY_SERVER` | Backs `/ui/editor/expand` (binding lookups in the editor). The UI asks it with the server's own credentials, so each lookup is made only for a caller who may search the kind (`terminology_access::current()`): everyone with authentication off, nobody in the bearer-only posture, and a signed-in session with an unrestricted Search grant on `ValueSet` (or `ConceptMap`, for the SQL Library lookup). Without the grant `/ui/editor/expand` answers `204` and the bound field stays a plain input (#3773) |
 | `HFS_NL_SEARCH_ENABLED` | Registers `/ui/search` and the NL toggle |
 | `HFS_NL_SEARCH_API_KEY` | Whether NL search is configured vs. showing its setup state |
 | `HFS_NL_SEARCH_MODEL` | Shown in the setup state |
 | `HFS_OUTBOUND_BEARER_TOKEN` | Credentials for the UI's self-call (below) |
-| `HFS_UI_LOGIN_CLIENT_ID` | Enables the browser sign-in (#1449). With auth on and this unset, browser-originated FHIR calls are refused and the shell shows a bearer-only notice on every page (#1560); the Tenants and Import routes, whose handlers act on storage directly, the Bulk Export routes, the SQL Export workspace and the preference writes (`/ui/version`, saved views and queries) answer `401` with that notice instead of acting for an anonymous caller or keeping its settings under the shared `l2:` document (#1619, #2692, #2802). The pages that stay open neither read nor write that document: they render from the server defaults and remember no rail or chart selection (#2802). Every other self-call made for an anonymous caller carries no credential, so the API answers it `401` (#2692). With the sign-in installed, the Tenants and Import routes also require the session token to carry a `system/*` scope with the method bit (`r` view, `c` create, `d` delete), as `/admin/tenants` does; otherwise `403` |
+| `HFS_UI_LOGIN_CLIENT_ID` | Enables the browser sign-in (#1449). With auth on and this unset, browser-originated FHIR calls are refused and the shell shows a bearer-only notice on every page (#1560); the Tenants and Import routes, whose handlers act on storage directly, the Bulk Export routes, the SQL Export workspace and the preference writes (`/ui/version`, saved views and queries) answer `401` with that notice instead of acting for an anonymous caller or keeping its settings under the shared `l2:` document (#1619, #2692, #2802). The pages that stay open neither read nor write that document: they render from the server defaults and remember no rail or chart selection (#2802). They also show no tenant figures read from process state: Home renders without totals, picker counts or a chart under a `withheld` notice line and does not poll, and the Resources and Search type rails carry no counts (#2935). Every other self-call made for an anonymous caller carries no credential, so the API answers it `401` (#2692). With the sign-in installed, the Tenants and Import routes also require the session token to carry a `system/*` scope with the method bit (`r` view, `c` create, `d` delete), as `/admin/tenants` does; otherwise `403` |
 | `HFS_DEFAULT_TENANT`, `HFS_DEFAULT_FHIR_VERSION` | Defaults for the sidebar selectors |
 
 ### Conformance data comes over HTTP, from the server itself
@@ -274,6 +274,17 @@ through the service token (`pages/compartments-degraded.html`, covered by
 `e2e/tests/auth/degraded.spec.ts`). A short-lived auto-minted token is the
 planned follow-up (`crates/auth/src/outbound.rs`).
 
+The two registries are cached per tenant and FHIR version (`SpCatalog`,
+`CompartmentCatalog`), but only for the tenant the answer was produced for
+(#2801). The FHIR API answers a self-call for the tenant in the token's claim
+and ignores a differing `X-Tenant-ID` unless strict validation is on. A read
+is cached under the selected tenant only when the session's verified token is
+bound to that tenant and the request sent no `Authorization` header of its
+own. Any other read (a `system/*.r` session that selected another tenant, a
+forwarded bearer) is fetched for that request and not kept, and its
+`?refresh=1` drops nothing. Pass `rt.catalog()` (`RequestTenant::catalog`)
+to the catalogs, never `&rt.id`.
+
 ### Per-user preferences
 
 Theme, nav state, FHIR version, tenant, saved/recent queries, and — since
@@ -285,7 +296,10 @@ the full semantics. The server renders each rail's "Recently used" group
 from `recent`; Compartments is the one exception — it remembers only `last`,
 no group, since its 4-5 definitions would make one noise. With no settings
 store configured there is nothing to render or restore, and every rail opens
-on its page default. A rail's filter box applies to the "Recently used" group
+on its page default. A page opened by a request from another site
+(`cross_site::is_foreign_read`) shows the selection its URL names and records
+nothing: neither the rail's `last`/`recent` nor the Home chart selection
+(#3663). A rail's filter box applies to the "Recently used" group
 as well as the list (a term matching nothing hides the group and its divider):
 the SQL and Search Parameters rails filter server-side and swap the list and
 group via htmx as you type (View Definitions also swaps its pagination, and the
@@ -348,6 +362,11 @@ across every storage backend.
 - Assets are served with `Cache-Control: no-cache` plus a content ETag: unchanged
   assets 304, rebuilt ones always re-fetch. Don't "fix" a stale asset with a
   cache-busting query string.
+- Every `fetch` in `assets/*.js` that reads (no `method`, or `method: "GET"`)
+  must pass `cache: "no-store"` (#3765): the tenant is a request header, so the
+  browser's cache key has neither the tenant nor the session, and Back could
+  show another tenant's rows. `script_reads_skip_the_http_cache` in
+  `tests/router_http.rs` enforces it.
 - `AutoVaryLayer` emits `Vary: HX-Request` so a cache never serves a fragment for
   a hard navigation. A new handler that reads `HX-Request` gets this for free by
   being on this router — don't hand-roll the header.

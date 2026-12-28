@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -20,6 +20,8 @@ use crate::search::{
     SearchParameterRegistry, TenantSearchRegistries,
 };
 
+use crate::sof::sqlite::WatchedConnection;
+
 use super::schema;
 
 /// The query shared by both stored-SearchParameter loader variants below.
@@ -32,16 +34,24 @@ const STORED_SEARCH_PARAMS_QUERY: &str = "SELECT data FROM resources \
 /// loader variants below (which return `None`/`Err` instead of an empty
 /// result, so callers never mistake "could not even ask" for "asked, and
 /// there is genuinely nothing").
+///
+/// An error SQLite reports while stepping (an interrupt, a lock conflict) ends
+/// the iteration early, so it is returned: the definitions read so far are not
+/// the tenant's whole overlay and must not be cached as if they were.
 fn parse_stored_search_params(
     rows: impl Iterator<Item = rusqlite::Result<Vec<u8>>>,
     fhir_version: FhirVersion,
-) -> Vec<SearchParameterDefinition> {
+) -> rusqlite::Result<Vec<SearchParameterDefinition>> {
     use crate::search::registry::{SearchParameterSource, SearchParameterStatus};
 
     let loader = SearchParameterLoader::new(fhir_version);
     let mut defs = Vec::new();
     for row in rows {
-        let Ok(data) = row else { continue };
+        let data = match row {
+            Ok(data) => data,
+            Err(e) if e.sqlite_error_code().is_some() => return Err(e),
+            Err(_) => continue,
+        };
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(&data) else {
             continue;
         };
@@ -52,7 +62,7 @@ fn parse_stored_search_params(
             }
         }
     }
-    defs
+    Ok(defs)
 }
 
 /// Reads a tenant's stored (POSTed) active SearchParameter definitions from the
@@ -93,7 +103,13 @@ fn load_tenant_stored_params(
             return None;
         }
     };
-    Some(parse_stored_search_params(rows, fhir_version))
+    match parse_stored_search_params(rows, fhir_version) {
+        Ok(defs) => Some(defs),
+        Err(e) => {
+            tracing::warn!("SearchParameter loader: read failed: {e}");
+            None
+        }
+    }
 }
 
 /// Reads a tenant's stored (POSTed) active SearchParameter definitions using
@@ -117,7 +133,31 @@ pub(crate) fn load_tenant_stored_params_with_conn(
 ) -> rusqlite::Result<Vec<SearchParameterDefinition>> {
     let mut stmt = conn.prepare(STORED_SEARCH_PARAMS_QUERY)?;
     let rows = stmt.query_map([tenant_id], |row| row.get::<_, Vec<u8>>(0))?;
-    Ok(parse_stored_search_params(rows, fhir_version))
+    parse_stored_search_params(rows, fhir_version)
+}
+
+/// The outcome of work whose caller stopped waiting before it started. Nobody
+/// is left to read it.
+fn abandoned_error() -> crate::error::StorageError {
+    crate::error::StorageError::Backend(BackendError::Timeout {
+        backend_name: "sqlite".to_string(),
+        message: "the caller stopped waiting before the work started".to_string(),
+    })
+}
+
+/// How long a background loop waits for a pooled connection before it skips
+/// its tick (#3775). See [`SqliteBackend::run_background`].
+pub(super) const BACKGROUND_ACQUIRE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(1);
+
+/// What happens to blocking SQLite work when the future awaiting it is
+/// dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnDrop {
+    /// Its statements are interrupted. For closures that only read.
+    Interrupt,
+    /// It runs to its end. For closures that write.
+    Finish,
 }
 
 /// Counter for generating unique in-memory database names.
@@ -134,6 +174,29 @@ pub(crate) fn connection_cache_kb() -> i64 {
         .unwrap_or(65536)
 }
 
+/// `HFS_SQLITE_MEMORY_MAX_MB`: the most an in-memory database may hold, in
+/// MiB. Unset, empty, zero or not a number leaves SQLite's limit of 1 GiB.
+fn memory_max_mb_from_env() -> Option<u64> {
+    parse_memory_max_mb(std::env::var("HFS_SQLITE_MEMORY_MAX_MB").ok().as_deref())
+}
+
+fn parse_memory_max_mb(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|mb| *mb > 0)
+}
+
+/// Sets the size limit of the in-memory database `conn` is connected to and
+/// returns the limit now in force, in bytes. The limit belongs to the
+/// database, not the connection: every pooled connection sees it. SQLite does
+/// not lower it below what the database already holds.
+fn set_memory_size_limit(conn: &rusqlite::Connection, max_mb: u64) -> rusqlite::Result<i64> {
+    let mut limit = i64::try_from(max_mb.saturating_mul(1024 * 1024)).unwrap_or(i64::MAX);
+    conn.file_control(
+        Some(rusqlite::MAIN_DB),
+        rusqlite::FileControl::SizeLimit(&mut limit),
+    )?;
+    Ok(limit)
+}
+
 /// SQLite backend for FHIR resource storage.
 ///
 /// Cloning is cheap — the pool and the registries are shared handles — and
@@ -147,6 +210,10 @@ pub struct SqliteBackend {
     /// The `-wal` file next to a file database, watched by WAL maintenance
     /// without taking a pooled connection (#2025). `None` in memory.
     wal_path: Option<std::path::PathBuf>,
+    /// Set while a tenant purge has committed and no checkpoint has truncated
+    /// the `-wal` file since, so the purged rows may still be readable there
+    /// (#3667). Shared by every clone of the backend.
+    purge_truncate_owed: Arc<AtomicBool>,
     /// Per-tenant search parameter registries: a shared base (embedded + spec +
     /// custom) plus each tenant's stored (POSTed) overlay, built lazily.
     registries: Arc<TenantSearchRegistries>,
@@ -203,6 +270,19 @@ pub struct SqliteBackendConfig {
     /// The SQLite search_index and resource_fts tables will not be populated.
     #[serde(default)]
     pub search_offloaded: bool,
+
+    /// The most an in-memory database may hold, in MiB. `None` reads
+    /// `HFS_SQLITE_MEMORY_MAX_MB`, and without that keeps SQLite's own limit
+    /// of 1 GiB. A write that would grow the database past the limit fails
+    /// with `SQLITE_FULL`. Ignored for a file database.
+    #[serde(default)]
+    pub memory_max_mb: Option<u64>,
+
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// extended multi-table / `IN` / `OR` clinical code `search_index`
+    /// prefiltering with a 20,000-row candidate cap.
+    #[serde(default = "default_sof_multitable_prefilter")]
+    pub sof_multitable_prefilter: bool,
 }
 
 fn default_max_connections() -> u32 {
@@ -232,6 +312,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_sof_multitable_prefilter() -> bool {
+    crate::sof::DEFAULT_SOF_MULTITABLE_PREFILTER
+}
+
 impl Default for SqliteBackendConfig {
     fn default() -> Self {
         Self {
@@ -244,6 +328,8 @@ impl Default for SqliteBackendConfig {
             fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_offloaded: false,
+            memory_max_mb: None,
+            sof_multitable_prefilter: default_sof_multitable_prefilter(),
         }
     }
 }
@@ -314,15 +400,31 @@ impl SqliteBackend {
         let path_str = path.as_ref().to_string_lossy();
         let is_memory = path_str == ":memory:";
 
-        // For in-memory databases with connection pools, we need to use a shared-cache
-        // URI so all connections access the same database. Otherwise, each connection
-        // gets its own isolated in-memory database. Each backend instance gets a unique
-        // database name to ensure test isolation.
+        // An in-memory database is opened by name on the `memdb` VFS so every
+        // pooled connection reaches the same database; a plain `:memory:` gives
+        // each connection its own. `memdb` locks the database as a file does, so
+        // a conflicting statement waits `busy_timeout`. A shared-cache URI
+        // (`cache=shared`) locks per table and fails such a statement at once
+        // with `SQLITE_LOCKED`, which `busy_timeout` never retries (#3516,
+        // #3224). The name starts with `/`, which is what makes `memdb` share
+        // it, and is unique per backend instance.
+        //
+        // `memdb` refuses to grow a database past 1 GiB unless the limit is
+        // raised, which `memory_max_mb` / `HFS_SQLITE_MEMORY_MAX_MB` do.
         let manager = if is_memory {
             let db_id = MEMORY_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let uri = format!("file:hfs_mem_{}?mode=memory&cache=shared", db_id);
+            let uri = format!("file:/hfs_mem_{}?vfs=memdb", db_id);
             SqliteConnectionManager::file(uri)
         } else {
+            // The path and the OS error go to the log, like the pool-build
+            // failure below: a `ConnectionFailed` message is client text.
+            super::private_fs::create_private_db_file(path.as_ref()).map_err(|e| {
+                crate::error::StorageError::Backend(crate::error::connection_failed(
+                    "sqlite",
+                    &format_args!("create database file {}: {e}", path.as_ref().display()),
+                ))
+            })?;
+            super::private_fs::warn_wide_db_files(path.as_ref());
             SqliteConnectionManager::file(path.as_ref())
         };
         // Per-connection initialiser. `busy_timeout` and `foreign_keys` are
@@ -341,7 +443,15 @@ impl SqliteBackend {
         let busy_timeout_ms = config.busy_timeout_ms;
         let enable_foreign_keys = config.enable_foreign_keys;
         let enable_wal = config.enable_wal;
+        let memory_max_mb = if is_memory {
+            config.memory_max_mb.or_else(memory_max_mb_from_env)
+        } else {
+            None
+        };
         let manager = manager.with_init(move |conn| {
+            if let Some(max_mb) = memory_max_mb {
+                set_memory_size_limit(conn, max_mb)?;
+            }
             conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms as u64))?;
             // The write path runs its statements through `prepare_cached`, so
             // a bulk import compiles each one once per connection instead of
@@ -404,10 +514,7 @@ impl SqliteBackend {
             ))
             .build(manager)
             .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::ConnectionFailed {
-                    backend_name: "sqlite".to_string(),
-                    message: e.to_string(),
-                })
+                crate::error::StorageError::Backend(crate::error::connection_failed("sqlite", &e))
             })?;
 
         // Initialize the per-tenant search parameter registries. The loader
@@ -523,6 +630,7 @@ impl SqliteBackend {
             config,
             is_memory,
             wal_path,
+            purge_truncate_owed: Arc::new(AtomicBool::new(false)),
             registries,
         };
 
@@ -575,8 +683,9 @@ impl SqliteBackend {
         })
     }
 
-    /// Runs a closure that needs a pooled SQLite connection on a blocking
-    /// thread, off the async runtime.
+    /// Runs a closure that only reads from a pooled SQLite connection on a
+    /// blocking thread, off the async runtime. A closure that writes belongs
+    /// in [`Self::run_blocking_to_completion`].
     ///
     /// # Why this exists (#959)
     ///
@@ -605,24 +714,24 @@ impl SqliteBackend {
     /// blocking task would fix just half the problem, which is why the closure
     /// receives a `&rusqlite::Connection` instead of the caller passing one in.
     ///
-    /// # Caveat: not cancellable
+    /// # Cancellation
     ///
-    /// `spawn_blocking` work cannot be aborted. Dropping the returned future
-    /// (client disconnect, `tokio::time::timeout`, an axum request timeout)
-    /// only stops *us* from waiting for the answer: the SQL keeps running to
-    /// completion on the blocking thread and keeps holding its pooled
-    /// connection until it does. Expensive scans must therefore still be
-    /// bounded at the query level, not by racing a timeout against them.
+    /// Dropping the returned future (client disconnect,
+    /// `tokio::time::timeout`, an axum request timeout) interrupts the
+    /// statement in progress, and the connection goes back to the pool once
+    /// the closure has returned. The check is a progress handler on the
+    /// connection, installed for the length of the closure and removed before
+    /// the connection is returned: it runs on the blocking thread, so it can
+    /// only ever stop this closure's statements, never those of the request
+    /// that takes the connection next.
     ///
-    /// The same holds earlier on: a future dropped while its task is still
-    /// waiting in `pool.get()` does not withdraw the work. The task goes on
-    /// waiting, and when a connection frees up it acquires it and runs the
-    /// closure with nobody left to read the result. SQLite's `busy_timeout`
-    /// does not help here either: it bounds how long a statement waits for a
-    /// lock, not how long a statement runs once it has one. The storage tests
-    /// `abandoned_run_blocking_keeps_its_connection_until_the_closure_ends` and
-    /// `run_blocking_abandoned_while_acquiring_still_runs_its_closure` pin both
-    /// halves (#1827).
+    /// It runs every few thousand virtual-machine steps. It does not stop Rust
+    /// code between two statements, or a statement waiting for a lock, which
+    /// `busy_timeout` bounds.
+    ///
+    /// A future dropped before its closure starts never runs it. A task parked
+    /// in `pool.get()` goes on waiting, but hands the connection back as soon
+    /// as it gets it.
     ///
     /// # Diagnostics
     ///
@@ -637,12 +746,45 @@ impl SqliteBackend {
         T: Send + 'static,
         F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
     {
+        self.run_blocking_with(OnDrop::Interrupt, f).await
+    }
+
+    /// [`Self::run_blocking`] for a closure that writes: dropping the returned
+    /// future does not stop it.
+    ///
+    /// `spawn_blocking` work cannot be aborted, so the SQL keeps running to
+    /// completion on the blocking thread and keeps holding its pooled
+    /// connection until it does. The same holds for a future dropped while its
+    /// task is still waiting in `pool.get()`: when a connection frees up the
+    /// task acquires it and runs the closure with nobody left to read the
+    /// result (#1827).
+    pub(crate) async fn run_blocking_to_completion<T, F>(&self, f: F) -> StorageResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+    {
+        self.run_blocking_with(OnDrop::Finish, f).await
+    }
+
+    pub(super) async fn run_blocking_with<T, F>(&self, on_drop: OnDrop, f: F) -> StorageResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+    {
+        // `_caller` lives as long as this future, so dropping the future
+        // closes `watch`.
+        let (watch, _caller) = tokio::sync::oneshot::channel::<()>();
+        let abandoned = move || on_drop == OnDrop::Interrupt && watch.is_closed();
+
         // Clone the pool handle (an `Arc` internally, so this is cheap) and let
         // the task own it: a spawned task must be `'static`, so capturing
         // `&self` is not an option.
         let pool = self.pool();
 
         let join = tokio::task::spawn_blocking(move || {
+            if abandoned() {
+                return Err(abandoned_error());
+            }
             let started = std::time::Instant::now();
             // Deliberately the same error shape as `get_connection`: this
             // helper changes where the work runs, never what a failure looks
@@ -659,6 +801,10 @@ impl SqliteBackend {
             // ambiguous, so the deref coercion from `PooledConnection` to
             // `&rusqlite::Connection` never gets a chance to apply.
             let conn = conn?;
+            if abandoned() {
+                return Err(abandoned_error());
+            }
+            let conn = WatchedConnection::new(conn, abandoned, None);
             f(&conn)
         })
         .await;
@@ -674,6 +820,97 @@ impl SqliteBackend {
                 source: None,
             })
         })?
+    }
+
+    /// Runs a background loop's closure on a blocking thread and gives up the
+    /// tick when the pool stays busy: `Ok(None)` when every pooled connection
+    /// is still checked out after [`BACKGROUND_ACQUIRE_TIMEOUT`] (#3775).
+    ///
+    /// A loop that polls on a timer has nothing to gain from the pool's full
+    /// connection timeout: its next tick asks again. The skipped tick is
+    /// logged at `debug`. A pool that cannot open a connection is still an
+    /// error, in the shape of [`Self::get_connection`]'s.
+    ///
+    /// `on_drop` is as in [`Self::run_blocking`] and
+    /// [`Self::run_blocking_to_completion`]. The in-memory database stays on
+    /// the calling thread with the pool's own timeout, as in
+    /// [`Self::run_read`].
+    pub(super) async fn run_background<T, F>(
+        &self,
+        on_drop: OnDrop,
+        f: F,
+    ) -> StorageResult<Option<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+    {
+        if self.is_memory {
+            let conn = self.get_connection()?;
+            return f(&conn).map(Some);
+        }
+
+        let (watch, _caller) = tokio::sync::oneshot::channel::<()>();
+        let abandoned = move || on_drop == OnDrop::Interrupt && watch.is_closed();
+        let pool = self.pool();
+
+        let join = tokio::task::spawn_blocking(move || {
+            if abandoned() {
+                return Err(abandoned_error());
+            }
+            let conn = match pool.get_timeout(BACKGROUND_ACQUIRE_TIMEOUT) {
+                Ok(conn) => conn,
+                // A full pool with nothing idle is busy. One below its size
+                // failed to open a connection.
+                Err(e) if pool.state().connections >= pool.max_size() => {
+                    tracing::debug!(
+                        error = %e,
+                        waited_ms = BACKGROUND_ACQUIRE_TIMEOUT.as_millis() as u64,
+                        "sqlite pool busy; background work skips this tick"
+                    );
+                    return Ok(None);
+                }
+                Err(e) => {
+                    return Err(crate::error::StorageError::Backend(
+                        crate::error::connection_failed("sqlite", &e),
+                    ));
+                }
+            };
+            if abandoned() {
+                return Err(abandoned_error());
+            }
+            let conn = WatchedConnection::new(conn, abandoned, None);
+            f(&conn).map(Some)
+        })
+        .await;
+
+        join.map_err(|e| {
+            crate::error::StorageError::Backend(BackendError::Internal {
+                backend_name: "sqlite".to_string(),
+                message: format!("Blocking SQLite task failed to complete: {}", e),
+                source: None,
+            })
+        })?
+    }
+
+    /// Runs a point read: on a blocking thread through [`Self::run_blocking`],
+    /// except on the in-memory database, where it stays on the calling thread.
+    ///
+    /// The in-memory database is opened with a shared cache, which locks per
+    /// table and answers a conflicting statement at once with
+    /// `SQLITE_LOCKED_SHAREDCACHE`; `busy_timeout` does not apply to that code.
+    /// Awaiting a blocking task between a request's read and its write lets
+    /// another task's read start and overlap that write, which then fails, so
+    /// these reads do not yield there (#3129).
+    pub(crate) async fn run_read<T, F>(&self, f: F) -> StorageResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+    {
+        if self.is_memory {
+            let conn = self.get_connection()?;
+            return f(&conn);
+        }
+        self.run_blocking(f).await
     }
 
     /// The per-tenant registry container (shared with a co-located ES backend).
@@ -740,6 +977,12 @@ impl SqliteBackend {
     /// The `-wal` file of a file database, `None` in memory.
     pub(super) fn wal_path(&self) -> Option<&std::path::Path> {
         self.wal_path.as_deref()
+    }
+
+    /// Whether a tenant purge still waits for a checkpoint to truncate the
+    /// `-wal` file (#3667).
+    pub(super) fn purge_truncate_owed(&self) -> &Arc<AtomicBool> {
+        &self.purge_truncate_owed
     }
 
     /// Returns whether this is an in-memory database.
@@ -821,10 +1064,7 @@ impl Backend for SqliteBackend {
         // than an `Internal` (500) so a down backend reads as "try again", and
         // so the readiness probe classifies it correctly.
         conn.query_row("SELECT 1", [], |_| Ok(()))
-            .map_err(|e| BackendError::Unavailable {
-                backend_name: "sqlite".to_string(),
-                message: format!("Health check failed: {}", e),
-            })?;
+            .map_err(|e| crate::error::health_check_unavailable("sqlite", &e))?;
         Ok(())
     }
 
@@ -1002,6 +1242,115 @@ impl SqliteBackend {
 mod tests {
     use super::*;
 
+    /// A read cut short yields no overlay at all, so a truncated one is never
+    /// cached; a row that merely does not decode is still skipped.
+    #[test]
+    fn stored_search_params_cut_short_are_an_error() {
+        let interrupted = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        );
+        let rows = vec![Ok(b"{}".to_vec()), Err(interrupted)];
+        let cut_short =
+            parse_stored_search_params(rows.into_iter(), FhirVersion::default()).unwrap_err();
+        assert_eq!(
+            cut_short.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+
+        let undecodable =
+            rusqlite::Error::InvalidColumnType(0, "data".to_string(), rusqlite::types::Type::Null);
+        let rows = vec![Err(undecodable), Ok(b"{}".to_vec())];
+        let defs = parse_stored_search_params(rows.into_iter(), FhirVersion::default()).unwrap();
+        assert!(defs.is_empty());
+    }
+
+    /// The limit in force on the database `conn` is connected to, in bytes.
+    /// A negative value asks SQLite for the limit without changing it.
+    fn memory_size_limit(conn: &rusqlite::Connection) -> i64 {
+        let mut limit = -1;
+        conn.file_control(
+            Some(rusqlite::MAIN_DB),
+            rusqlite::FileControl::SizeLimit(&mut limit),
+        )
+        .unwrap();
+        limit
+    }
+
+    /// Inserts 1 MiB rows until one fails or `rows` are in.
+    fn fill_mib(backend: &SqliteBackend, rows: usize) -> Result<(), rusqlite::Error> {
+        let conn = backend.get_connection().unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS cap_probe(x BLOB)")?;
+        for _ in 0..rows {
+            conn.execute("INSERT INTO cap_probe VALUES (zeroblob(1048576))", [])?;
+        }
+        Ok(())
+    }
+
+    /// The in-memory database is on the `memdb` VFS, which stops it at 1 GiB
+    /// unless told otherwise. `memory_max_mb` moves that limit for the
+    /// database, so every pooled connection has it.
+    #[test]
+    fn memory_max_mb_sets_the_limit_of_the_in_memory_database() {
+        let default = SqliteBackend::in_memory().unwrap();
+        assert_eq!(
+            memory_size_limit(&default.get_connection().unwrap()),
+            1024 * 1024 * 1024,
+            "SQLite's own limit"
+        );
+
+        let raised = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                memory_max_mb: Some(4096),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let first = raised.get_connection().unwrap();
+        let second = raised.get_connection().unwrap();
+        assert_eq!(memory_size_limit(&first), 4096 * 1024 * 1024);
+        assert_eq!(memory_size_limit(&second), 4096 * 1024 * 1024);
+    }
+
+    /// A write past the limit fails with `SQLITE_FULL`; under it, it succeeds.
+    #[test]
+    fn a_write_past_memory_max_mb_is_refused() {
+        let small = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                memory_max_mb: Some(8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let refused = fill_mib(&small, 16).unwrap_err();
+        assert_eq!(
+            refused.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull),
+            "{refused}"
+        );
+
+        let roomy = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                memory_max_mb: Some(64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fill_mib(&roomy, 16).unwrap();
+    }
+
+    #[test]
+    fn memory_max_mb_env_value_parsing() {
+        assert_eq!(parse_memory_max_mb(Some("4096")), Some(4096));
+        assert_eq!(parse_memory_max_mb(Some(" 2048 ")), Some(2048));
+        for unset in [None, Some(""), Some("0"), Some("-1"), Some("4g")] {
+            assert_eq!(parse_memory_max_mb(unset), None, "{unset:?}");
+        }
+    }
+
     #[test]
     fn test_in_memory_backend() {
         let backend = SqliteBackend::in_memory().unwrap();
@@ -1044,6 +1393,49 @@ mod tests {
             synchronous, 1,
             "a WAL file backend should use synchronous=NORMAL"
         );
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// #3526: a database file the backend creates is owner-only, and so is
+    /// the WAL file SQLite creates next to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_created_database_file_and_its_wal_are_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.db");
+        let backend = SqliteBackend::open(&path).unwrap();
+        backend.init_schema().unwrap();
+
+        assert_eq!(mode_of(&path), 0o600);
+        let wal = dir.path().join("private.db-wal");
+        assert!(wal.exists(), "a WAL file backend should have a -wal file");
+        assert_eq!(mode_of(&wal), 0o600);
+        let shm = dir.path().join("private.db-shm");
+        if shm.exists() {
+            assert_eq!(mode_of(&shm), 0o600);
+        }
+    }
+
+    /// #3526: a database file that already exists keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_database_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.db");
+        std::fs::File::create(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let backend = SqliteBackend::open(&path).unwrap();
+        backend.init_schema().unwrap();
+
+        assert_eq!(mode_of(&path), 0o644);
     }
 
     /// #2365: `init_schema`, the entry point every SQLite start goes through,
@@ -1137,6 +1529,41 @@ mod tests {
         // Never a tenant-isolation topology beyond shared-schema (#369).
         assert!(!backend.supports(BackendCapability::SchemaPerTenant));
         assert!(!backend.supports(BackendCapability::DatabasePerTenant));
+    }
+
+    /// A pool that cannot open its first connection fails with the fixed
+    /// client text; the r2d2 error, which names the database file, is logged.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_pool_build_failure_leaves_the_path_to_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-directory").join("secret.db");
+        let config = SqliteBackendConfig {
+            connection_timeout_ms: 500,
+            ..Default::default()
+        };
+
+        let Err(err) = SqliteBackend::with_config(&path, config) else {
+            panic!("a database in a missing directory must not open");
+        };
+        match err {
+            crate::error::StorageError::Backend(BackendError::ConnectionFailed {
+                backend_name,
+                message,
+            }) => {
+                assert_eq!(backend_name, "sqlite");
+                assert_eq!(
+                    message,
+                    "the database could not be reached; retry the request"
+                );
+            }
+            other => panic!("expected ConnectionFailed, got {other:?}"),
+        }
+        assert!(logs_contain("backend connection could not be obtained"));
+        // #3526: on Unix the file is created before the pool is built, and
+        // that failure names the path in the log too, not in the message.
+        #[cfg(unix)]
+        assert!(logs_contain("create database file"));
     }
 
     #[tokio::test]

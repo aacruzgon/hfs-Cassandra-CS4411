@@ -236,6 +236,15 @@ pub enum RestError {
         outcome: serde_json::Value,
     },
 
+    /// A terminology operation forwarded to the terminology server failed there
+    /// (#4230). The outcome is one this server built, not the upstream body.
+    TerminologyOperationFailed {
+        /// The HTTP status to answer with.
+        status: StatusCode,
+        /// The OperationOutcome to return as the response body.
+        outcome: serde_json::Value,
+    },
+
     /// Unauthorized — missing or invalid authentication (HTTP 401).
     Unauthorized {
         /// Error message.
@@ -254,6 +263,17 @@ pub enum RestError {
         method: String,
         /// The resource type.
         resource_type: String,
+    },
+
+    /// A `PUT` found no current resource to update and the deployment does
+    /// not let clients assign ids for the type (`HFS_UPDATE_CREATE`, #3611).
+    ///
+    /// HTTP 405, the status FHIR names for it: "the resource did not exist
+    /// prior to the update, and the server does not allow client defined ids"
+    /// (<https://hl7.org/fhir/R5/http.html#update>).
+    UpdateCreateNotAllowed {
+        /// What the `PUT` addressed: `Type/id`, or `Type?criteria`.
+        target: String,
     },
 
     /// Conflict — e.g. duplicate submission or invalid state transition (HTTP 409).
@@ -468,6 +488,9 @@ impl fmt::Display for RestError {
             RestError::BundlePatchFailed { status, .. } => {
                 write!(f, "Bundle PATCH failed with status {status}")
             }
+            RestError::TerminologyOperationFailed { status, .. } => {
+                write!(f, "Terminology operation failed with status {status}")
+            }
             RestError::Unauthorized { message } => {
                 write!(f, "Unauthorized: {}", message)
             }
@@ -479,6 +502,9 @@ impl fmt::Display for RestError {
                 resource_type,
             } => {
                 write!(f, "Method {} not allowed on {}", method, resource_type)
+            }
+            RestError::UpdateCreateNotAllowed { target } => {
+                f.write_str(&helios_persistence::core::update_create_refused_diagnostics(target))
             }
             RestError::Conflict { message } => {
                 write!(f, "Conflict: {}", message)
@@ -646,6 +672,11 @@ impl RestError {
             RestError::BundlePatchFailed { status, .. } => {
                 (*status, "processing", "Bundle PATCH failed".to_string())
             }
+            RestError::TerminologyOperationFailed { status, .. } => (
+                *status,
+                "processing",
+                "Terminology operation failed".to_string(),
+            ),
             RestError::Unauthorized { message } => {
                 (StatusCode::UNAUTHORIZED, "login", message.clone())
             }
@@ -659,6 +690,11 @@ impl RestError {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "not-supported",
                 format!("Method {} not allowed on {}", method, resource_type),
+            ),
+            RestError::UpdateCreateNotAllowed { target } => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "not-supported",
+                helios_persistence::core::update_create_refused_diagnostics(target),
             ),
             RestError::Conflict { message } => (StatusCode::CONFLICT, "conflict", message.clone()),
             RestError::TooManyRequests { message, .. } => {
@@ -812,6 +848,9 @@ impl RestError {
         if let RestError::BundlePatchFailed { status, outcome } = self {
             return (*status, outcome.clone());
         }
+        if let RestError::TerminologyOperationFailed { status, outcome } = self {
+            return (*status, outcome.clone());
+        }
         if let RestError::MultiIssue { outcome } = self {
             return (StatusCode::BAD_REQUEST, outcome.clone());
         }
@@ -819,6 +858,10 @@ impl RestError {
         (status, create_operation_outcome("error", code, &details))
     }
 }
+
+// The reason of a `403` rendered from a `RestError::Forbidden`, placed in
+// the response extensions.
+pub(crate) use helios_audit::ForbiddenReason;
 
 impl IntoResponse for RestError {
     fn into_response(self) -> Response {
@@ -840,6 +883,16 @@ impl IntoResponse for RestError {
                 Json(operation_outcome),
             )
                 .into_response();
+        }
+
+        // A refusal carries its reason in the response extensions, where the
+        // audit and authorization layers read it for the denial's AuditEvent.
+        if let RestError::Forbidden { message } = &self {
+            let mut response = (status, Json(operation_outcome)).into_response();
+            response
+                .extensions_mut()
+                .insert(ForbiddenReason(message.clone()));
+            return response;
         }
 
         // Service-unavailable responses carry a Retry-After hint (delta-seconds)
@@ -1226,6 +1279,11 @@ impl From<TransactionError> for RestError {
             TransactionError::PreconditionFailed { index, message } => {
                 RestError::PreconditionFailed {
                     message: format!("Bundle entry {}: {}", index, message),
+                }
+            }
+            TransactionError::UpdateCreateRefused { index, target } => {
+                RestError::UpdateCreateNotAllowed {
+                    target: format!("{target} (Bundle entry {index})"),
                 }
             }
             TransactionError::PatchEntry {

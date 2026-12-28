@@ -1569,10 +1569,28 @@ fn test_function_conversion_to_date() {
         eval("'2023'.toDate()", &context).unwrap(), // Add unwrap
         EvaluationResult::date("2023".to_string())
     ); // Partial date string
+    // A string with a time part is a dateTime, not a date, and a string must name
+    // a real calendar date (#3448).
+    for s in [
+        "'2023-10-27T10:30:00Z'",
+        "'2015-02-04T14:34'",
+        "'2015-02-30'",
+        "'2015-13'",
+    ] {
+        assert_eq!(
+            eval(&format!("{s}.toDate()"), &context).unwrap(),
+            EvaluationResult::Empty,
+            "{s}.toDate()"
+        );
+    }
     assert_eq!(
-        eval("'2023-10-27T10:30:00Z'.toDate()", &context).unwrap(), // Add unwrap
-        EvaluationResult::date("2023-10-27".to_string())
-    ); // DateTime string to Date
+        eval("'2016-02-29'.toDate()", &context).unwrap(),
+        EvaluationResult::date("2016-02-29".to_string())
+    );
+    assert_eq!(
+        eval("@2024-01-15T23:30:00-05:00.toDate()", &context).unwrap(),
+        EvaluationResult::date("2024-01-15".to_string())
+    );
     assert_eq!(
         eval("'invalid-date'.toDate()", &context).unwrap(), // Add unwrap
         EvaluationResult::Empty
@@ -1617,8 +1635,22 @@ fn test_function_conversion_converts_to_date() {
         eval("'2023'.convertsToDate()", &context).unwrap(), // Add unwrap
         EvaluationResult::boolean(true)
     );
+    // A string with a time part is a dateTime, not a date, and a string must name
+    // a real calendar date (#3448).
+    for s in [
+        "'2023-10-27T10:30:00Z'",
+        "'2015-02-04T14:34'",
+        "'2015-02-30'",
+        "'2015-13'",
+    ] {
+        assert_eq!(
+            eval(&format!("{s}.convertsToDate()"), &context).unwrap(),
+            EvaluationResult::boolean(false),
+            "{s}.convertsToDate()"
+        );
+    }
     assert_eq!(
-        eval("'2023-10-27T10:30:00Z'.convertsToDate()", &context).unwrap(), // Add unwrap
+        eval("'2016-02-29'.convertsToDate()", &context).unwrap(),
         EvaluationResult::boolean(true)
     );
     assert_eq!(
@@ -1867,7 +1899,13 @@ fn test_function_conversion_to_quantity() {
     );
     assert_eq!(
         eval("'100 days'.toQuantity()", &context).unwrap(),
-        EvaluationResult::quantity(rust_decimal::Decimal::from(100), "d".to_string()) // Expect Quantity with UCUM unit 'd' for days
+        // For a week and less the calendar keyword is the UCUM unit, and it is kept
+        // as written (upstream testSystemQuantity22); it still equals `100 'd'`.
+        EvaluationResult::quantity(rust_decimal::Decimal::from(100), "days".to_string())
+    );
+    assert_eq!(
+        eval("'100 days'.toQuantity() = 100 'd'", &context).unwrap(),
+        EvaluationResult::boolean(true)
     );
     assert_eq!(
         eval("'invalid'.toQuantity()", &context).unwrap(), // Add unwrap
@@ -4607,6 +4645,23 @@ fn test_math_functions() {
         ("1.4.round()", EvaluationResult::integer(1)),
         ("(-1.5).round()", EvaluationResult::integer(-2)), // Traditional rounding
         ("(-1.4).round()", EvaluationResult::integer(-1)),
+        // Midpoints whose lower neighbour is even: traditional rounding goes up,
+        // banker's rounding (midpoint to even) would go down (#4112).
+        ("2.5.round()", EvaluationResult::integer(3)),
+        ("0.5.round()", EvaluationResult::integer(1)),
+        ("4.5.round()", EvaluationResult::integer(5)),
+        ("2.45.round(1)", EvaluationResult::decimal(dec!(2.5))),
+        ("2.65.round(1)", EvaluationResult::decimal(dec!(2.7))),
+        ("0.125.round(2)", EvaluationResult::decimal(dec!(0.13))),
+        // Midpoints whose lower neighbour is odd: both rules agree.
+        ("3.5.round()", EvaluationResult::integer(4)),
+        // Negative midpoints round away from zero, as CQL Round defines it
+        // ("less than or equal to -0.5 and greater than -1.0 will round to -1").
+        ("(-0.5).round()", EvaluationResult::integer(-1)),
+        ("(-2.5).round()", EvaluationResult::integer(-3)),
+        ("(-2.45).round(1)", EvaluationResult::decimal(dec!(-2.5))),
+        // Just below a midpoint still rounds down.
+        ("2.4999.round()", EvaluationResult::integer(2)),
         // Rounding with precision
         ("3.14159.round(2)", EvaluationResult::decimal(dec!(3.14))),
         ("3.14159.round(4)", EvaluationResult::decimal(dec!(3.1416))),
@@ -4615,6 +4670,14 @@ fn test_math_functions() {
         (
             "5.5 'mg'.round()",
             EvaluationResult::quantity(rust_decimal::Decimal::from(6), "mg".to_string()),
+        ),
+        (
+            "(2.5 'mg').round()",
+            EvaluationResult::quantity(rust_decimal::Decimal::from(3), "mg".to_string()),
+        ),
+        (
+            "2.45 'mg'.round(1)",
+            EvaluationResult::quantity(dec!(2.5), "mg".to_string()),
         ),
         (
             "5.5 'mg'.round(1)",
@@ -5452,14 +5515,14 @@ fn test_quantity_implicit_conversion_operations() {
         eval("3.5 + 5 '1'", &context).unwrap(),
         EvaluationResult::quantity(dec!(8.5), "1".to_string())
     );
-    // Incompatible units should return Empty
+    // A plain number counts in the other side's unit when it has a dimension
     assert_eq!(
         eval("5 'mg' + 3", &context).unwrap(),
-        EvaluationResult::Empty
+        EvaluationResult::quantity(dec!(8), "mg".to_string())
     );
     assert_eq!(
         eval("3 + 5 'mg'", &context).unwrap(),
-        EvaluationResult::Empty
+        EvaluationResult::quantity(dec!(8), "mg".to_string())
     );
 
     // --- Subtraction ---
@@ -5483,10 +5546,10 @@ fn test_quantity_implicit_conversion_operations() {
         eval("2.5 - 5 '1'", &context).unwrap(),
         EvaluationResult::quantity(dec!(-2.5), "1".to_string())
     );
-    // Incompatible units should return Empty
+    // A plain number counts in the other side's unit when it has a dimension
     assert_eq!(
         eval("5 'mg' - 3", &context).unwrap(),
-        EvaluationResult::Empty
+        EvaluationResult::quantity(dec!(2), "mg".to_string())
     );
 
     // --- Comparisons ---
@@ -5577,16 +5640,22 @@ fn test_quantity_implicit_conversion_operations() {
         eval("5 '1' = 5.5", &context).unwrap(),
         EvaluationResult::boolean(false)
     );
-    // Units that are not commensurable make equality empty (spec: Quantity Equality)
+    // A number is not a Quantity with a dimension: equality is false
+    // (upstream testQuantityArithmetic54 and 55). Two Quantities whose units
+    // are not commensurable still make equality empty.
     assert_eq!(
         eval("5 'mg' = 5", &context).unwrap(),
-        EvaluationResult::Empty
+        EvaluationResult::boolean(false)
     );
     assert_eq!(
         eval("5 = 5 'mg'", &context).unwrap(),
+        EvaluationResult::boolean(false)
+    );
+    assert_eq!(
+        eval("5 'mg' = 5 'cm'", &context).unwrap(),
         EvaluationResult::Empty
     );
-    // ...but never equivalence, which is false
+    // ...and so is equivalence
     assert_eq!(
         eval("5 'mg' ~ 5", &context).unwrap(),
         EvaluationResult::boolean(false)
@@ -5744,6 +5813,70 @@ fn test_replace_matches_case_insensitive() {
     assert_eq!(
         eval("'ABC'.replaceMatches('[a-z]+', 'x', 'i')", &context).unwrap(),
         EvaluationResult::string("x".to_string())
+    );
+}
+
+const OVERSIZED_REGEX_PATTERN: &str = "(?:[a-z]{1,200}){1,200}";
+
+fn assert_regex_over_limit(error: EvaluationError) {
+    match error {
+        EvaluationError::InvalidRegex(message) => {
+            assert!(
+                message.contains("compiles to more than"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected InvalidRegex, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_matches_refuses_a_pattern_over_the_compiled_size_limit() {
+    let context = EvaluationContext::new_empty_with_default_version();
+    let error = eval(
+        &format!("'ab'.matches('{OVERSIZED_REGEX_PATTERN}')"),
+        &context,
+    )
+    .expect_err("an oversized pattern must be refused");
+    assert_regex_over_limit(error);
+}
+
+#[test]
+fn test_matches_full_refuses_a_pattern_over_the_compiled_size_limit() {
+    let context = EvaluationContext::new_empty_with_default_version();
+    let error = eval(
+        &format!("'ab'.matchesFull('{OVERSIZED_REGEX_PATTERN}')"),
+        &context,
+    )
+    .expect_err("an oversized pattern must be refused");
+    assert_regex_over_limit(error);
+}
+
+#[test]
+fn test_replace_matches_refuses_a_pattern_over_the_compiled_size_limit() {
+    let context = EvaluationContext::new_empty_with_default_version();
+    let error = eval(
+        &format!("'ab'.replaceMatches('{OVERSIZED_REGEX_PATTERN}', 'x')"),
+        &context,
+    )
+    .expect_err("an oversized pattern must be refused");
+    assert_regex_over_limit(error);
+}
+
+#[test]
+fn test_ordinary_patterns_compile_within_the_size_limit() {
+    let context = EvaluationContext::new_empty_with_default_version();
+    assert_eq!(
+        eval("'A12'.matches('[A-Z][0-9]+')", &context).unwrap(),
+        EvaluationResult::boolean(true)
+    );
+    assert_eq!(
+        eval("'A12'.matchesFull('[A-Z][0-9]+')", &context).unwrap(),
+        EvaluationResult::boolean(true)
+    );
+    assert_eq!(
+        eval("'A12'.replaceMatches('[0-9]+', 'x')", &context).unwrap(),
+        EvaluationResult::string("Ax".to_string())
     );
 }
 

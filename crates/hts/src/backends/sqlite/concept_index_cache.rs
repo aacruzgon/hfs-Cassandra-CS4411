@@ -83,7 +83,9 @@ impl ConceptIndexCache {
         index: Arc<ImplicitConceptIndex>,
     ) -> Arc<ImplicitConceptIndex> {
         let bytes = key.len() + index.approx_bytes();
-        if bytes > self.max_bytes || self.max_keys == 0 {
+        // An index built for a request that has been dropped is not kept: the
+        // statements behind it may have been interrupted.
+        if bytes > self.max_bytes || self.max_keys == 0 || super::request_scope::cancelled() {
             return index;
         }
         let Ok(mut guard) = self.slots.write() else {
@@ -179,6 +181,7 @@ mod tests {
         let entries = (0..codes)
             .map(|i| ImplicitConceptEntry {
                 system_url: "http://example.org/cs".into(),
+                version: None,
                 code: format!("code-{i}"),
                 display: Some(format!("display {i}")),
                 code_lower: format!("code-{i}"),
@@ -186,6 +189,18 @@ mod tests {
             })
             .collect();
         Arc::new(build_concept_index_from_entries(entries))
+    }
+
+    #[test]
+    fn an_abandoned_request_stores_no_index() {
+        let cache = ConceptIndexCache::new(8, usize::MAX);
+        {
+            let _abandoned = super::super::request_scope::abandoned_for_test();
+            cache.insert("a", index(1));
+            assert_eq!(cache.len(), 0);
+        }
+        cache.insert("a", index(1));
+        assert!(cache.contains_key("a"));
     }
 
     #[test]

@@ -118,9 +118,9 @@ Implementation status for [FHIRPath 3.0.0-ballot](https://hl7.org/fhirpath/2025J
 | `upper()` | ✅ | |
 | `lower()` | ✅ | |
 | `replace(pattern, substitution)` | ✅ | |
-| `matches(regex[, flags])` | ✅ | Flags: `s`, `m`, `i`, `x` |
-| `matchesFull(regex[, flags])` *(STU)* | ✅ | |
-| `replaceMatches(regex, substitution[, flags])` | ✅ | |
+| `matches(regex[, flags])` | ✅ | Flags: `s`, `m`, `i`, `x`. Compiled pattern capped at 1 MiB |
+| `matchesFull(regex[, flags])` *(STU)* | ✅ | Compiled pattern capped at 1 MiB |
+| `replaceMatches(regex, substitution[, flags])` | ✅ | Compiled pattern capped at 1 MiB |
 | `length()` | ✅ | |
 | `toChars()` | ✅ | |
 | `encode(format)` | ✅ | |
@@ -296,7 +296,7 @@ Object creation syntax (`typename { element: value, ... }`): ✅
 | `extension(url)` | ✅ | Full support with variable URL resolution |
 | `hasValue()` | ✅ | Tests if primitive has a value beyond extensions |
 | `getValue()` | ❌ | Not implemented |
-| `resolve()` | ✅ | In-scope resolution: `contained` resources and resources available to the evaluation context (matched by `Type/id`, including the trailing `Type/id` of an absolute URL); unresolved `Type/id` references return a typed stub so `resolve() is X` works. In SQL-on-FHIR the resolution scope is the **whole input bundle**, so a ViewDefinition can follow a `Reference` to a sibling resource (e.g. `Encounter.subject.resolve()` → `Patient`). Remote resolution against **explicitly allowlisted** servers is available opt-in (`SOF_RESOLVE_*`); see [SQL-on-FHIR → Resolving References](ch06-sql-on-fhir.md). Storage-backed resolution remains tracked in [#167](https://github.com/HeliosSoftware/hfs/issues/167). |
+| `resolve()` | ✅ | In-scope resolution: `contained` resources and resources available to the evaluation context (matched by relative `Type/id`); an absolute reference resolves only when it equals a Bundle entry's `fullUrl` or lies under the server's own base URL, and an absolute reference to another server gets only the typed stub, never a local resource ([#3214](https://github.com/HeliosSoftware/hfs/issues/3214)); unresolved `Type/id` references return a typed stub so `resolve() is X` works. In SQL-on-FHIR the resolution scope is the **whole input bundle**, so a ViewDefinition can follow a `Reference` to a sibling resource (e.g. `Encounter.subject.resolve()` → `Patient`). Remote resolution against **explicitly allowlisted** servers is available opt-in (`SOF_RESOLVE_*`); see [SQL-on-FHIR → Resolving References](ch06-sql-on-fhir.md). Storage-backed resolution remains tracked in [#167](https://github.com/HeliosSoftware/hfs/issues/167). |
 | `ofType()` (FHIR form) | ✅ | Full FHIR type support |
 | `elementDefinition()` | ❌ | Not implemented |
 | `slice()` | ❌ | Not implemented |

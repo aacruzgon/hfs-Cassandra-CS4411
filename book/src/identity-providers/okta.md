@@ -75,7 +75,7 @@ until you do, and HFS enforces SMART scopes from the access token.
 |-------|---------|
 | `system/*.cruds` | Full read and write access to every resource type. |
 | `system/Patient.rs` | Read and search on Patient only; used for a read-only token. |
-| `system/Observation.r` | Read on Observation only. |
+| `system/Observation.r` | Read on Observation only: read, vread and one resource's history, but no search and no `Observation/_history`. |
 | `user/*.cruds` | Grants the signed-in user access to resources. |
 | `system/bulk-submit` | Lets the Import page submit `$bulk-submit` as the signed-in user. |
 
@@ -86,6 +86,12 @@ whose `scopes_supported` lists them.
 
 `system/*.cruds` was also requested in the verified setup. `user/*.cruds`
 alone was not tested as sufficient.
+
+HFS follows SMART App Launch 2.2 for history: `r` grants read, vread and
+instance history (`GET [type]/[id]/_history`), while type history
+(`GET [type]/_history`) needs `s` on the type and system history
+(`GET /_history`) needs `s` on every type, such as `system/*.rs`. A client
+that syncs through type or system history needs `.rs`, not `.r`.
 
 The cross-tenant admin API (`/admin/tenants`, `/console/metrics/tenants`,
 `/console/metrics/traffic`) takes only `system/*` scopes, with the bit the
@@ -391,15 +397,15 @@ the catch-all rule. Keep such a group for test accounts only.
 
 ## 6. Configure HFS
 
-Authentication is off unless `HFS_AUTH_ENABLED` is `true` or `1`. When it is
+Authentication is off unless `HFS_AUTH_ENABLED` is `true`, `1`, `yes` or `on`. The server refuses to start on a value it does not recognise. When it is
 on, `HFS_AUTH_JWKS_URL` and `HFS_AUTH_ISSUER` are required and the server
 refuses to start without them. The browser login is off unless
 `HFS_UI_LOGIN_CLIENT_ID` is set and auth is enabled.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_AUTH_ENABLED` | `false` | Enables JWT bearer validation when `true` or `1`. |
-| `HFS_AUTH_JWKS_URL` | *(unset)* | JWKS endpoint used to verify token signatures. Required when auth is enabled. |
+| `HFS_AUTH_ENABLED` | `false` | Enables JWT bearer validation when `true`, `1`, `yes` or `on`. |
+| `HFS_AUTH_JWKS_URL` | *(unset)* | JWKS endpoint used to verify token signatures. Required when auth is enabled. HFS follows no redirect from it: a `3xx` answer fails the key fetch. A key set over 1 MiB fails the key fetch too. |
 | `HFS_AUTH_ISSUER` | *(unset)* | Expected `iss` claim, compared exactly. Required when auth is enabled. |
 | `HFS_AUTH_AUDIENCE` | *(unset)* | Expected `aud` claim. If unset, any audience is accepted and a warning is logged at startup. |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | Claim read as the tenant id. Okta tokens need not carry it. |
@@ -408,20 +414,20 @@ refuses to start without them. The browser login is off unless
 | `HFS_AUTH_FHIR_USER_CLAIM` | `fhirUser` | Claim read as the SMART `fhirUser`. Okta tokens need not carry it. |
 | `HFS_AUTH_ALGORITHMS` | `RS256,RS384,ES256,ES384` | Comma-separated signing algorithms HFS accepts. |
 | `HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL` | `10` | Minimum seconds (at least 1) between JWKS fetches triggered by a token with an unknown `kid`, counted from the attempt whether it succeeded or failed. Also the floor of the background refresh's retry backoff when Okta's JWKS endpoint fails. |
-| `HFS_SMART_TOKEN_ENDPOINT` | *(unset)* | Token endpoint advertised in the SMART discovery document, which omits `token_endpoint` when this is unset. The login discovers it from the issuer when unset. |
+| `HFS_SMART_TOKEN_ENDPOINT` | *(unset)* | Token endpoint advertised in the SMART discovery document, which omits `token_endpoint` when this is unset. The login discovers it from the issuer when unset. HFS follows no redirect from the token endpoint or the issuer's discovery document: a `3xx` answer fails the login or the discovery. Each of these calls must connect within 5 seconds and finish within 10 seconds, response body included; the limit is fixed. A call that passes it fails like an unreachable endpoint: discovery fails, the login callback answers `502`, and a session whose refresh times out is dropped. |
 | `HFS_SMART_AUTHORIZE_ENDPOINT` | *(unset)* | Authorization endpoint. When set, the SMART discovery document advertises it plus `code` and `authorization_code`. The login discovers it from the issuer when unset. |
 | `HFS_SMART_JWKS_URL` | *(unset)* | JWKS URI advertised in the SMART discovery document. Falls back to `HFS_AUTH_JWKS_URL`. |
 | `HFS_SMART_INTROSPECTION_ENDPOINT` | *(unset)* | Introspection endpoint advertised in the SMART discovery document. |
 | `HFS_SMART_MANAGEMENT_ENDPOINT` | *(unset)* | Token management endpoint advertised in the SMART discovery document. |
 | `HFS_SMART_REGISTRATION_ENDPOINT` | *(unset)* | Registration endpoint advertised in the SMART discovery document. |
 | `HFS_SMART_REVOCATION_ENDPOINT` | *(unset)* | Revocation endpoint advertised in the SMART discovery document. |
-| `HFS_SMART_END_SESSION_ENDPOINT` | *(unset)* | OIDC logout endpoint used by Sign out. When unset, discovered from the issuer's `.well-known/openid-configuration`. |
+| `HFS_SMART_END_SESSION_ENDPOINT` | *(unset)* | OIDC logout endpoint used by Sign out. When unset, discovered from the issuer's `.well-known/openid-configuration`. A discovery document over 1 MiB is not read past that size and counts as unavailable. |
 | `HFS_OUTBOUND_BEARER_TOKEN` | *(unset)* | Static bearer token for HFS's own outbound calls when there is no session. Unset means no credentials. |
-| `HFS_UI_LOGIN_CLIENT_ID` | *(unset)* | Client id of the login application. Setting it enables the browser login and the session gate on `/ui`. |
+| `HFS_UI_LOGIN_CLIENT_ID` | *(unset)* | Client id of the login application. Setting it enables the browser login and the session gate on `/ui`. A token response from the identity provider over 1 MiB is not read past that size and fails the login. |
 | `HFS_UI_LOGIN_CLIENT_SECRET` | *(unset)* | Client secret of a confidential login application. Leave unset for a public PKCE client. |
 | `HFS_UI_LOGIN_REDIRECT_URI` | `{HFS_BASE_URL}/ui/callback` | Redirect URI registered at the IdP. Derived from `HFS_BASE_URL`, trailing slash trimmed. |
 | `HFS_UI_LOGIN_SCOPES` | `openid profile email` | Scopes requested at login. Override it; see below. |
-| `HFS_UI_LOGIN_COOKIE_SECURE` | `true` | `Secure` attribute of the session cookie. `false` or `0` is for plain-HTTP local development and logs a warning. |
+| `HFS_UI_LOGIN_COOKIE_SECURE` | `true` | `Secure` attribute of the session cookie, which is then named `__Host-hfs_session`. `false` or `0` is for plain-HTTP local development and logs a warning; the cookie is then named `hfs_session`. |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public base URL; feeds the default redirect URI. |
 | `HFS_SERVER_PORT` | `8080` | Port to listen on. |
 | `HFS_UI_ENABLED` | `true` | Enables the `/ui` router. Has no effect on builds without the `ui` feature, where `/ui` is always 404. |
@@ -538,6 +544,31 @@ Observed: the GET on Patient returns 200. The POST returns `403 Forbidden`
 with `details.text` `Forbidden: insufficient scope for create on Patient`.
 The GET on Observation returns `403 Forbidden` with `details.text`
 `Forbidden: insufficient scope for search on Observation`.
+
+The read-only token must also be refused everywhere a destructive or
+administrative action is possible:
+
+```bash
+for req in "POST /Patient/\$purge" "POST /\$reindex" "POST /\$bulk-submit" \
+           "POST /admin/tenants" "DELETE /admin/tenants/probe?purge=true" \
+           "GET /admin/tenants"; do
+  set -- $req
+  curl -s -o /dev/null -w "$req: %{http_code}\n" -X "$1" \
+    -H "Authorization: Bearer $READONLY_TOKEN" "$HFS$2"
+done
+```
+
+Expected: `403` on each of the six lines. This block was **not run** against
+an Okta org; the answers are the ones HFS gives a token whose only SMART
+scope is `system/Patient.rs`. The `details.text` of each refusal names what
+is missing: the `system/purge`, `system/reindex` or `system/bulk-submit`
+scope on the three operations, and a `system/*` scope with `c`, `d` or `r` on
+the three `/admin/tenants` requests. Unlike a `system/*.rs` token, this one
+cannot list tenants either, because its scope is not a `system/*` scope.
+
+`POST /$bulk-submit` answers `501` instead of `403` where Bulk Data Submit is
+not served: with `HFS_BULK_SUBMIT_ENABLED=false`, or on a storage backend
+that cannot run it. That check comes before the scope check.
 
 ### Bad tokens
 
@@ -744,6 +775,12 @@ only.
   not tried. An Okta Verify push was not tried either: the method was
   inactive in the org.
 - **Other storage backends and multi-version builds.**
+- **The read-only token on the administrative routes.** The loop in step 7
+  that sends `$purge`, `$reindex`, `$bulk-submit` and the `/admin/tenants`
+  requests with the read-only token was not run against an Okta org. Its
+  expected answers come from the HFS code and are covered by the integration
+  test `crates/rest/tests/read_only_system_role_refusals.rs`, which uses a
+  stand-in token with the scope `system/Patient.rs`.
 - **`/ui/` with a trailing slash.** Only `/ui` was checked.
 - **Scopes from `roles` or from a string `scp`, and the launch-context
   claims.** HFS gained them after the setup was verified. They are

@@ -44,29 +44,30 @@
 //! see the `#[cfg(test)]` module below.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt as _};
 use helios_auth::Principal;
 use helios_persistence::core::search::SearchProvider;
 use helios_persistence::core::sof_runner::{
-    NativeRelation, NativeRelationSource, NativeSqlQuery, RowStream, SofError, SofRunner,
-    ViewFilters,
+    NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder, RowStream, SofError,
+    SofRunner, ViewFilters, ViewSlice,
 };
 use helios_persistence::tenant::TenantContext;
 use helios_sof::sqlquery::engine::ColumnSchema;
 use helios_sof::sqlquery::{
     BoundParam, DependencyKind, DependsOnView, InMemorySqlEngine, NativeDialect, QueryResult,
-    SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation, project_view_definition,
-    push_down_view_definition, pushable_predicates, referenced_identifiers,
+    SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation, duplicate_label_message,
+    project_view_definition, push_down_view_definition, pushable_predicates_for_dialect,
+    referenced_columns_by_table, unreadable_label_refusal,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use super::references::{canonical_matches, resolve_resource_canonical_or_relative};
+use super::references::{StoredArtifact, canonical_matches, resolve_stored_artifact};
 use super::sqlquery::{sqlquery_err_to_rest, validate_select_only};
 use super::subject::{SubjectKind, classify_subject};
 use crate::error::RestError;
@@ -149,12 +150,35 @@ pub(crate) enum PlanNode {
     },
 }
 
+/// Where the definition of a ViewDefinition or Library dependency came from.
+/// An audit event records it (see [`super::authz::authorize_reads`]), so a
+/// reader can tell a run whose definitions were all stored from one the
+/// request partly supplied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DependencyOrigin {
+    /// Read from storage.
+    Stored {
+        /// The version read, as `{type}/{id}/_history/{versionId}`; `None`
+        /// when the backend reported no version.
+        version: Option<String>,
+    },
+    /// Taken from the request's inline `context`, which storage had nothing
+    /// for.
+    Context {
+        /// `sha256:` and the hex SHA-256 of the entry as compact JSON.
+        digest: String,
+    },
+}
+
 /// The output of Phase 1: a topologically-ordered (leaves first) dependency
 /// graph, ready for Phase 2 execution.
 #[derive(Debug, Clone)]
 pub(crate) struct GraphPlan {
     /// Every dependency node, in materialization order.
     pub nodes: Vec<PlanNode>,
+    /// The origin of each ViewDefinition and Library the walk fetched, in
+    /// fetch order. A terminology dependency has none.
+    pub dependencies: Vec<DependencyOrigin>,
     /// The subject's own `depends-on` edges, resolved the same way as any
     /// interior node's.
     pub subject_edges: Vec<Edge>,
@@ -213,11 +237,11 @@ pub(crate) struct SubjectNode<'a> {
 /// in-memory map for this module's own dry unit tests.
 #[async_trait]
 pub(crate) trait ArtifactFetcher: Send + Sync {
-    /// Resolves `url`. `Err(RestError::NotFound { .. })` means nothing at
-    /// that URL matches; any other `Err` is an infrastructure fault that
-    /// aborts resolution immediately rather than being aggregated with
-    /// structural errors.
-    async fn fetch(&self, url: &str) -> Result<Value, RestError>;
+    /// Resolves `url` to the stored artifact and the version read.
+    /// `Err(RestError::NotFound { .. })` means nothing at that URL matches;
+    /// any other `Err` is an infrastructure fault that aborts resolution
+    /// immediately rather than being aggregated with structural errors.
+    async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError>;
 
     /// Resolves `url` as a terminology dependency (a `ValueSet` or
     /// `ConceptMap`, #1824) once [`Self::fetch`] and the inline `context`
@@ -275,14 +299,11 @@ impl<S> ArtifactFetcher for StorageArtifactFetcher<'_, S>
 where
     S: SearchProvider + Send + Sync + 'static,
 {
-    async fn fetch(&self, url: &str) -> Result<Value, RestError> {
-        match resolve_resource_canonical_or_relative(self.state, self.tenant, "ViewDefinition", url)
-            .await
-        {
+    async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError> {
+        match resolve_stored_artifact(self.state, self.tenant, "ViewDefinition", url).await {
             Ok(v) => Ok(v),
             Err(RestError::NotFound { .. }) => {
-                resolve_resource_canonical_or_relative(self.state, self.tenant, "Library", url)
-                    .await
+                resolve_stored_artifact(self.state, self.tenant, "Library", url).await
             }
             Err(other) => Err(other),
         }
@@ -304,18 +325,26 @@ where
 /// fill gaps the server cannot resolve, not to override what it already has,
 /// so a `context` entry whose URL the server also resolves is silently
 /// ignored — there is nowhere to surface a warning in a streamed response.
-/// Returns `Err(RestError::NotFound)` when neither source has a match.
+/// Returns `Err(RestError::NotFound)` when neither source has a match, and
+/// otherwise the artifact with which of the two it came from.
 async fn fetch_dependency(
     fetcher: &dyn ArtifactFetcher,
     inline: &[Value],
     url: &str,
-) -> Result<Value, RestError> {
+) -> Result<(Value, DependencyOrigin), RestError> {
     match fetcher.fetch(url).await {
-        Ok(v) => Ok(v),
+        Ok(stored) => {
+            let version =
+                super::authz::stored_version(&stored.content, stored.version_id.as_deref());
+            Ok((stored.content, DependencyOrigin::Stored { version }))
+        }
         Err(RestError::NotFound { .. }) => inline
             .iter()
             .find(|artifact| canonical_matches(artifact, url))
-            .cloned()
+            .map(|artifact| {
+                let digest = super::authz::definition_digest(artifact);
+                (artifact.clone(), DependencyOrigin::Context { digest })
+            })
             .ok_or_else(|| RestError::NotFound {
                 resource_type: "ViewDefinition or Library".to_string(),
                 id: url.to_string(),
@@ -364,28 +393,34 @@ fn sqlview_parameter_error(identity: &str) -> RestError {
     }
 }
 
+/// The table name a label occupies in the flat namespace of the SQL engines:
+/// SQLite compares table names without case (of ASCII letters only), and the
+/// PostgreSQL composer also defines each label in lower case, so `Enc` and
+/// `enc` are one table.
+fn label_table_key(label: &str) -> String {
+    label.to_ascii_lowercase()
+}
+
 /// Registers `label` as resolving to `internal_name`. Returns `Some(error)`
-/// if `label` was already registered against a *different* target — the same
-/// label used for two different dependencies anywhere in the request, which
-/// the flat, single-namespace SQL engine cannot represent.
+/// if its table name ([`label_table_key`]) was already registered against a
+/// *different* target — the same label used for two different dependencies
+/// anywhere in the request, which the flat, single-namespace SQL engine cannot
+/// represent. `registry` maps the table name to the label that first used it
+/// and its target.
 fn register_label(
-    registry: &mut HashMap<String, String>,
+    registry: &mut HashMap<String, (String, String)>,
     label: &str,
     internal_name: &str,
 ) -> Option<RestError> {
-    match registry.get(label) {
-        Some(existing) if existing != internal_name => Some(RestError::BadRequest {
-            message: format!(
-                "label '{label}' is used for two different dependencies in this request; \
-                 each label must resolve to exactly one artifact"
-            ),
-        }),
-        Some(_) => None,
-        None => {
-            registry.insert(label.to_string(), internal_name.to_string());
-            None
-        }
+    let (first, target) = registry
+        .entry(label_table_key(label))
+        .or_insert_with(|| (label.to_string(), internal_name.to_string()));
+    if target == internal_name {
+        return None;
     }
+    Some(RestError::BadRequest {
+        message: duplicate_label_message(first, label),
+    })
 }
 
 /// Counts one more resolved dependency node; `Some` once the count passes
@@ -393,6 +428,14 @@ fn register_label(
 fn count_node(resolved: &mut usize, max_nodes: usize) -> Option<RestError> {
     *resolved += 1;
     (*resolved > max_nodes).then(|| max_nodes_error(*resolved, max_nodes))
+}
+
+/// Dependency origins and resource types already resolved and verified by
+/// [`build_plan_with_progress`] before an outer timeout cancelled the walk (C6).
+#[derive(Debug, Default)]
+pub(crate) struct PartialPlanProgress {
+    pub dependencies: Vec<DependencyOrigin>,
+    pub resource_types: Vec<String>,
 }
 
 /// Phase 1: walks the dependency graph rooted at `subject`, producing a
@@ -411,6 +454,18 @@ pub(crate) async fn build_plan(
     fetcher: &dyn ArtifactFetcher,
     inline: &[Value],
     subject: SubjectNode<'_>,
+) -> Result<GraphPlan, Vec<RestError>> {
+    build_plan_with_progress(fetcher, inline, subject, None).await
+}
+
+/// Same as [`build_plan`], optionally recording each dependency origin and
+/// verified resource type into `progress` as soon as it is resolved so a
+/// timeout caller authorizes and audits only verified dependencies (C6).
+pub(crate) async fn build_plan_with_progress(
+    fetcher: &dyn ArtifactFetcher,
+    inline: &[Value],
+    subject: SubjectNode<'_>,
+    mut progress: Option<&mut PartialPlanProgress>,
 ) -> Result<GraphPlan, Vec<RestError>> {
     let mut errors: Vec<RestError> = Vec::new();
 
@@ -448,9 +503,10 @@ pub(crate) async fn build_plan(
     }];
 
     let mut nodes: Vec<PlanNode> = Vec::new();
+    let mut dependencies: Vec<DependencyOrigin> = Vec::new();
     let mut finished: HashMap<String, String> = HashMap::new();
     let mut failed: HashSet<String> = HashSet::new();
-    let mut label_registry: HashMap<String, String> = HashMap::new();
+    let mut label_registry: HashMap<String, (String, String)> = HashMap::new();
     let mut next_internal_id: usize = 0;
     // A leaf counts once fetched, a SQLView once its frame is pushed (before
     // its children are fetched); equals `nodes.len()` when the walk ends.
@@ -549,7 +605,13 @@ pub(crate) async fn build_plan(
         }
 
         let artifact = match fetch_dependency(fetcher, inline, &dep.url).await {
-            Ok(v) => v,
+            Ok((artifact, origin)) => {
+                if let Some(p) = progress.as_deref_mut() {
+                    p.dependencies.push(origin.clone());
+                }
+                dependencies.push(origin);
+                artifact
+            }
             Err(RestError::NotFound { .. }) => {
                 // Not a ViewDefinition or Library: a ValueSet or ConceptMap
                 // is a terminology leaf (#1824).
@@ -558,6 +620,9 @@ pub(crate) async fn build_plan(
                         if let Some(err) = count_node(&mut resolved_nodes, max_nodes) {
                             errors.push(err);
                             return Err(errors);
+                        }
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.resource_types.push(relation.kind.as_str().to_string());
                         }
                         let internal_name = next_internal_name(&mut next_internal_id);
                         finished.insert(dep.url.clone(), internal_name.clone());
@@ -634,6 +699,11 @@ pub(crate) async fn build_plan(
                 if let Some(err) = count_node(&mut resolved_nodes, max_nodes) {
                     errors.push(err);
                     return Err(errors);
+                }
+                if let Some(p) = progress.as_deref_mut()
+                    && let Some(rt) = super::authz::view_resource_type(&artifact)
+                {
+                    p.resource_types.push(rt.to_string());
                 }
                 let internal_name = next_internal_name(&mut next_internal_id);
                 finished.insert(dep.url.clone(), internal_name.clone());
@@ -713,6 +783,7 @@ pub(crate) async fn build_plan(
     }
     Ok(GraphPlan {
         nodes,
+        dependencies,
         subject_edges,
     })
 }
@@ -732,6 +803,38 @@ fn max_nodes_error(count: usize, max_vds: usize) -> RestError {
 /// The final assertion on a finished plan: [`build_plan`] already stops at the
 /// first node past [`SubjectNode::max_nodes`], and this stays so that any plan
 /// is checked however it was built.
+/// Checks `depends_on` count and distinct direct target count against
+/// `max_vds` before `build_plan` starts fetching external dependencies (S7).
+pub(crate) fn check_direct_depends_on_limits(
+    subject_identity: Option<&str>,
+    depends_on: &[DependsOnView],
+    max_vds: usize,
+) -> Result<(), RestError> {
+    let max_depends_on = super::input_limits::max_depends_on(max_vds);
+    if depends_on.len() > max_depends_on {
+        return Err(super::input_limits::depends_on_limit_error(
+            subject_identity.unwrap_or("<subject>"),
+            depends_on.len(),
+            max_depends_on,
+        ));
+    }
+    let mut unique: HashSet<&str> = HashSet::with_capacity(depends_on.len());
+    for dep in depends_on {
+        // Leave self-cycles for `build_plan`'s cycle diagnostic.
+        if subject_identity.is_some_and(|id| id == dep.url) {
+            return Ok(());
+        }
+        unique.insert(dep.url.as_str());
+    }
+    if unique.len() > max_vds {
+        // Report the node the walk would stop at, the first one past the
+        // limit, as `build_plan` does, so the message does not depend on
+        // whether this pre-check or the walk caught the excess (#1804).
+        return Err(max_nodes_error(max_vds.saturating_add(1), max_vds));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_max_nodes(plan: &GraphPlan, max_vds: usize) -> Result<(), RestError> {
     let count = plan.node_count();
     if count > max_vds {
@@ -790,6 +893,55 @@ pub(crate) struct ExecLimits {
     /// each its own bounded statement, so a dependency that takes longer in
     /// total than one statement may is exactly what the job is for (#2577).
     pub bound_materialization: bool,
+    /// Optional shared wall-clock deadline (set by `$sql-run` peek). When
+    /// `Some`, every leaf run, SQL View, terminology insert, label
+    /// materialization, and subject statement receives the remaining `Duration`
+    /// until `deadline` with sub-second precision and no per-operation reset.
+    /// When `None`, non-peek execution keeps per-operation `timeout_secs`.
+    pub deadline: Option<Instant>,
+    /// True when executing as part of a `$sql-run` peek.
+    pub peek: bool,
+    /// Canonical outer ordering wrapper for peek runs without a top-level
+    /// `ORDER BY`.
+    pub peek_order: PeekOrder,
+}
+
+/// Per-leaf slice configuration for [`execute_plan_counting`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LeafSlices<'a> {
+    /// Non-peek execution (and `$sql-export`): every leaf runs unsliced.
+    Unbounded,
+    /// Peek execution: every `PlanNode::Leaf` must have an entry keyed by its
+    /// `internal_name`. A missing entry fails closed with
+    /// [`SqlQueryError::Internal`] rather than running an unsliced full read.
+    Bounded(&'a HashMap<String, ViewSlice>),
+}
+
+impl LeafSlices<'_> {
+    fn slice_for(&self, internal_name: &str) -> Result<Option<ViewSlice>, SqlQueryError> {
+        match self {
+            LeafSlices::Unbounded => Ok(None),
+            LeafSlices::Bounded(map) => {
+                map.get(internal_name).cloned().map(Some).ok_or_else(|| {
+                    SqlQueryError::Internal(format!(
+                        "missing peek slice for leaf dependency '{internal_name}'"
+                    ))
+                })
+            }
+        }
+    }
+}
+
+fn step_budget(limits: &ExecLimits) -> Result<Duration, SqlQueryError> {
+    match limits.deadline {
+        Some(deadline) => deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(SqlQueryError::Timeout {
+                secs: limits.timeout_secs,
+            }),
+        None => Ok(Duration::from_secs(limits.timeout_secs)),
+    }
 }
 
 /// Materializes every node in `plan`, then executes `subject_sql` against
@@ -842,6 +994,7 @@ pub(crate) async fn execute_plan(
         subject_sql,
         subject_bindings,
         limits,
+        LeafSlices::Unbounded,
         &materialized,
     )
     .await
@@ -859,6 +1012,7 @@ pub(crate) async fn execute_plan_counting(
     subject_sql: &str,
     subject_bindings: &[BoundParam],
     limits: ExecLimits,
+    slices: LeafSlices<'_>,
     materialized: &AtomicUsize,
 ) -> Result<(QueryResult, Vec<TableSchema>), SqlQueryError> {
     // A backend that speaks SQL runs the whole query itself, as one statement
@@ -872,6 +1026,7 @@ pub(crate) async fn execute_plan_counting(
             subject_sql,
             subject_bindings,
             limits,
+            slices,
         )
         .await;
     }
@@ -881,13 +1036,6 @@ pub(crate) async fn execute_plan_counting(
     let labels_by_target = labels_by_target(plan);
     let mut leaf_schemas: Vec<TableSchema> = Vec::new();
     let referenced = referenced_columns(plan, subject_sql);
-    // One budget for every statement of the query, the materialization of
-    // each dependency included; a runner that executes views as backend
-    // statements runs them under it too (#2577).
-    let budget = Duration::from_secs(limits.timeout_secs);
-    let leaf_runner: Arc<dyn SofRunner> = runner
-        .with_statement_timeout(budget)
-        .unwrap_or_else(|| Arc::clone(runner));
     // A filter of the subject's SQL can be pushed into a dependency only when
     // the subject is the sole reader of it (#2574): an interior SQL View
     // reads its dependencies in full.
@@ -896,12 +1044,31 @@ pub(crate) async fn execute_plan_counting(
         .iter()
         .any(|node| matches!(node, PlanNode::SqlView { .. }));
 
-    for node in &plan.nodes {
+    for (index, node) in plan.nodes.iter().enumerate() {
         match node {
             PlanNode::Leaf {
                 internal_name,
                 view,
             } => {
+                let leaf_slice = slices.slice_for(internal_name)?;
+                let budget = step_budget(&limits)?;
+                // An export job (`bound_materialization == false` and no shared
+                // deadline) reads each dependency whole without a deadline: on
+                // MongoDB and S3 a runner budget bounds the read of a
+                // dependency as a whole (`maxTimeMS`, the in-process run
+                // deadline), which would cut a large export short.
+                let leaf_runner: Arc<dyn SofRunner> =
+                    if limits.bound_materialization || limits.deadline.is_some() {
+                        runner
+                            .with_statement_timeout(budget)
+                            .unwrap_or_else(|| Arc::clone(runner))
+                    } else {
+                        Arc::clone(runner)
+                    };
+                let leaf_filters = ViewFilters {
+                    slice: leaf_slice,
+                    ..filters.clone()
+                };
                 // An invalid `ansi/type` tag is a client error: name the view
                 // and column instead of silently dropping the tag. Checked on
                 // the view as declared, so a column the SQL never reads is
@@ -912,30 +1079,46 @@ pub(crate) async fn execute_plan_counting(
                         artifact_display_name(view, internal_name)
                     ))
                 })?;
-                // #2574: read only the columns some SQL in the plan can name.
+                // #2574: read only the columns some SQL in the plan can name
+                // on this dependency.
                 let projected = referenced
                     .as_ref()
-                    .and_then(|referenced| project_view_definition(view, referenced));
-                let (view, schema) = match &projected {
+                    .and_then(|by_node| by_node.get(internal_name))
+                    .and_then(|cols| project_view_definition(view, cols));
+                let (view, exec_schema, reported_schema) = match &projected {
                     Some(projected) => match TableSchema::try_from_view_definition(projected) {
-                        Ok(schema) => (projected, schema),
-                        Err(_) => (view, declared),
+                        Ok(schema) => {
+                            let reported = reported_leaf_schema(declared, &schema);
+                            (projected, schema, reported)
+                        }
+                        Err(_) => (view, declared.clone(), declared),
                     },
-                    None => (view, declared),
+                    None => (view, declared.clone(), declared),
                 };
                 // #2574: yield only the rows the subject's WHERE can keep, when
                 // the subject is one plain SELECT over this one dependency and
                 // reads it under one label; the SQL still runs its whole WHERE.
+                // Spellings that differ only in case are one label.
                 let pushed = subject_only
                     .then(|| labels_by_target.get(internal_name))
                     .flatten()
-                    .and_then(|labels| match labels.as_slice() {
-                        [label] => pushable_predicates(subject_sql, label),
-                        _ => None,
+                    .filter(|labels| {
+                        labels
+                            .windows(2)
+                            .all(|pair| label_table_key(&pair[0]) == label_table_key(&pair[1]))
+                    })
+                    .and_then(|labels| {
+                        labels.iter().find_map(|label| {
+                            pushable_predicates_for_dialect(
+                                subject_sql,
+                                label,
+                                NativeDialect::Sqlite,
+                            )
+                        })
                     })
                     .and_then(|predicates| push_down_view_definition(view, &predicates));
                 let view = pushed.as_ref().unwrap_or(view);
-                engine.create_table(internal_name, &schema)?;
+                engine.create_table(internal_name, &exec_schema)?;
                 let view_label = artifact_display_name(view, internal_name);
                 let start = std::time::Instant::now();
                 // The engine sees row errors as bare strings; this keeps the
@@ -944,12 +1127,20 @@ pub(crate) async fn execute_plan_counting(
                 // into a 503 (#2048) or a 504 (#2577) below.
                 let failure: Arc<OnceLock<SourceFailure>> = Arc::new(OnceLock::new());
                 // The engine reads the rows on a blocking thread; dropping
-                // `stop_tx` ends the stream there, so giving up on the
-                // dependency below also releases that thread.
+                // `stop_tx` ends the stream there and setting the persistent
+                // cancel flag + interrupt ensures a queued or idle worker
+                // aborts as soon as it wakes up (R6).
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let cancel_flag = engine.cancel_flag();
+                let interrupt = engine.interrupt_handle();
+                let mut cancel_guard = EngineCancelGuard::new(move || {
+                    drop(stop_tx);
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    interrupt.interrupt();
+                });
                 let materialize = async {
                     let row_stream = leaf_runner
-                        .run_view(tenant, view.clone(), filters.clone())
+                        .run_view(tenant, view.clone(), leaf_filters)
                         .await
                         .map_err(MaterializeFailure::Start)?;
                     let row_stream =
@@ -957,7 +1148,7 @@ pub(crate) async fn execute_plan_counting(
                     engine
                         .insert_rows(
                             internal_name,
-                            &schema,
+                            &exec_schema,
                             Box::pin(row_stream),
                             limits.max_source_rows_per_vd,
                         )
@@ -971,13 +1162,16 @@ pub(crate) async fn execute_plan_counting(
                 // statement ends on the server too, not only here (#2577). An
                 // export job leaves the whole unbounded and relies on the
                 // runner's per-statement budget (`bound_materialization`).
-                let outcome = if limits.bound_materialization {
+                let outcome = if limits.bound_materialization || limits.deadline.is_some() {
                     tokio::time::timeout(budget, materialize).await
                 } else {
                     Ok(materialize.await)
                 };
                 let (returned_engine, inserted) = match outcome {
-                    Ok(Ok(v)) => v,
+                    Ok(Ok(v)) => {
+                        cancel_guard.disarm();
+                        v
+                    }
                     Ok(Err(MaterializeFailure::Start(SofError::Unavailable(message)))) => {
                         warn!(
                             table = %internal_name,
@@ -1049,6 +1243,11 @@ pub(crate) async fn execute_plan_counting(
                                         secs: limits.timeout_secs,
                                     }
                                 }
+                                Some(SourceFailure::InvalidView(message)) => {
+                                    SqlQueryError::MalformedLibrary(format!(
+                                        "dependency view '{view_label}': {message}"
+                                    ))
+                                }
                                 None => SqlQueryError::SourceStream(text),
                             },
                             other => other,
@@ -1062,7 +1261,7 @@ pub(crate) async fn execute_plan_counting(
                         return Err(e);
                     }
                     Err(_elapsed) => {
-                        drop(stop_tx);
+                        drop(cancel_guard);
                         warn!(
                             table = %internal_name,
                             view = %view_label,
@@ -1082,14 +1281,15 @@ pub(crate) async fn execute_plan_counting(
                     table = %internal_name,
                     view = %view_label,
                     rows = inserted,
-                    columns = schema.columns.len(),
+                    columns = exec_schema.columns.len(),
                     projected = projected.is_some(),
                     pushed = pushed.is_some(),
                     elapsed_ms,
                     "materialized SQL query dependency"
                 );
-                leaf_schemas.push(schema);
-                engine = materialize_labels(engine, internal_name, &labels_by_target).await?;
+                leaf_schemas.push(reported_schema);
+                engine =
+                    materialize_labels(engine, internal_name, &labels_by_target, &limits).await?;
             }
             PlanNode::SqlView {
                 internal_name,
@@ -1098,14 +1298,19 @@ pub(crate) async fn execute_plan_counting(
                 ..
             } => {
                 let start = std::time::Instant::now();
+                let budget = step_budget(&limits)?;
                 let (returned_engine, result) = run_select_with_timeout(
                     engine,
                     sql.clone(),
                     Vec::new(),
                     limits.max_source_rows_per_vd.saturating_add(1),
+                    budget,
                     limits.timeout_secs,
                 )
-                .await?;
+                .await
+                .map_err(|e| {
+                    unreadable_label_error(e, name, sql, &plan.nodes[..index], &labels_by_target)
+                })?;
                 engine = returned_engine;
                 if result.rows.len() > limits.max_source_rows_per_vd {
                     materialized.fetch_add(result.rows.len(), Ordering::Relaxed);
@@ -1118,7 +1323,7 @@ pub(crate) async fn execute_plan_counting(
                 }
                 let rows = result.rows.len();
                 materialized.fetch_add(rows, Ordering::Relaxed);
-                engine = materialize_query_result(engine, internal_name, result).await?;
+                engine = materialize_query_result(engine, internal_name, result, &limits).await?;
                 let elapsed_ms = start.elapsed().as_millis();
                 debug!(
                     table = %internal_name,
@@ -1126,7 +1331,8 @@ pub(crate) async fn execute_plan_counting(
                     elapsed_ms,
                     "materialized SQL view node"
                 );
-                engine = materialize_labels(engine, internal_name, &labels_by_target).await?;
+                engine =
+                    materialize_labels(engine, internal_name, &labels_by_target, &limits).await?;
             }
             PlanNode::Terminology {
                 internal_name,
@@ -1137,30 +1343,51 @@ pub(crate) async fn execute_plan_counting(
                 engine.create_table(internal_name, &schema)?;
                 let rows: Vec<Result<Value, String>> =
                     relation.rows.iter().cloned().map(Ok).collect();
-                let (returned_engine, inserted) = engine
-                    .insert_rows(
-                        internal_name,
-                        &schema,
-                        Box::pin(futures::stream::iter(rows)),
-                        limits.max_source_rows_per_vd,
-                    )
-                    .await
-                    .map_err(|e| match e {
-                        SqlQueryError::RowCapExceeded { max } => {
-                            materialized.fetch_add(max, Ordering::Relaxed);
-                            SqlQueryError::DependencyRowCapExceeded {
-                                label: dependency_label(&labels_by_target, internal_name, name)
-                                    .to_string(),
-                                kind: match relation.kind {
-                                    TerminologyKind::ValueSet => DependencyKind::ValueSet,
-                                    TerminologyKind::ConceptMap => DependencyKind::ConceptMap,
-                                },
-                                view: name.clone(),
-                                max,
-                            }
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let cancel_flag = engine.cancel_flag();
+                let interrupt = engine.interrupt_handle();
+                let mut cancel_guard = EngineCancelGuard::new(move || {
+                    drop(stop_tx);
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    interrupt.interrupt();
+                });
+                let insert_fut = engine.insert_rows(
+                    internal_name,
+                    &schema,
+                    Box::pin(futures::stream::iter(rows).take_until(stop_rx)),
+                    limits.max_source_rows_per_vd,
+                );
+                let inserted_outcome = if limits.deadline.is_some() {
+                    let budget = step_budget(&limits)?;
+                    match tokio::time::timeout(budget, insert_fut).await {
+                        Ok(res) => res,
+                        Err(_elapsed) => {
+                            drop(cancel_guard);
+                            return Err(SqlQueryError::Timeout {
+                                secs: limits.timeout_secs,
+                            });
                         }
-                        other => other,
-                    })?;
+                    }
+                } else {
+                    insert_fut.await
+                };
+                let (returned_engine, inserted) = inserted_outcome.map_err(|e| match e {
+                    SqlQueryError::RowCapExceeded { max } => {
+                        materialized.fetch_add(max, Ordering::Relaxed);
+                        SqlQueryError::DependencyRowCapExceeded {
+                            label: dependency_label(&labels_by_target, internal_name, name)
+                                .to_string(),
+                            kind: match relation.kind {
+                                TerminologyKind::ValueSet => DependencyKind::ValueSet,
+                                TerminologyKind::ConceptMap => DependencyKind::ConceptMap,
+                            },
+                            view: name.clone(),
+                            max,
+                        }
+                    }
+                    other => other,
+                })?;
+                cancel_guard.disarm();
                 engine = returned_engine;
                 materialized.fetch_add(inserted, Ordering::Relaxed);
                 debug!(
@@ -1170,16 +1397,20 @@ pub(crate) async fn execute_plan_counting(
                     "materialized SQL query terminology dependency"
                 );
                 leaf_schemas.push(schema);
-                engine = materialize_labels(engine, internal_name, &labels_by_target).await?;
+                engine =
+                    materialize_labels(engine, internal_name, &labels_by_target, &limits).await?;
             }
         }
     }
 
+    let budget = step_budget(&limits)?;
+    let final_sql = wrap_embedded_peek_order(subject_sql, limits.peek_order, limits.max_rows)?;
     let (_, result) = run_select_with_timeout(
         engine,
-        subject_sql.to_string(),
+        final_sql,
         subject_bindings.to_vec(),
         limits.max_rows,
+        budget,
         limits.timeout_secs,
     )
     .await?;
@@ -1193,7 +1424,9 @@ pub(crate) async fn execute_plan_counting(
 ///
 /// No dependency is materialized, so `max_source_rows_per_vd` does not apply:
 /// the database applies the query's filters and joins while it reads the
-/// views. `max_rows` still caps the result and `timeout_secs` the statement.
+/// views. `max_rows` still caps the result and `timeout_secs` (or `deadline`)
+/// the statement.
+#[allow(clippy::too_many_arguments)]
 async fn execute_plan_native(
     runner: &Arc<dyn SofRunner>,
     tenant: &TenantContext,
@@ -1202,6 +1435,7 @@ async fn execute_plan_native(
     subject_sql: &str,
     subject_bindings: &[BoundParam],
     limits: ExecLimits,
+    slices: LeafSlices<'_>,
 ) -> Result<(QueryResult, Vec<TableSchema>), SqlQueryError> {
     let labels_by_target = labels_by_target(plan);
     let referenced = referenced_columns(plan, subject_sql);
@@ -1221,6 +1455,7 @@ async fn execute_plan_native(
                 internal_name,
                 view,
             } => {
+                let leaf_slice = slices.slice_for(internal_name)?;
                 let display = artifact_display_name(view, internal_name).to_string();
                 // An invalid `ansi/type` tag is a client error, checked on the
                 // view as declared, so a column the SQL never reads is still
@@ -1228,23 +1463,35 @@ async fn execute_plan_native(
                 let declared = TableSchema::try_from_view_definition(view).map_err(|e| {
                     SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
                 })?;
-                // Compile only the columns some SQL in the plan can name.
+                // Compile only the columns some SQL in the plan can name on
+                // this dependency.
                 let projected = referenced
                     .as_ref()
-                    .and_then(|referenced| project_view_definition(view, referenced));
-                let (view, schema) = match projected {
+                    .and_then(|by_node| by_node.get(internal_name))
+                    .and_then(|cols| project_view_definition(view, cols));
+                let (view, reported_schema) = match projected {
                     Some(projected) => match TableSchema::try_from_view_definition(&projected) {
-                        Ok(schema) => (projected, schema),
+                        Ok(schema) => {
+                            let reported = reported_leaf_schema(declared, &schema);
+                            (projected, reported)
+                        }
                         Err(_) => (view.clone(), declared),
                     },
                     None => (view.clone(), declared),
                 };
-                leaf_schemas.push(schema);
+                // Single-table selective code prefiltering is extracted directly
+                // by the native runner in the backend's own SQL dialect without
+                // mutating the leaf ViewDefinition's `where` array (avoiding
+                // SQLite `json_extract` integer-vs-text divergence on malformed
+                // non-string codes and keeping the SQL parsed in the executing
+                // dialect).
+                leaf_schemas.push(reported_schema);
                 relations.push(NativeRelation {
                     name: internal_name.clone(),
                     display,
                     labels: labels_of(internal_name),
                     source: NativeRelationSource::View(view),
+                    slice: leaf_slice,
                 });
             }
             PlanNode::SqlView {
@@ -1257,6 +1504,7 @@ async fn execute_plan_native(
                 display: name.clone(),
                 labels: labels_of(internal_name),
                 source: NativeRelationSource::Sql(sql.clone()),
+                slice: None,
             }),
             PlanNode::Terminology {
                 internal_name,
@@ -1279,10 +1527,12 @@ async fn execute_plan_native(
                             .collect(),
                         rows: relation.rows.clone(),
                     },
+                    slice: None,
                 });
             }
         }
     }
+    let timeout = step_budget(&limits)?;
     let start = std::time::Instant::now();
     let result = runner
         .run_sql_query(
@@ -1293,7 +1543,10 @@ async fn execute_plan_native(
                 bindings: subject_bindings.to_vec(),
                 filters: filters.clone(),
                 max_rows: limits.max_rows,
-                timeout: Duration::from_secs(limits.timeout_secs),
+                timeout,
+                peek: limits.peek,
+                peek_order: limits.peek_order,
+                export: !limits.bound_materialization,
             },
         )
         .await
@@ -1315,22 +1568,79 @@ async fn execute_plan_native(
     Ok((result, leaf_schemas))
 }
 
-/// Every identifier the plan's SQL — the subject's and each interior SQLView
-/// node's — can resolve to a column, lower-cased; `None` when any of them may
-/// read columns it does not name (see
-/// [`helios_sof::sqlquery::referenced_identifiers`]).
+/// Builds the response-metadata schema for a projected leaf ViewDefinition:
+/// keeps only the column names materialized in `projected`, while preserving
+/// each column's original declared FHIR type and `ansi/type` tag from
+/// `declared`. This ensures a zero-column constant `'1'` fallback (which
+/// rewrites its execution path to a string literal) never mutates the public
+/// `$sql-run` / Parquet output type of a same-named result column.
+fn reported_leaf_schema(declared: TableSchema, projected: &TableSchema) -> TableSchema {
+    let kept: HashSet<&str> = projected.columns.iter().map(|c| c.name.as_str()).collect();
+    TableSchema {
+        columns: declared
+            .columns
+            .into_iter()
+            .filter(|c| kept.contains(c.name.as_str()))
+            .collect(),
+    }
+}
+
+/// For each leaf dependency node (keyed by `internal_name`), the set of
+/// lower-cased column names any consumer SQL in the plan can resolve on it;
+/// `None` when any SQL in the plan may read columns it does not name (see
+/// [`helios_sof::sqlquery::referenced_columns_by_table`]).
 ///
-/// One set for the whole plan: a dependency is read under labels by several
-/// consumers, and a name any of them spells is kept in every view. Coarser
-/// than a per-table analysis, and never wrong.
-fn referenced_columns(plan: &GraphPlan, subject_sql: &str) -> Option<HashSet<String>> {
-    let mut referenced = referenced_identifiers(subject_sql)?;
+/// Qualified references (`o.category_code`) stay scoped to the dependency
+/// bound to `o`, while unqualified references and `USING` columns are
+/// attributed to every in-scope dependency of that statement. Both the
+/// embedded SQLite engine and the native composer expose all plan labels in a
+/// flat namespace, so every SQL statement's references are credited against
+/// all leaf edges in the plan (not only that node's direct `edges`).
+fn referenced_columns(
+    plan: &GraphPlan,
+    subject_sql: &str,
+) -> Option<HashMap<String, HashSet<String>>> {
+    let mut by_node: HashMap<String, HashSet<String>> = HashMap::new();
     for node in &plan.nodes {
-        if let PlanNode::SqlView { sql, .. } = node {
-            referenced.extend(referenced_identifiers(sql)?);
+        if let PlanNode::Leaf { internal_name, .. } = node {
+            by_node.entry(internal_name.clone()).or_default();
         }
     }
-    Some(referenced)
+
+    let mut leaf_edges: Vec<(&str, &str)> = Vec::new();
+    for edge in &plan.subject_edges {
+        if by_node.contains_key(&edge.target_internal_name) {
+            leaf_edges.push((&edge.label, &edge.target_internal_name));
+        }
+    }
+    for node in &plan.nodes {
+        if let PlanNode::SqlView { edges, .. } = node {
+            for edge in edges {
+                if by_node.contains_key(&edge.target_internal_name) {
+                    leaf_edges.push((&edge.label, &edge.target_internal_name));
+                }
+            }
+        }
+    }
+
+    let mut absorb = |sql: &str| -> Option<()> {
+        let refs = referenced_columns_by_table(sql)?;
+        for &(label, target) in &leaf_edges {
+            by_node
+                .entry(target.to_string())
+                .or_default()
+                .extend(refs.columns_for(label));
+        }
+        Some(())
+    };
+
+    absorb(subject_sql)?;
+    for node in &plan.nodes {
+        if let PlanNode::SqlView { sql, .. } = node {
+            absorb(sql)?;
+        }
+    }
+    Some(by_node)
 }
 
 /// Picks a human-readable name for a dependency artifact (a ViewDefinition
@@ -1362,13 +1672,62 @@ fn dependency_label<'a>(
         .map_or(fallback, String::as_str)
 }
 
+/// The error for SQL View `view_name` on the embedded engine when `sql` reads
+/// a label it cannot: its own, or one materialized after it. It gets the
+/// refusal of the native engines; any other error is returned as it is.
+///
+/// SQLite reports "no such table" for such a label, but also for a qualifier
+/// that names nothing in the query (`SELECT enc.* FROM enc e`), so the table it
+/// names must be a declared label that no node of `materialized` (the nodes
+/// before this one) has, and one the SQL reads.
+fn unreadable_label_error(
+    error: SqlQueryError,
+    view_name: &str,
+    sql: &str,
+    materialized: &[PlanNode],
+    labels_by_target: &HashMap<String, Vec<String>>,
+) -> SqlQueryError {
+    let SqlQueryError::Sqlite(sqlite) = &error else {
+        return error;
+    };
+    let text = sqlite.to_string();
+    // The driver may add the SQL after the name; a label has no spaces.
+    let Some(table) = text
+        .strip_prefix("no such table: ")
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return error;
+    };
+    let is_table = |labels: &Vec<String>| {
+        labels
+            .iter()
+            .any(|label| label_table_key(label) == label_table_key(table))
+    };
+    let readable = materialized.iter().any(|node| match node {
+        PlanNode::Leaf { internal_name, .. }
+        | PlanNode::SqlView { internal_name, .. }
+        | PlanNode::Terminology { internal_name, .. } => {
+            labels_by_target.get(internal_name).is_some_and(is_table)
+        }
+    });
+    if readable || !labels_by_target.values().any(is_table) {
+        return error;
+    }
+    match unreadable_label_refusal(sql, table) {
+        Some(refusal) => SqlQueryError::Unsupported(format!("SQL View '{view_name}': {refusal}")),
+        None => error,
+    }
+}
+
 /// Groups every distinct label used anywhere in the plan by the internal
 /// table name it aliases. Phase 1's [`register_label`] guarantees a label
 /// never targets two different nodes, so each label appears under exactly
 /// one target — but the *same* label may legitimately be declared by more
 /// than one consumer for that target (e.g. two SQLView nodes each depending
 /// on a shared node under the same label name), so this dedupes per target
-/// to materialize each label table once.
+/// to materialize each label table once. Labels that differ only in case are
+/// all kept: on PostgreSQL a quoted name is found only as it was declared. The
+/// engines that compare names without case define their table once.
 fn labels_by_target(plan: &GraphPlan) -> HashMap<String, Vec<String>> {
     let mut by_target: HashMap<String, HashSet<String>> = HashMap::new();
     for node in &plan.nodes {
@@ -1398,27 +1757,55 @@ fn labels_by_target(plan: &GraphPlan) -> HashMap<String, Vec<String>> {
 /// internal name — finds it. Each label is a view over the internal table
 /// (`CREATE VIEW "<label>" AS SELECT * FROM "<internal>"`): no rows are
 /// copied, and the DDL runs on a blocking thread like every other SQLite
-/// statement in the plan. A node with no referencing label is a no-op
+/// statement in the plan. Labels that differ only in case are one view, since
+/// SQLite compares names without case. A node with no referencing label is a no-op
 /// (never happens in practice: every plan node exists only because some
 /// edge pointed at it).
 async fn materialize_labels(
     engine: InMemorySqlEngine,
     internal_name: &str,
     labels_by_target: &HashMap<String, Vec<String>>,
+    limits: &ExecLimits,
 ) -> Result<InMemorySqlEngine, SqlQueryError> {
     let Some(labels) = labels_by_target.get(internal_name) else {
         return Ok(engine);
     };
     let internal_name = internal_name.to_string();
-    let labels = labels.clone();
-    tokio::task::spawn_blocking(move || {
+    let mut labels = labels.clone();
+    let mut seen = HashSet::new();
+    labels.retain(|label| seen.insert(label_table_key(label)));
+    let cancel_flag = engine.cancel_flag();
+    let interrupt = engine.interrupt_handle();
+    let mut cancel_guard = EngineCancelGuard::new(move || {
+        cancel_flag.store(true, Ordering::Relaxed);
+        interrupt.interrupt();
+    });
+    let fut = tokio::task::spawn_blocking(move || {
         for label in &labels {
             engine.create_view(label, &internal_name)?;
         }
         Ok(engine)
-    })
-    .await
-    .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
+    });
+    let result = if limits.deadline.is_some() {
+        let budget = step_budget(limits)?;
+        match tokio::time::timeout(budget, fut).await {
+            Ok(joined) => joined
+                .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?,
+            Err(_elapsed) => {
+                drop(cancel_guard);
+                return Err(SqlQueryError::Timeout {
+                    secs: limits.timeout_secs,
+                });
+            }
+        }
+    } else {
+        fut.await
+            .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
+    };
+    if result.is_ok() {
+        cancel_guard.disarm();
+    }
+    result
 }
 
 /// Builds a [`TableSchema`] from a [`QueryResult`]'s columns and inferred
@@ -1451,6 +1838,7 @@ async fn materialize_query_result(
     engine: InMemorySqlEngine,
     table_name: &str,
     result: QueryResult,
+    limits: &ExecLimits,
 ) -> Result<InMemorySqlEngine, SqlQueryError> {
     let schema = schema_from_query_result(&result);
     engine.create_table(table_name, &schema)?;
@@ -1464,33 +1852,254 @@ async fn materialize_query_result(
         }
         Ok(Value::Object(obj))
     });
-    let (returned_engine, _inserted) = engine
-        .insert_rows(
-            table_name,
-            &schema,
-            Box::pin(futures::stream::iter(rows)),
-            cap,
-        )
-        .await?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel_flag = engine.cancel_flag();
+    let interrupt = engine.interrupt_handle();
+    let mut cancel_guard = EngineCancelGuard::new(move || {
+        drop(stop_tx);
+        cancel_flag.store(true, Ordering::Relaxed);
+        interrupt.interrupt();
+    });
+    let insert_fut = engine.insert_rows(
+        table_name,
+        &schema,
+        Box::pin(futures::stream::iter(rows).take_until(stop_rx)),
+        cap,
+    );
+    let (returned_engine, _inserted) = if limits.deadline.is_some() {
+        let budget = step_budget(limits)?;
+        match tokio::time::timeout(budget, insert_fut).await {
+            Ok(res) => res?,
+            Err(_elapsed) => {
+                drop(cancel_guard);
+                return Err(SqlQueryError::Timeout {
+                    secs: limits.timeout_secs,
+                });
+            }
+        }
+    } else {
+        insert_fut.await?
+    };
+    cancel_guard.disarm();
     Ok(returned_engine)
+}
+
+/// Cancels the embedded SQLite engine (both its persistent cancel flag and its
+/// `sqlite3_interrupt` handle) if the owning future is dropped or times out
+/// before completion. Disarmed on normal completion via [`Self::disarm`].
+struct EngineCancelGuard<F: FnOnce()> {
+    cancel: Option<F>,
+}
+
+impl<F: FnOnce()> EngineCancelGuard<F> {
+    fn new(cancel: F) -> Self {
+        Self {
+            cancel: Some(cancel),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.cancel = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for EngineCancelGuard<F> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+/// Converts a 1-based `(line, column)` `sqlparser` [`Location`] (counting
+/// Unicode characters, `\n` starting a new line) into a UTF-8 byte offset in
+/// `sql`.
+fn location_to_byte_offset(sql: &str, loc: sqlparser::tokenizer::Location) -> Option<usize> {
+    let mut cur_line = 1u64;
+    let mut cur_col = 1u64;
+    for (byte_idx, ch) in sql.char_indices() {
+        if cur_line == loc.line && cur_col == loc.column {
+            return Some(byte_idx);
+        }
+        if ch == '\n' {
+            cur_line += 1;
+            cur_col = 1;
+        } else {
+            cur_col += 1;
+        }
+    }
+    if cur_line == loc.line && cur_col == loc.column {
+        Some(sql.len())
+    } else {
+        None
+    }
+}
+
+/// Wraps a validated embedded-SQLite subject query with the canonical peek row
+/// order and row limit without re-serializing its AST (S5).
+///
+/// Tokenizes the validated SQL with `SQLiteDialect`, drops trailing
+/// whitespace, comment, and semicolon tokens, and slices the original string
+/// up to the end of the last kept token so SQLite-specific syntax (`0x1F`,
+/// `NOTNULL`, quoted column names like `s."1+2"`) is preserved verbatim.
+fn wrap_embedded_peek_order(
+    subject_sql: &str,
+    peek_order: PeekOrder,
+    max_rows: usize,
+) -> Result<String, SqlQueryError> {
+    match peek_order {
+        PeekOrder::Canonical { columns } if columns > 0 => {
+            use sqlparser::dialect::SQLiteDialect;
+            use sqlparser::tokenizer::{Token, Tokenizer};
+
+            let tokens = Tokenizer::new(&SQLiteDialect {}, subject_sql)
+                .tokenize_with_location()
+                .map_err(|e| {
+                    SqlQueryError::Internal(format!(
+                        "failed to tokenize validated SQL for canonical peek wrapper: {e}"
+                    ))
+                })?;
+            let last_kept = tokens.iter().rev().find(|t| {
+                !matches!(
+                    t.token,
+                    Token::Whitespace(_) | Token::SemiColon | Token::EOF
+                )
+            });
+            let Some(last) = last_kept else {
+                return Err(SqlQueryError::Internal(
+                    "expected a non-empty SELECT query for canonical peek wrapper".to_string(),
+                ));
+            };
+            let end_byte =
+                location_to_byte_offset(subject_sql, last.span.end).ok_or_else(|| {
+                    SqlQueryError::Internal(
+                        "failed to map token end location for canonical peek wrapper".to_string(),
+                    )
+                })?;
+            let inner = &subject_sql[..end_byte];
+            let ordinals = (1..=columns)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+            Ok(format!(
+                "SELECT * FROM (\n{inner}\n) AS __hfs_peek_q ORDER BY {ordinals} LIMIT {limit}"
+            ))
+        }
+        _ => Ok(subject_sql.to_string()),
+    }
+}
+
+/// Aborts the timeout watchdog and interrupts the SQLite engine if the future
+/// owning `run_select_with_timeout` is dropped before completion.
+struct SelectWatchdogGuard<F: FnOnce()> {
+    watchdog: Option<tokio::task::JoinHandle<()>>,
+    on_abort: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for SelectWatchdogGuard<F> {
+    fn drop(&mut self) {
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.abort();
+        }
+        if let Some(cancel) = self.on_abort.take() {
+            cancel();
+        }
+    }
 }
 
 /// Runs one SELECT statement on a blocking thread under a watchdog timeout
 /// (mirrors the exact mechanism `$sql-run` has always used for the
 /// subject's own query), returning ownership of `engine` alongside the
 /// result so the caller can keep using it for the next node.
+///
+/// S2: On success, sets the per-call `done` flag, aborts and awaits the
+/// watchdog task, and clears the engine cancel flag so a timeout firing right
+/// at the completion boundary can never poison subsequent SqlView
+/// materialization on the same engine.
+/// Test-only synchronization hook for `run_select_with_timeout_with_hook` (C9):
+/// forces the watchdog to fire *after* `execute_select` returned `Ok` and
+/// *before* `done` is stored, deterministically exercising the boundary path
+/// where `engine.clear_cancelled()` must un-poison the engine.
+#[cfg(test)]
+struct WatchdogBoundarySync {
+    select_done_tx: tokio::sync::oneshot::Sender<()>,
+    select_done_rx: tokio::sync::oneshot::Receiver<()>,
+    watchdog_fired_tx: tokio::sync::oneshot::Sender<()>,
+    watchdog_fired_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
 async fn run_select_with_timeout(
     engine: InMemorySqlEngine,
     sql: String,
     bindings: Vec<BoundParam>,
     max_rows: usize,
+    budget: Duration,
     timeout_secs: u64,
 ) -> Result<(InMemorySqlEngine, QueryResult), SqlQueryError> {
-    let interrupt = engine.interrupt_handle();
+    run_select_with_timeout_inner(
+        engine,
+        sql,
+        bindings,
+        max_rows,
+        budget,
+        timeout_secs,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_select_with_timeout_inner(
+    engine: InMemorySqlEngine,
+    sql: String,
+    bindings: Vec<BoundParam>,
+    max_rows: usize,
+    budget: Duration,
+    timeout_secs: u64,
+    #[cfg(test)] sync: Option<WatchdogBoundarySync>,
+) -> Result<(InMemorySqlEngine, QueryResult), SqlQueryError> {
+    #[cfg(test)]
+    let (select_done_tx, select_done_rx, watchdog_fired_tx, watchdog_fired_rx) = match sync {
+        Some(s) => (
+            Some(s.select_done_tx),
+            Some(s.select_done_rx),
+            Some(s.watchdog_fired_tx),
+            Some(s.watchdog_fired_rx),
+        ),
+        None => (None, None, None, None),
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let watchdog_done = Arc::clone(&done);
+    let watchdog_flag = engine.cancel_flag();
+    let watchdog_interrupt = engine.interrupt_handle();
+    let drop_flag = engine.cancel_flag();
+    let drop_interrupt = engine.interrupt_handle();
     let watchdog = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
-        interrupt.interrupt();
+        #[cfg(test)]
+        if let Some(rx) = select_done_rx {
+            let _ = rx.await;
+        } else {
+            tokio::time::sleep(budget).await;
+        }
+        #[cfg(not(test))]
+        tokio::time::sleep(budget).await;
+        if !watchdog_done.load(Ordering::Acquire) {
+            watchdog_flag.store(true, Ordering::Release);
+            watchdog_interrupt.interrupt();
+        }
+        #[cfg(test)]
+        if let Some(tx) = watchdog_fired_tx {
+            let _ = tx.send(());
+        }
     });
+    let mut guard = SelectWatchdogGuard {
+        watchdog: Some(watchdog),
+        on_abort: Some(move || {
+            drop_flag.store(true, Ordering::Release);
+            drop_interrupt.interrupt();
+        }),
+    };
     let (engine, exec_result) = tokio::task::spawn_blocking(move || {
         let mut engine = engine;
         let r = engine.execute_select(&sql, &bindings, max_rows);
@@ -1498,9 +2107,23 @@ async fn run_select_with_timeout(
     })
     .await
     .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?;
-    watchdog.abort();
+    #[cfg(test)]
+    if let (Some(tx), Some(rx)) = (select_done_tx, watchdog_fired_rx) {
+        let _ = tx.send(());
+        let _ = rx.await;
+    }
+    done.store(true, Ordering::Release);
+    guard.on_abort = None;
+    if let Some(handle) = guard.watchdog.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    drop(guard);
     match exec_result {
-        Ok(r) => Ok((engine, r)),
+        Ok(r) => {
+            engine.clear_cancelled();
+            Ok((engine, r))
+        }
         Err(e) if e.to_string().contains("interrupted") => {
             Err(SqlQueryError::Timeout { secs: timeout_secs })
         }
@@ -1509,12 +2132,14 @@ async fn run_select_with_timeout(
 }
 
 /// How a dependency's row stream failed, when the kind matters to the answer:
-/// the store was unavailable (503, #2048) or it stopped the view's statement
-/// at its time limit (504, #2577). Any other row error is a server fault.
+/// the store was unavailable (503, #2048), it stopped the view's statement
+/// at its time limit (504, #2577), or the runner refused the view while
+/// evaluating it (422, #3776). Any other row error is a server fault.
 #[derive(Debug, Clone)]
 enum SourceFailure {
     Unavailable(String),
     Timeout(String),
+    InvalidView(String),
 }
 
 /// Where materializing a leaf dependency failed: starting its view
@@ -1550,6 +2175,9 @@ fn adapt_row_stream(
                 SofError::Timeout(message) => {
                     let _ = failure.set(SourceFailure::Timeout(message.clone()));
                 }
+                SofError::InvalidViewDefinition(message) => {
+                    let _ = failure.set(SourceFailure::InvalidView(message.clone()));
+                }
                 _ => {}
             }
             e.to_string()
@@ -1572,10 +2200,18 @@ mod tests {
 
     #[async_trait]
     impl ArtifactFetcher for MapFetcher {
-        async fn fetch(&self, url: &str) -> Result<Value, RestError> {
-            self.0.get(url).cloned().ok_or_else(|| RestError::NotFound {
-                resource_type: "ViewDefinition or Library".to_string(),
-                id: url.to_string(),
+        async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError> {
+            let content = self
+                .0
+                .get(url)
+                .cloned()
+                .ok_or_else(|| RestError::NotFound {
+                    resource_type: "ViewDefinition or Library".to_string(),
+                    id: url.to_string(),
+                })?;
+            Ok(StoredArtifact {
+                content,
+                version_id: Some("1".to_string()),
             })
         }
     }
@@ -1602,7 +2238,7 @@ mod tests {
 
     #[async_trait]
     impl ArtifactFetcher for CountingFetcher {
-        async fn fetch(&self, url: &str) -> Result<Value, RestError> {
+        async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError> {
             self.fetched
                 .lock()
                 .expect("fetch log lock")
@@ -1621,6 +2257,7 @@ mod tests {
                     view: view_definition(&format!("http://example.org/p/{i}")),
                 })
                 .collect(),
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
         match check_max_nodes(&plan, max).unwrap_err() {
@@ -1938,6 +2575,84 @@ mod tests {
         );
     }
 
+    /// SQL table names are compared without case, so `Enc` and `enc` cannot
+    /// name two artifacts: SQL View `b`, labelled `enc`, would read `a`.
+    #[tokio::test]
+    async fn labels_differing_only_in_case_cannot_name_two_artifacts() {
+        let fetcher = MapFetcher(HashMap::from([
+            (
+                "http://example.org/a".to_string(),
+                view_definition("http://example.org/a"),
+            ),
+            (
+                "http://example.org/b".to_string(),
+                sql_view("http://example.org/b", "SELECT * FROM enc", &[]),
+            ),
+        ]));
+        let deps = [
+            depends_on("Enc", "http://example.org/a"),
+            depends_on("enc", "http://example.org/b"),
+        ];
+        let errors = build_plan(&fetcher, &[], subject_node(&deps))
+            .await
+            .expect_err("one table name for two artifacts must be rejected");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            matches!(
+                &errors[0],
+                RestError::BadRequest { message }
+                    if message == "labels 'Enc' and 'enc' are used for two different \
+                                   dependencies in this request; SQL table names are compared \
+                                   without case, so each label must resolve to exactly one \
+                                   artifact"
+            ),
+            "{errors:?}"
+        );
+    }
+
+    /// The same artifact under `Enc` in one Library and `ENC` in another is
+    /// one table, readable in any case, quoted or not. Every spelling reaches
+    /// the runner, which on PostgreSQL finds a quoted name only as declared.
+    #[tokio::test]
+    async fn one_artifact_under_labels_differing_only_in_case_runs_embedded() {
+        let fetcher = MapFetcher(HashMap::from([
+            (
+                "http://example.org/a".to_string(),
+                view_definition("http://example.org/a"),
+            ),
+            (
+                "http://example.org/b".to_string(),
+                sql_view(
+                    "http://example.org/b",
+                    "SELECT * FROM enc",
+                    &[("ENC", "http://example.org/a")],
+                ),
+            ),
+        ]));
+        let deps = [
+            depends_on("Enc", "http://example.org/a"),
+            depends_on("b", "http://example.org/b"),
+        ];
+        let plan = build_plan(&fetcher, &[], subject_node(&deps))
+            .await
+            .expect("one artifact, one table");
+        let mut labels = labels_by_target(&plan)
+            .into_values()
+            .find(|labels| labels.len() > 1)
+            .expect("the shared artifact keeps both labels");
+        labels.sort();
+        assert_eq!(labels, ["ENC", "Enc"]);
+        let (result, _) = run_plan(
+            3,
+            limits(100, 100),
+            &plan,
+            "SELECT x.id FROM \"Enc\" x JOIN \"ENC\" y ON y.id = x.id JOIN b ON b.id = x.id",
+        )
+        .await
+        .expect("the plan runs");
+        assert_eq!(result.rows.len(), 3);
+    }
+
     #[tokio::test]
     async fn inline_context_artifact_satisfies_a_dependency_the_fetcher_cannot_resolve() {
         let fetcher = MapFetcher(HashMap::new());
@@ -1947,6 +2662,44 @@ mod tests {
             .await
             .expect("inline artifact should resolve when the fetcher has nothing at that url");
         assert_eq!(plan.node_count(), 1);
+        assert_eq!(
+            plan.dependencies,
+            [DependencyOrigin::Context {
+                digest: super::super::authz::definition_digest(&inline[0])
+            }]
+        );
+    }
+
+    /// The plan says where each definition came from (#3497): the version
+    /// read for a stored one, a digest for one only `context` supplied, and
+    /// one entry for a dependency two consumers share.
+    #[tokio::test]
+    async fn the_plan_records_where_each_dependency_came_from() {
+        let stored_url = "http://example.org/stored-leaf";
+        let context_url = "http://example.org/context-leaf";
+        let mut stored = view_definition(stored_url);
+        stored["id"] = json!("stored-leaf");
+        let fetcher = MapFetcher(HashMap::from([(stored_url.to_string(), stored)]));
+        let inline = vec![view_definition(context_url)];
+        let deps = vec![
+            depends_on("a", stored_url),
+            depends_on("b", context_url),
+            depends_on("c", stored_url),
+        ];
+        let plan = build_plan(&fetcher, &inline, subject_node(&deps))
+            .await
+            .expect("both dependencies resolve");
+        assert_eq!(
+            plan.dependencies,
+            [
+                DependencyOrigin::Stored {
+                    version: Some("ViewDefinition/stored-leaf/_history/1".to_string())
+                },
+                DependencyOrigin::Context {
+                    digest: super::super::authz::definition_digest(&inline[0])
+                },
+            ]
+        );
     }
 
     /// Design #568: `context` fills gaps the server cannot resolve; it never
@@ -2316,6 +3069,9 @@ mod tests {
             max_rows,
             timeout_secs: 5,
             bound_materialization: true,
+            deadline: None,
+            peek: false,
+            peek_order: PeekOrder::Preserve,
         }
     }
 
@@ -2325,6 +3081,7 @@ mod tests {
                 internal_name: "__sof_node_0".to_string(),
                 view: named_view_definition("observation_flat"),
             }],
+            dependencies: Vec::new(),
             subject_edges: label_edges,
         }
     }
@@ -2346,6 +3103,7 @@ mod tests {
             subject_sql,
             &[],
             limits,
+            LeafSlices::Unbounded,
             materialized,
         )
         .await
@@ -2386,6 +3144,7 @@ mod tests {
                     name: "pairs".to_string(),
                 },
             ],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("pairs_t", "__sof_node_1")],
         };
         let counted = AtomicUsize::new(0);
@@ -2447,7 +3206,7 @@ mod tests {
 
     #[async_trait]
     impl ArtifactFetcher for TerminologyFetcher {
-        async fn fetch(&self, url: &str) -> Result<Value, RestError> {
+        async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError> {
             self.artifacts.fetch(url).await
         }
 
@@ -2532,6 +3291,7 @@ mod tests {
                 relation: value_set_relation(&["a", "b", "c"]),
                 name: "http://example.org/vs".to_string(),
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("vs", "__sof_node_0")],
         };
         let err = run_plan(0, limits(2, 100), &plan, "SELECT * FROM vs")
@@ -2563,6 +3323,9 @@ mod tests {
         TimeoutAtStart,
         /// One good row, then a `Timeout` row error.
         TimeoutMidStream,
+        /// One good row, then an `InvalidViewDefinition` row error (the
+        /// in-process engine refusing the view on a resource).
+        InvalidViewMidStream,
     }
 
     /// A `SofRunner` whose store fails the way `failure` says.
@@ -2573,6 +3336,7 @@ mod tests {
     const UNAVAILABLE_TEXT: &str = "failed to read object body after 3 attempts: connection reset";
     const TIMEOUT_TEXT: &str =
         "row error: ERROR (SQLSTATE 57014): canceling statement due to statement timeout";
+    const ROW_BUDGET_TEXT: &str = "one resource expands to more than 1000000 row combinations";
 
     #[async_trait]
     impl SofRunner for FailingStoreRunner {
@@ -2603,6 +3367,10 @@ mod tests {
                 StoreFailure::TimeoutMidStream => vec![
                     Ok(json!({"id": "p0"})),
                     Err(SofError::Timeout(TIMEOUT_TEXT.to_string())),
+                ],
+                StoreFailure::InvalidViewMidStream => vec![
+                    Ok(json!({"id": "p0"})),
+                    Err(SofError::InvalidViewDefinition(ROW_BUDGET_TEXT.to_string())),
                 ],
             };
             Ok(Box::pin(futures::stream::iter(rows)))
@@ -2694,6 +3462,22 @@ mod tests {
         }
     }
 
+    /// #3776: a view the runner refuses while evaluating it (a resource past
+    /// its row combination budget) is the caller's to fix: the run answers
+    /// 422 with the runner's message, not 500.
+    #[tokio::test]
+    async fn a_view_refused_while_it_is_evaluated_is_a_422() {
+        let err = run_plan_over_failing_store(StoreFailure::InvalidViewMidStream).await;
+        let SqlQueryError::MalformedLibrary(ref message) = err else {
+            panic!("expected MalformedLibrary, got {err:?}");
+        };
+        assert!(message.contains(ROW_BUDGET_TEXT), "{message}");
+        assert_eq!(
+            sqlquery_err_to_rest(err).client_response().0,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
     /// A `SofRunner` that records the statement budget it was given and
     /// yields one row per view.
     struct BudgetRecordingRunner {
@@ -2748,6 +3532,9 @@ mod tests {
                 max_rows: 1000,
                 timeout_secs: 7,
                 bound_materialization: true,
+                deadline: None,
+                peek: false,
+                peek_order: PeekOrder::Preserve,
             },
         )
         .await
@@ -2803,6 +3590,7 @@ mod tests {
                 internal_name: "__sof_node_0".to_string(),
                 view: typed_observation_view(),
             }],
+            dependencies: Vec::new(),
             subject_edges,
         };
         execute_plan(
@@ -2833,6 +3621,24 @@ mod tests {
             seen["where"],
             json!([{"path": "(status) = 'final'"}, {"path": "(id).exists()"}])
         );
+    }
+
+    /// Labels that differ only in case are one table, so the filter is pushed
+    /// whichever of the spellings the SQL uses.
+    #[tokio::test]
+    async fn a_filter_is_pushed_into_a_dependency_with_two_spellings_of_one_label() {
+        for table in ["obs", "OBS", "\"Obs\"", "\"obs\""] {
+            let seen = view_seen_for(
+                vec![edge("Obs", "__sof_node_0"), edge("obs", "__sof_node_0")],
+                &format!("SELECT id FROM {table} WHERE status = 'final'"),
+            )
+            .await;
+            assert_eq!(
+                seen["where"],
+                json!([{"path": "(status) = 'final'"}]),
+                "{table}"
+            );
+        }
     }
 
     /// A dependency read under two labels, or by a query that is not one
@@ -2894,6 +3700,9 @@ mod tests {
                 max_rows: 1000,
                 timeout_secs: 1,
                 bound_materialization: true,
+                deadline: None,
+                peek: false,
+                peek_order: PeekOrder::Preserve,
             },
         )
         .await
@@ -2958,6 +3767,9 @@ mod tests {
                     max_rows: 1000,
                     timeout_secs: 1,
                     bound_materialization,
+                    deadline: None,
+                    peek: false,
+                    peek_order: PeekOrder::Preserve,
                 },
             )
             .await;
@@ -3009,6 +3821,7 @@ mod tests {
                     name: "pairs".to_string(),
                 },
             ],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("pairs_t", "__sof_node_1")],
         };
         let err = run_plan(3, limits(5, 1000), &plan, "SELECT * FROM pairs_t")
@@ -3063,6 +3876,7 @@ mod tests {
                     name: "mixed".to_string(),
                 },
             ],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("mixed_t", "__sof_node_1")],
         };
         let (result, _) = run_plan(
@@ -3289,6 +4103,7 @@ mod tests {
                 internal_name: "__sof_node_0".to_string(),
                 view: wide_view("wide", &["id", "gender", "birth", "city"]),
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("p", "__sof_node_0")],
         }
     }
@@ -3316,6 +4131,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn joined_dependencies_keep_only_their_own_qualified_columns() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: wide_view("obs", &["id", "subject_id", "category_code", "status"]),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: wide_view("proc", &["id", "subject_id", "category_code", "status"]),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("obs", "__sof_node_0"), edge("proc", "__sof_node_1")],
+        };
+        let (result, _, seen) = run_recorded(
+            &plan,
+            "SELECT o.category_code, COUNT(*) AS n \
+             FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+             GROUP BY o.category_code ORDER BY o.category_code",
+        )
+        .await;
+        assert_eq!(
+            seen,
+            vec![vec!["subject_id", "category_code"], vec!["subject_id"]]
+        );
+        assert_eq!(result.rows.len(), 2);
+    }
+
+    #[tokio::test]
     async fn a_wildcard_keeps_every_column() {
         let (result, _, seen) = run_recorded(&wide_leaf_plan(), "SELECT * FROM p").await;
         assert_eq!(seen, [["id", "gender", "birth", "city"]]);
@@ -3339,6 +4184,7 @@ mod tests {
                     name: "mid".to_string(),
                 },
             ],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("mid", "__sof_node_1")],
         };
         let (result, _, seen) = run_recorded(
@@ -3353,6 +4199,199 @@ mod tests {
         assert_eq!(seen, [["id", "gender", "birth", "city"]]);
     }
 
+    /// An interior SQL View can read a sibling leaf label visible in the flat
+    /// plan namespace even without a direct edge; projection must still keep
+    /// the columns that SQL View names on that leaf.
+    #[tokio::test]
+    async fn sibling_label_read_by_interior_sql_view_keeps_columns() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: wide_view("wide", &["id", "gender", "birth", "city"]),
+                },
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_1".to_string(),
+                    sql: "SELECT p.gender FROM p".to_string(),
+                    edges: Vec::new(),
+                    name: "mid".to_string(),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("p", "__sof_node_0"), edge("mid", "__sof_node_1")],
+        };
+        let (result, _, seen) = run_recorded(&plan, "SELECT gender FROM mid ORDER BY gender").await;
+        assert_eq!(seen, [["gender"]]);
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0][0], Some(json!("gender0")));
+    }
+
+    /// On the embedded engine, a SQL View that names its own label or a later
+    /// artifact's is refused with the native engine's message; a table that
+    /// is no label at all keeps SQLite's.
+    #[tokio::test]
+    async fn embedded_sql_view_naming_a_label_it_cannot_read_is_told_so() {
+        let plan = |sql: &str| GraphPlan {
+            nodes: vec![
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_0".to_string(),
+                    sql: sql.to_string(),
+                    edges: Vec::new(),
+                    name: "First View".to_string(),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: named_view_definition("later"),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("me", "__sof_node_0"), edge("later", "__sof_node_1")],
+        };
+        for (sql, table) in [
+            ("SELECT * FROM me", "me"),
+            ("SELECT * FROM \"Me\"", "\"Me\""),
+            ("SELECT * FROM later", "later"),
+            (
+                "SELECT 1 AS x WHERE EXISTS (SELECT 1 FROM later l)",
+                "later",
+            ),
+        ] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            let start = format!("SQL View 'First View': table '{table}' is a label declared");
+            assert!(
+                matches!(&error, SqlQueryError::Unsupported(m)
+                    if m.starts_with(&start) && m.contains("this SQL View cannot read it")),
+                "{sql}: {error:?}"
+            );
+        }
+        for sql in ["SELECT * FROM nowhere", "SELECT * FROM main.me"] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                matches!(&error, SqlQueryError::Sqlite(e) if e.to_string().contains("no such table")),
+                "{sql}: {error:?}"
+            );
+        }
+        // A CTE with the label's name is the CTE.
+        run_plan(
+            1,
+            limits(100, 100),
+            &plan("WITH me AS (SELECT 1 AS id) SELECT * FROM me"),
+            "SELECT * FROM me",
+        )
+        .await
+        .expect("a CTE shadows the label");
+    }
+
+    /// SQLite also says "no such table" for a qualifier that names no table of
+    /// the query. That is a mistake in the SQL, not a label out of reach.
+    #[tokio::test]
+    async fn embedded_sql_view_with_a_bad_qualifier_keeps_the_engines_error() {
+        let plan = |sql: &str| GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: named_view_definition("enc"),
+                },
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_1".to_string(),
+                    sql: sql.to_string(),
+                    edges: vec![edge("enc", "__sof_node_0")],
+                    name: "First View".to_string(),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_2".to_string(),
+                    view: named_view_definition("later"),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("me", "__sof_node_1"), edge("later", "__sof_node_2")],
+        };
+        for sql in [
+            "SELECT enc.* FROM enc e",
+            "SELECT later.* FROM enc",
+            "SELECT me.* FROM enc",
+        ] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                matches!(&error, SqlQueryError::Sqlite(e) if e.to_string().contains("no such table")),
+                "{sql}: {error:?}"
+            );
+        }
+        // With a table it cannot read in FROM, the refusal still says so,
+        // also after SQL that the native engines refuse for another reason.
+        for sql in [
+            "SELECT later.* FROM enc JOIN later ON later.id = enc.id",
+            "SELECT e.id FROM main.enc e JOIN later ON later.id = e.id",
+        ] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                matches!(&error, SqlQueryError::Unsupported(m)
+                    if m.contains("table 'later' is a label")),
+                "{sql}: {error:?}"
+            );
+        }
+    }
+
+    /// SQLite folds only ASCII letters, so `Ä` and `ä` are two tables.
+    #[tokio::test]
+    async fn labels_are_folded_in_ascii_only_like_sqlite() {
+        let mut registry = HashMap::new();
+        assert!(register_label(&mut registry, "Ä", "__sof_node_0").is_none());
+        assert!(register_label(&mut registry, "ä", "__sof_node_1").is_none());
+
+        let plan = leaf_plan(vec![edge("Ä", "__sof_node_0"), edge("ä", "__sof_node_0")]);
+        run_plan(
+            1,
+            limits(100, 100),
+            &plan,
+            "SELECT x.* FROM \"Ä\" x JOIN \"ä\" y ON true",
+        )
+        .await
+        .expect("both labels are defined");
+    }
+
+    /// Zero-column constant `'1'` fallback must not overwrite the declared
+    /// FHIR type of a leaf column in the reported `TableSchema` metadata.
+    #[tokio::test]
+    async fn zero_column_fallback_preserves_declared_type_in_reported_schema() {
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "name": "counts",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "n", "path": "valueInteger", "type": "integer64"}
+            ]}]
+        });
+        let plan = GraphPlan {
+            nodes: vec![PlanNode::Leaf {
+                internal_name: "__sof_node_0".to_string(),
+                view,
+            }],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("v", "__sof_node_0")],
+        };
+        let (result, schemas, seen) = run_recorded(&plan, "SELECT COUNT(*) AS n FROM v").await;
+        assert_eq!(seen, [["n"]]);
+        assert_eq!(result.rows[0][0], Some(json!(2)));
+        assert_eq!(
+            schemas[0].columns[0].fhir_type,
+            helios_sof::sqlquery::ColumnFhirType::Integer64,
+            "fallback rewrite to `'1'` must not mutate reported leaf schema type to string"
+        );
+    }
+
     /// A dropped column is still validated: an invalid `ansi/type` tag on a
     /// column the SQL never reads is the same client error as before.
     #[tokio::test]
@@ -3364,6 +4403,7 @@ mod tests {
                 internal_name: "__sof_node_0".to_string(),
                 view,
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("p", "__sof_node_0")],
         };
         let runner: Arc<dyn SofRunner> = Arc::new(RecordingRunner::default());
@@ -3381,5 +4421,424 @@ mod tests {
         .err()
         .expect("invalid tag is rejected");
         assert!(matches!(err, SqlQueryError::MalformedLibrary(_)), "{err:?}");
+    }
+
+    struct SlowLeafRunner {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl SofRunner for SlowLeafRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            _filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                json!({"id": "p1"}),
+            )])))
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "slow-leaf-test-runner"
+        }
+    }
+
+    struct NativeMockRunner {
+        called: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SofRunner for NativeMockRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            _filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            unreachable!("native runner executes via run_sql_query")
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "native-mock-test-runner"
+        }
+
+        fn native_sql_dialect(&self) -> Option<NativeDialect> {
+            Some(NativeDialect::Sqlite)
+        }
+
+        async fn run_sql_query(
+            &self,
+            _tenant: &TenantContext,
+            _query: NativeSqlQuery,
+        ) -> Result<QueryResult, SqlQueryError> {
+            self.called.fetch_add(1, Ordering::Relaxed);
+            Ok(QueryResult {
+                columns: vec!["id".to_string()],
+                column_types: vec![helios_sof::ColumnFhirType::String("string".to_string())],
+                rows: Vec::new(),
+            })
+        }
+    }
+
+    /// R12: `execute_plan_counting` enforces a single shared `ExecLimits.deadline`
+    /// across multiple sequential leaves without any outer timeout wrapper.
+    #[tokio::test]
+    async fn shared_deadline_bounds_two_slow_leaves_without_outer_timeout() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: view_definition("http://example.org/leaf-0"),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: view_definition("http://example.org/leaf-1"),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("a", "__sof_node_0"), edge("b", "__sof_node_1")],
+        };
+        let runner: Arc<dyn SofRunner> = Arc::new(SlowLeafRunner {
+            delay: Duration::from_millis(500),
+        });
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let started = Instant::now();
+        let mut exec_limits = limits(100, 100);
+        exec_limits.timeout_secs = 1;
+        exec_limits.deadline = Some(started + Duration::from_millis(750));
+        exec_limits.peek = true;
+        let materialized = AtomicUsize::new(0);
+
+        let err = execute_plan_counting(
+            &runner,
+            &tenant,
+            &ViewFilters::default(),
+            &plan,
+            "SELECT a.id FROM a INNER JOIN b ON a.id = b.id",
+            &[],
+            exec_limits,
+            LeafSlices::Unbounded,
+            &materialized,
+        )
+        .await
+        .err()
+        .expect("two 500 ms leaves must time out under a 750 ms shared deadline");
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, SqlQueryError::Timeout { .. }), "{err:?}");
+        assert!(
+            elapsed < Duration::from_millis(950),
+            "expected shared deadline timeout under ~900 ms, took {elapsed:?}"
+        );
+    }
+
+    /// R12: `LeafSlices::Bounded` missing a leaf entry fails closed with
+    /// `SqlQueryError::Internal` on both the embedded and native paths.
+    #[tokio::test]
+    async fn bounded_leaf_slices_missing_entry_fails_closed_on_embedded_and_native() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: view_definition("http://example.org/leaf-0"),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: view_definition("http://example.org/leaf-1"),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("a", "__sof_node_0"), edge("b", "__sof_node_1")],
+        };
+        let mut partial_slices = HashMap::new();
+        partial_slices.insert(
+            "__sof_node_0".to_string(),
+            ViewSlice::Range {
+                after: String::new(),
+                through: "z".to_string(),
+            },
+        );
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let materialized = AtomicUsize::new(0);
+
+        // Embedded path.
+        let embedded_runner: Arc<dyn SofRunner> = Arc::new(RecordingRunner::default());
+        let embedded_err = execute_plan_counting(
+            &embedded_runner,
+            &tenant,
+            &ViewFilters::default(),
+            &plan,
+            "SELECT a.id FROM a INNER JOIN b ON a.id = b.id",
+            &[],
+            limits(100, 100),
+            LeafSlices::Bounded(&partial_slices),
+            &materialized,
+        )
+        .await
+        .err()
+        .expect("missing slice on embedded path must fail closed");
+        assert!(
+            matches!(embedded_err, SqlQueryError::Internal(_)),
+            "{embedded_err:?}"
+        );
+
+        // Native path.
+        let native_mock = Arc::new(NativeMockRunner {
+            called: AtomicUsize::new(0),
+        });
+        let native_runner: Arc<dyn SofRunner> = native_mock.clone();
+        let native_err = execute_plan_counting(
+            &native_runner,
+            &tenant,
+            &ViewFilters::default(),
+            &plan,
+            "SELECT a.id FROM a INNER JOIN b ON a.id = b.id",
+            &[],
+            limits(100, 100),
+            LeafSlices::Bounded(&partial_slices),
+            &materialized,
+        )
+        .await
+        .err()
+        .expect("missing slice on native path must fail closed");
+        assert!(
+            matches!(native_err, SqlQueryError::Internal(_)),
+            "{native_err:?}"
+        );
+        assert_eq!(
+            native_mock.called.load(Ordering::Relaxed),
+            0,
+            "native runner must not execute when a leaf slice is missing"
+        );
+    }
+
+    /// R8 / S5: Embedded SQLite canonical wrapper preserves raw SQLite syntax
+    /// (`0x1F`, `NOTNULL`, `s."1+2"`) while stripping trailing semicolons and
+    /// comments (`; -- note`, `/* end */`) without AST re-serialization.
+    #[tokio::test]
+    async fn embedded_canonical_peek_wrapper_survives_trailing_comments() {
+        let plan = wide_leaf_plan();
+        let runner: Arc<dyn SofRunner> = Arc::new(RecordingRunner::default());
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let mut exec_limits = limits(100, 100);
+        exec_limits.peek = true;
+        exec_limits.peek_order = PeekOrder::Canonical { columns: 4 };
+        let materialized = AtomicUsize::new(0);
+
+        for sql in ["select * from p; -- note", "select * from p; /* end */"] {
+            let (result, _) = execute_plan_counting(
+                &runner,
+                &tenant,
+                &ViewFilters::default(),
+                &plan,
+                sql,
+                &[],
+                exec_limits,
+                LeafSlices::Unbounded,
+                &materialized,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("canonical wrapper failed for `{sql}`: {e:?}"));
+            assert_eq!(result.columns, ["id", "gender", "birth", "city"]);
+            assert_eq!(result.rows.len(), 2);
+            assert_eq!(result.rows[0][0], Some(json!("id0")));
+            assert_eq!(result.rows[1][0], Some(json!("id1")));
+        }
+
+        // S5: SQLite-specific syntax preserved verbatim (never re-serialized).
+        exec_limits.peek_order = PeekOrder::Canonical { columns: 2 };
+        for (sql, expected_first_col) in [
+            ("SELECT 0x1F AS hex_val, id FROM p; -- hex", json!(31)),
+            (
+                "SELECT id, gender FROM p WHERE id NOTNULL /* end */",
+                json!("id0"),
+            ),
+            (
+                "SELECT s.\"1+2\", s.gender FROM (SELECT id AS \"1+2\", gender FROM p) s;",
+                json!("id0"),
+            ),
+        ] {
+            let wrapped = wrap_embedded_peek_order(sql, PeekOrder::Canonical { columns: 2 }, 10)
+                .unwrap_or_else(|e| panic!("wrap failed for `{sql}`: {e:?}"));
+            assert!(
+                !wrapped.contains("-- hex") && !wrapped.contains("/* end */"),
+                "trailing comments must be stripped: {wrapped}"
+            );
+            let (result, _) = execute_plan_counting(
+                &runner,
+                &tenant,
+                &ViewFilters::default(),
+                &plan,
+                sql,
+                &[],
+                exec_limits,
+                LeafSlices::Unbounded,
+                &materialized,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("canonical wrapper execution failed for `{sql}`: {e:?}"));
+            assert_eq!(result.rows.len(), 2, "for `{sql}`");
+            assert_eq!(result.rows[0][0], Some(expected_first_col), "for `{sql}`");
+        }
+    }
+
+    /// S2 / C9: Deterministically synchronizes the watchdog to fire *after*
+    /// `execute_select` completes `Ok` and *before* `done` is stored, proving
+    /// that `run_select_with_timeout` clears the engine's cancel flag and never
+    /// poisons subsequent `SqlView` materialization on the same engine.
+    #[tokio::test]
+    async fn select_watchdog_boundary_never_poisons_sqlview_materialization() {
+        let exec_limits = limits(100, 100);
+        let engine = InMemorySqlEngine::open().expect("engine");
+        let schema = TableSchema {
+            columns: vec![ColumnSchema {
+                name: "id".to_string(),
+                fhir_type: helios_sof::ColumnFhirType::String("id".to_string()),
+                ansi: None,
+            }],
+        };
+        engine.create_table("src", &schema).expect("create_table");
+        let rows = futures::stream::iter(vec![Ok(json!({"id": "p-1"})), Ok(json!({"id": "p-2"}))]);
+        let (engine, _) = engine
+            .insert_rows("src", &schema, Box::pin(rows), 10)
+            .await
+            .expect("insert");
+        let cancel_flag = engine.cancel_flag();
+
+        let (select_done_tx, select_done_rx) = tokio::sync::oneshot::channel();
+        let (watchdog_fired_tx, watchdog_fired_rx) = tokio::sync::oneshot::channel();
+        let (returned_engine, result) = run_select_with_timeout_inner(
+            engine,
+            "SELECT id FROM src".to_string(),
+            Vec::new(),
+            10,
+            Duration::from_secs(5),
+            5,
+            Some(WatchdogBoundarySync {
+                select_done_tx,
+                select_done_rx,
+                watchdog_fired_tx,
+                watchdog_fired_rx,
+            }),
+        )
+        .await
+        .expect("synchronized boundary SELECT must succeed");
+        assert_eq!(result.rows.len(), 2);
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "engine cancel flag must be cleared after boundary watchdog fired"
+        );
+
+        // Subsequent SqlView materialization on `returned_engine` MUST succeed
+        // because `engine.clear_cancelled()` cleared the flag set by the watchdog.
+        let returned_engine =
+            materialize_query_result(returned_engine, "sv_out", result, &exec_limits)
+                .await
+                .expect("SqlView materialization after boundary watchdog must not fail");
+        let (_, verify) = run_select_with_timeout(
+            returned_engine,
+            "SELECT count(*) AS n FROM sv_out".to_string(),
+            Vec::new(),
+            10,
+            Duration::from_secs(5),
+            5,
+        )
+        .await
+        .expect("follow-up select on materialized SqlView must succeed");
+        assert_eq!(verify.rows, vec![vec![Some(json!(2))]]);
+    }
+
+    #[derive(Default)]
+    struct RecordingNativeRunner {
+        seen_max_rows: std::sync::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl SofRunner for RecordingNativeRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            _filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            unreachable!("native SQL runner executes via run_sql_query")
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "recording-native-test-runner"
+        }
+
+        fn native_sql_dialect(&self) -> Option<NativeDialect> {
+            Some(NativeDialect::Postgres)
+        }
+
+        async fn run_sql_query(
+            &self,
+            _tenant: &TenantContext,
+            query: NativeSqlQuery,
+        ) -> Result<QueryResult, SqlQueryError> {
+            self.seen_max_rows.lock().unwrap().push(query.max_rows);
+            let rows = (0..5usize)
+                .take(query.max_rows)
+                .map(|i| vec![Some(json!(format!("p{i}")))])
+                .collect();
+            Ok(QueryResult {
+                columns: vec!["id".to_string()],
+                column_types: vec![helios_sof::ColumnFhirType::String("string".to_string())],
+                rows,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_plan_forwards_max_rows_to_native_runner() {
+        let recorder = Arc::new(RecordingNativeRunner::default());
+        let runner: Arc<dyn SofRunner> = recorder.clone();
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let plan = leaf_plan(vec![edge("obs", "__sof_node_0")]);
+
+        for max_rows in [2, 0, 100] {
+            let (result, _) = execute_plan(
+                &runner,
+                &tenant,
+                &ViewFilters::default(),
+                &plan,
+                "SELECT id FROM obs",
+                &[],
+                limits(100, max_rows),
+            )
+            .await
+            .expect("native plan runs");
+            assert_eq!(result.columns, vec!["id"]);
+            assert_eq!(result.rows.len(), max_rows.min(5));
+        }
+
+        assert_eq!(*recorder.seen_max_rows.lock().unwrap(), vec![2, 0, 100]);
+    }
+
+    #[tokio::test]
+    async fn execute_plan_embedded_respects_max_rows_including_zero() {
+        let plan = leaf_plan(vec![edge("obs", "__sof_node_0")]);
+
+        let (below, _) = run_plan(5, limits(100, 2), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("below cap");
+        assert_eq!(below.columns, vec!["id"]);
+        assert_eq!(below.rows.len(), 2);
+
+        let (zero, _) = run_plan(5, limits(100, 0), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("zero cap");
+        assert_eq!(zero.columns, vec!["id"]);
+        assert!(zero.rows.is_empty());
+
+        let (above, _) = run_plan(5, limits(100, 100), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("above row count");
+        assert_eq!(above.columns, vec!["id"]);
+        assert_eq!(above.rows.len(), 5);
     }
 }

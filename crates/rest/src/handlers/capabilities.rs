@@ -202,7 +202,17 @@ where
     // S3 serves only an identifier-scoped create on its own, and a composite's
     // answer depends on how it is composed (#1384). The conditional handlers
     // refuse with `501` from this same source.
-    let conditionals = super::conditional_support::advertised(state.storage(), version);
+    let mut conditionals = super::conditional_support::advertised(state.storage(), version);
+
+    // `HFS_REFERENCE_POLICY` (#3609): what a write's references are held to,
+    // on every type a client can write. Nothing is declared while it is off.
+    let reference_policy = state.config().reference_policy.codes();
+    if !reference_policy.is_empty() {
+        conditionals.insert(
+            "referencePolicy".to_string(),
+            serde_json::json!(reference_policy),
+        );
+    }
 
     // Bulk Data export, at every level, is listed only where a kick-off can be
     // served: the handlers answer `501` when it is disabled by config and when
@@ -217,11 +227,13 @@ where
             build_resource_capability(
                 rt,
                 &conditionals,
+                state.allows_update_create(rt),
                 &registry,
                 supports_search,
                 supports_history,
                 supports_contained,
                 serves_bulk_export,
+                state.terminology_forwarder().is_some(),
                 &modifier_map,
                 &revinclude_by_target,
                 &serves,
@@ -449,11 +461,28 @@ fn build_rest_operations<S: ResourceStorage + Send + Sync + 'static>(
         }),
     ];
 
-    if state.sof_runner().is_some() {
-        ops.push(serde_json::json!({
+    if let Some(runner) = state.sof_runner() {
+        let mut op = serde_json::json!({
             "name": "sql-run",
             "definition": format!("/OperationDefinition/{SQL_RUN_DEFINITION_ID}")
-        }));
+        });
+        if state.config().sof_peek_enabled
+            && state.config().request_timeout >= 2
+            && runner.supports_slices()
+        {
+            let mut peek_exts = vec![serde_json::json!({
+                "url": crate::handlers::sof::peek::SOF_PEEK_EXTENSION_URL,
+                "valueCode": "prefix"
+            })];
+            if runner.supports_cohort() {
+                peek_exts.push(serde_json::json!({
+                    "url": crate::handlers::sof::peek::SOF_PEEK_EXTENSION_URL,
+                    "valueCode": "cohort"
+                }));
+            }
+            op["extension"] = serde_json::Value::Array(peek_exts);
+        }
+        ops.push(op);
     }
 
     if state.export_controller().is_some() {
@@ -501,6 +530,9 @@ fn build_rest_operations<S: ResourceStorage + Send + Sync + 'static>(
 /// `searchParam`, `searchInclude` and `searchRevInclude` lists keep only what it
 /// serves.
 ///
+/// `update_create` is whether a `PUT` may create a resource of this type
+/// (`HFS_UPDATE_CREATE`, #3611), reported as `updateCreate`.
+///
 /// The per-resource operations are listed only where they are served (#3015):
 /// Patient and Group `$export` when `serves_bulk_export`, and Patient
 /// `$everything` when `supports_search`, since `$everything` is composed over
@@ -510,11 +542,13 @@ fn build_rest_operations<S: ResourceStorage + Send + Sync + 'static>(
 fn build_resource_capability(
     resource_type: &str,
     conditionals: &serde_json::Map<String, serde_json::Value>,
+    update_create: bool,
     registry: &SearchParameterRegistry,
     supports_search: bool,
     supports_history: bool,
     supports_contained: bool,
     serves_bulk_export: bool,
+    forwards_terminology: bool,
     modifier_map: &std::collections::HashMap<SearchParamType, Vec<&'static str>>,
     revinclude_by_target: &std::collections::HashMap<String, std::collections::BTreeSet<String>>,
     serves: &dyn Fn(&str, &str, SearchParamType) -> bool,
@@ -564,7 +598,7 @@ fn build_resource_capability(
     }
 
     if resource_type != "AuditEvent" {
-        entry["updateCreate"] = serde_json::Value::Bool(true);
+        entry["updateCreate"] = serde_json::Value::Bool(update_create);
         for (element, value) in conditionals {
             entry[element.as_str()] = value.clone();
         }
@@ -617,6 +651,10 @@ fn build_resource_capability(
             }));
         }
         _ => {}
+    }
+    // Served by the terminology server, so listed only when there is one (#4230).
+    if forwards_terminology {
+        operations.extend(super::terminology_operation::advertised(resource_type));
     }
     if !operations.is_empty() {
         entry["operation"] = serde_json::Value::Array(operations);
@@ -1243,11 +1281,13 @@ mod tests {
         build_resource_capability(
             resource_type,
             &conditionals,
+            true,
             &reg,
             supports_search,
             supports_history,
             false,
             serves_bulk_export,
+            false,
             &std::collections::HashMap::new(),
             &build_revinclude_index(&reg, serves),
             serves,

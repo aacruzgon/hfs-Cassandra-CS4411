@@ -9,10 +9,12 @@
 //! backwards-compatible behaviour.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use helios_persistence::core::database_url::redact_database_url;
+
+use crate::operations::batch::MAX_BATCH_SLOTS;
 
 // ── Top-level CLI ─────────────────────────────────────────────────────────────
 
@@ -53,6 +55,18 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_SERVER_HOST", default_value = "127.0.0.1")]
     pub host: String,
 
+    /// Host names requests may be addressed to (comma-separated, or * for
+    /// any).
+    ///
+    /// A request whose `Host` header names another host is refused with 421,
+    /// which is what stops a web page from reaching a loopback-only server
+    /// through DNS rebinding. Ports are not compared. Left empty, the check
+    /// applies only when `host` is a loopback address, and then allows the
+    /// loopback names; any other bind is not checked. The loopback names
+    /// stay allowed when names are listed.
+    #[arg(long, env = "HTS_ALLOWED_HOSTS", default_value = "")]
+    pub allowed_hosts: String,
+
     /// Log level (error, warn, info, debug, trace)
     #[arg(long, env = "HTS_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
@@ -86,6 +100,37 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_MAX_BODY_SIZE", default_value = "10485760")]
     pub max_body_size: usize,
 
+    /// Maximum size in bytes of the entries on one search page
+    /// (`GET /CodeSystem`, `GET /ValueSet`, `GET /ConceptMap`). A page that
+    /// would exceed it ends early and carries a `next` link for the rest. A
+    /// page always holds at least one entry, so a single resource larger than
+    /// the limit is still returned, alone.
+    #[arg(long, env = "HTS_MAX_SEARCH_PAGE_BYTES", default_value = "10485760")]
+    pub max_search_page_bytes: usize,
+
+    /// How many batches (`POST /`, `ValueSet/$batch-validate-code` and
+    /// `CodeSystem/$batch-validate-code` together) may run at once, from 1 to
+    /// 256. Another one waits up to 5 s and is then refused with HTTP 503. At
+    /// most 4 times this number wait; any beyond that are refused at once.
+    /// Each running batch may hold 8 MiB of results. A batch counts until its
+    /// answer is computed: an answer being sent, also up to 8 MiB, is held on
+    /// top of those, for as long as the client takes to read it.
+    #[arg(long, env = "HTS_BATCH_SLOTS", default_value = "16",
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_BATCH_SLOTS)))]
+    pub batch_slots: u32,
+
+    /// Bytes of computed ValueSet expansions the PostgreSQL backend keeps in
+    /// memory, so that another page or filter of the same expansion is not
+    /// computed again. A code takes about 75 bytes; one expansion may take
+    /// half of the total, and a larger one is not kept. Once it is full, a
+    /// new expansion evicts others. The SQLite backend does not use it.
+    #[arg(
+        long,
+        env = "HTS_EXPANSION_CACHE_BYTES",
+        default_value_t = DEFAULT_EXPANSION_CACHE_BYTES
+    )]
+    pub expansion_cache_bytes: usize,
+
     /// Maximum number of codes allowed in a single ValueSet expansion.
     /// Requests that would exceed this limit receive HTTP 422 with issue
     /// code `too-costly`.
@@ -98,6 +143,13 @@ pub struct HtsConfig {
     /// below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`.
     #[arg(long, env = "HTS_MAX_EXPANSION_SIZE_CEILING", default_value = "100000")]
     pub max_expansion_size_ceiling: u32,
+
+    /// Maximum number of rows one evaluation of a ValueSet `compose` may read
+    /// across its include, exclude and `valueSet` clauses. Applies with or
+    /// without `count`; past it the request receives HTTP 422 with issue code
+    /// `too-costly`.
+    #[arg(long, env = "HTS_MAX_COMPOSE_ROWS", default_value = "3000000")]
+    pub max_compose_rows: usize,
 
     /// Directory of terminology distribution files to auto-import on first
     /// run. When set and pointing at an existing directory, the server
@@ -127,6 +179,28 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_IMPORT_LANGUAGES", default_value = "")]
     pub import_languages: String,
 
+    /// SNOMED CT edition that answers requests for `http://snomed.info/sct`
+    /// without a version (and `version=current`), as the SCTID of the
+    /// edition's module: `900000000000207008` is the International Edition,
+    /// `11000274103` the German edition, for instance. Requests that name an
+    /// edition or a release are not affected. See
+    /// [`crate::snomed_edition`].
+    #[arg(
+        long,
+        env = "HTS_SNOMED_DEFAULT_EDITION",
+        default_value = "900000000000207008"
+    )]
+    pub snomed_default_edition: String,
+
+    /// SNOMED CT editions of archives in `HTS_BOOTSTRAP_DIR`, for archives
+    /// whose edition is not detected correctly: `<file name>=<module SCTID>`,
+    /// separated by commas, e.g.
+    /// `uk_sct2mo_40.0.0_20250402.zip=83821000000107`. Changing the entry of a
+    /// file re-triggers its bootstrap import. See
+    /// [`crate::snomed_edition::ArchiveEditions`].
+    #[arg(long, env = "HTS_SNOMED_ARCHIVE_EDITIONS", default_value = "")]
+    pub snomed_archive_editions: String,
+
     /// Mount the optional HTS administrative UI (crates/hts-ui) at `/ui`.
     ///
     /// On by default, matching HFS's always-on UI, so local dev gets the
@@ -136,6 +210,15 @@ pub struct HtsConfig {
     /// convenience, not part of the FHIR contract.
     #[arg(long, env = "HTS_UI_ENABLED", default_value = "true")]
     pub ui_enabled: bool,
+
+    /// Shared bearer token for the routes that change content (#2878).
+    ///
+    /// When set, resource create, update and delete, `POST /import` and the
+    /// UI's `POST /ui/hts/import` need `Authorization: Bearer <token>` and
+    /// answer `401` without it. Reads and read operations stay open. Unset
+    /// or empty (the default) leaves every route open.
+    #[arg(long, env = "HTS_API_TOKEN", hide_env_values = true)]
+    pub api_token: Option<String>,
 }
 
 /// Prints `database_url` without credentials or connection options (#2149).
@@ -146,22 +229,31 @@ impl fmt::Debug for HtsConfig {
         let Self {
             port,
             host,
+            allowed_hosts,
             log_level,
             database_url,
             storage_backend,
             enable_cors,
             cors_origins,
             max_body_size,
+            max_search_page_bytes,
+            batch_slots,
+            expansion_cache_bytes,
             max_expansion_size,
             max_expansion_size_ceiling,
+            max_compose_rows,
             bootstrap_dir,
             bootstrap_batch_size,
             import_languages,
+            snomed_default_edition,
+            snomed_archive_editions,
             ui_enabled,
+            api_token,
         } = self;
         f.debug_struct("HtsConfig")
             .field("port", port)
             .field("host", host)
+            .field("allowed_hosts", allowed_hosts)
             .field("log_level", log_level)
             .field(
                 "database_url",
@@ -171,12 +263,19 @@ impl fmt::Debug for HtsConfig {
             .field("enable_cors", enable_cors)
             .field("cors_origins", cors_origins)
             .field("max_body_size", max_body_size)
+            .field("max_search_page_bytes", max_search_page_bytes)
+            .field("batch_slots", batch_slots)
+            .field("expansion_cache_bytes", expansion_cache_bytes)
             .field("max_expansion_size", max_expansion_size)
             .field("max_expansion_size_ceiling", max_expansion_size_ceiling)
+            .field("max_compose_rows", max_compose_rows)
             .field("bootstrap_dir", bootstrap_dir)
             .field("bootstrap_batch_size", bootstrap_batch_size)
             .field("import_languages", import_languages)
+            .field("snomed_default_edition", snomed_default_edition)
+            .field("snomed_archive_editions", snomed_archive_editions)
             .field("ui_enabled", ui_enabled)
+            .field("api_token", &api_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -186,25 +285,52 @@ impl HtsConfig {
     pub fn socket_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+
+    /// Whether `HTS_API_TOKEN` is set to a value that is not blank.
+    pub fn api_token_configured(&self) -> bool {
+        crate::api_token::ApiToken::from_config(self.api_token.as_deref()).is_some()
+    }
 }
+
+/// Default for `HTS_MAX_SEARCH_PAGE_BYTES`: 10 MiB.
+pub const DEFAULT_MAX_SEARCH_PAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Default for `HTS_MAX_COMPOSE_ROWS`. Admits a value set of the whole of
+/// SNOMED CT, RxNorm, LOINC and ICD-10-CM, about 1.1 million concepts.
+pub const DEFAULT_MAX_COMPOSE_ROWS: usize = 3_000_000;
+/// Default for `HTS_EXPANSION_CACHE_BYTES`: 1 GiB.
+///
+/// About 14 million codes: several whole code systems of the size of
+/// SNOMED CT, or the 10,000-code expansions of more than 1,400 different
+/// composes. With less than clients keep asking for, their next page is a full
+/// computation instead of a memory read.
+pub const DEFAULT_EXPANSION_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 
 impl Default for HtsConfig {
     fn default() -> Self {
         Self {
             port: 8090,
             host: "127.0.0.1".into(),
+            allowed_hosts: String::new(),
             log_level: "info".into(),
             database_url: "./data/hts.db".into(),
             storage_backend: "sqlite".into(),
             enable_cors: true,
             cors_origins: "*".into(),
             max_body_size: 10 * 1024 * 1024, // 10MB
+            max_search_page_bytes: DEFAULT_MAX_SEARCH_PAGE_BYTES,
+            batch_slots: crate::operations::batch::BATCH_SLOTS as u32,
+            expansion_cache_bytes: DEFAULT_EXPANSION_CACHE_BYTES,
             max_expansion_size: 10_000,
             max_expansion_size_ceiling: 100_000,
+            max_compose_rows: DEFAULT_MAX_COMPOSE_ROWS,
             bootstrap_dir: String::new(),
             bootstrap_batch_size: 5000,
             import_languages: String::new(),
+            snomed_default_edition: crate::snomed_edition::INTERNATIONAL_EDITION.into(),
+            snomed_archive_editions: String::new(),
             ui_enabled: true,
+            api_token: None,
         }
     }
 }
@@ -342,7 +468,8 @@ pub fn detect_format(path: &Path) -> Option<ImportFormat> {
 /// Peek into a ZIP to identify the terminology distribution format.
 ///
 /// Checks entry names in order:
-/// - Contains `concept_full` or `description_full` (RF2) → SNOMED RF2
+/// - Contains `concept_full` or `description_full`, or is named
+///   `sct2_Concept_*` or `sct2_Description_*` (RF2) → SNOMED RF2
 /// - Ends with `loinctable.csv` → LOINC
 /// - Ends with `rxnconso.rrf` → RxNorm
 /// - Ends with `.xml` and contains `tabular` → ICD-10-CM
@@ -356,7 +483,14 @@ fn detect_zip_format(path: &Path) -> Option<ImportFormat> {
             continue; // skip unreadable entries (zip64, encoding issues, etc.)
         };
         let entry_name = entry.name().map(|n| n.to_lowercase()).unwrap_or_default();
-        if entry_name.contains("concept_full") || entry_name.contains("description_full") {
+        // Some extensions put their name before the release type, as in
+        // `sct2_Concept_SpanishExtensionFull_INT_20250101.txt`.
+        let rf2_name = entry_name.rsplit('/').next().unwrap_or(&entry_name);
+        if entry_name.contains("concept_full")
+            || entry_name.contains("description_full")
+            || rf2_name.starts_with("sct2_concept_")
+            || rf2_name.starts_with("sct2_description_")
+        {
             return Some(ImportFormat::SnomedRf2);
         }
         // Match the LOINC main table however it is named inside the ZIP.
@@ -476,6 +610,21 @@ pub struct ImportArgs {
     #[arg(long, env = "HTS_IMPORT_LANGUAGES", default_value = "")]
     pub languages: String,
 
+    /// SNOMED CT edition of the archive, as the SCTID of the edition's module
+    /// (e.g. `11000274103` for the German edition). Detected from the archive
+    /// when omitted. Only for `snomed-rf2` archives. For a directory, give
+    /// `<file name>=<SCTID>` per archive, separated by commas; archives that
+    /// are not listed are detected.
+    #[arg(long)]
+    pub edition: Option<String>,
+
+    /// RF2 archive of the release that a SNOMED CT extension package is based
+    /// on, usually the International Edition. The two are merged and stored as
+    /// one edition. Needed for packages that hold only the extension, such as
+    /// the Spanish release. Only for a single `snomed-rf2` archive.
+    #[arg(long, value_name = "ARCHIVE")]
+    pub base: Option<PathBuf>,
+
     /// Parse and count resources without writing anything to the database
     #[arg(long)]
     pub dry_run: bool,
@@ -498,6 +647,8 @@ impl fmt::Debug for ImportArgs {
             log_level,
             batch_size,
             languages,
+            edition,
+            base,
             dry_run,
             verbose,
         } = self;
@@ -512,6 +663,8 @@ impl fmt::Debug for ImportArgs {
             .field("log_level", log_level)
             .field("batch_size", batch_size)
             .field("languages", languages)
+            .field("edition", edition)
+            .field("base", base)
             .field("dry_run", dry_run)
             .field("verbose", verbose)
             .finish()
@@ -523,6 +676,49 @@ impl fmt::Debug for ImportArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_compose_rows_can_be_set_and_defaults_to_three_million() {
+        let parse = |args: &[&str]| HtsConfig::try_parse_from(args).map(|c| c.max_compose_rows);
+        assert_eq!(
+            parse(&["hts", "--max-compose-rows", "5000000"]).unwrap(),
+            5_000_000
+        );
+        assert_eq!(HtsConfig::default().max_compose_rows, 3_000_000);
+        // clap's default is a literal of its own.
+        if std::env::var_os("HTS_MAX_COMPOSE_ROWS").is_none() {
+            assert_eq!(parse(&["hts"]).unwrap(), DEFAULT_MAX_COMPOSE_ROWS);
+        }
+    }
+
+    #[test]
+    fn the_batch_slots_go_from_1_to_256() {
+        let parse = |slots: &str| HtsConfig::try_parse_from(["hts", "--batch-slots", slots]);
+        assert_eq!(parse("9").unwrap().batch_slots, 9);
+        assert_eq!(parse("1").unwrap().batch_slots, 1);
+        assert_eq!(parse("256").unwrap().batch_slots, 256);
+        for refused in ["0", "257"] {
+            let error = parse(refused).expect_err(refused).to_string();
+            assert!(error.contains("1..=256"), "{error}");
+        }
+        let unset = HtsConfig::try_parse_from(["hts"]).unwrap().batch_slots;
+        assert_eq!((unset, HtsConfig::default().batch_slots), (16, 16));
+    }
+
+    #[test]
+    fn the_expansion_cache_takes_one_gibibyte_unless_set() {
+        let gib = 1024 * 1024 * 1024;
+        let bytes = |args: &[&str]| {
+            HtsConfig::try_parse_from([&["hts"], args].concat())
+                .unwrap()
+                .expansion_cache_bytes
+        };
+        assert_eq!(
+            (bytes(&[]), HtsConfig::default().expansion_cache_bytes),
+            (gib, gib)
+        );
+        assert_eq!(bytes(&["--expansion-cache-bytes", "5"]), 5);
+    }
 
     #[test]
     fn detect_tgz_extension() {
@@ -593,6 +789,24 @@ mod tests {
             let opts = zip::write::SimpleFileOptions::default();
             zip.start_file(
                 "SnomedCT/Snapshot/Terminology/Concept_Full_INT_20240101.txt",
+                opts,
+            )
+            .unwrap();
+            zip.write_all(b"dummy").unwrap();
+            zip.finish().unwrap();
+        }
+        assert_eq!(detect_format(tmp.path()), Some(ImportFormat::SnomedRf2));
+    }
+
+    #[test]
+    fn detect_zip_snomed_extension_name_before_release_type() {
+        use std::io::Write;
+        let tmp = tempfile::NamedTempFile::with_suffix(".zip").unwrap();
+        {
+            let mut zip = zip::ZipWriter::new(tmp.reopen().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file(
+                "Full/Terminology/sct2_Concept_SpanishExtensionFull_INT_20250101.txt",
                 opts,
             )
             .unwrap();
@@ -893,6 +1107,8 @@ mod tests {
             log_level: "info".to_string(),
             batch_size: 500,
             languages: String::new(),
+            edition: None,
+            base: None,
             dry_run: false,
             verbose: false,
         };
@@ -904,6 +1120,40 @@ mod tests {
         ] {
             assert!(!debug.contains("SECRET"), "secret in Debug output: {debug}");
             assert!(debug.contains("database_url"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn the_api_token_stays_out_of_help_and_debug() {
+        use clap::CommandFactory;
+        let arg = Cli::command()
+            .find_subcommand("run")
+            .expect("no `run` subcommand")
+            .get_arguments()
+            .find(|arg| arg.get_env().is_some_and(|env| env == "HTS_API_TOKEN"))
+            .expect("`run` does not read HTS_API_TOKEN")
+            .clone();
+        assert!(arg.is_hide_env_values_set());
+
+        let config = HtsConfig {
+            api_token: Some("TOKEN-SECRET".to_string()),
+            ..Default::default()
+        };
+        assert!(config.api_token_configured());
+        for debug in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!debug.contains("SECRET"), "token in Debug output: {debug}");
+            assert!(debug.contains("api_token"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn a_blank_api_token_is_not_configured() {
+        for api_token in [None, Some(String::new()), Some("  ".to_string())] {
+            let config = HtsConfig {
+                api_token,
+                ..Default::default()
+            };
+            assert!(!config.api_token_configured());
         }
     }
 

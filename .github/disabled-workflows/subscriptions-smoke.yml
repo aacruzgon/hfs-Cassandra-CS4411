@@ -264,7 +264,7 @@ jobs:
 
       - name: Configure AWS credentials
         if: matrix.backend == 's3-elasticsearch'
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
@@ -314,6 +314,7 @@ jobs:
           echo "HFS_SUBSCRIPTION_SMTP_PORT=$MP_SMTP_PORT" >> $GITHUB_ENV
           echo "HFS_SUBSCRIPTION_SMTP_ENCRYPTION=none" >> $GITHUB_ENV
           echo "HFS_SUBSCRIPTION_SMTP_FROM=hfs@smoke.test" >> $GITHUB_ENV
+          echo "HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS=example.test" >> $GITHUB_ENV
           echo "MAILPIT_HTTP_URL=http://$DOCKER_HOST_IP:$MP_HTTP_PORT" >> $GITHUB_ENV
 
       - name: Install websocat

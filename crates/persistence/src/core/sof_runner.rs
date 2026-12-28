@@ -24,6 +24,7 @@
 //! cancellation inside the task surfaces as an `Err` item on the stream
 //! instead of silently looking like a clean end of stream.
 
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +39,66 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::tenant::TenantContext;
+
+/// A bounded slice of the resources of a view's type, in the backend's slice
+/// order.
+///
+/// Slice cursors are opaque, backend-defined strings returned by
+/// [`SofRunner::peek_page_bound`]: bytewise resource IDs on SQLite, PostgreSQL
+/// and MongoDB, and object-directory keys on S3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewSlice {
+    /// Resources whose cursor lies in `(after, through]`, in the backend's
+    /// slice order. An empty `after` starts from the beginning of the type;
+    /// when `after == through` (including both empty), the range matches no
+    /// resources while still compiling and validating the ViewDefinition.
+    Range {
+        /// Exclusive lower-bound cursor (`""` starts from the beginning).
+        after: String,
+        /// Inclusive upper-bound cursor.
+        through: String,
+    },
+    /// Explicit set of resource IDs to include (used by cohort peek).
+    /// An empty slice matches no resources while still compiling and
+    /// validating the ViewDefinition.
+    Ids(Arc<[String]>),
+}
+
+/// Source of the patient cohort for [`SofRunner::cohort_resource_ids`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CohortSource<'a> {
+    /// Select up to `k` live resource IDs of `resource_type` (typically
+    /// `"Patient"`) in bytewise ID order, applying optional `stored_version`
+    /// and `since` filters before `LIMIT`.
+    FirstK {
+        /// Maximum number of live resources to pick.
+        k: usize,
+        /// Restrict to resources stored under this FHIR version, if pinned.
+        stored_version: Option<helios_fhir::FhirVersion>,
+        /// Include only resources with `last_updated >= since`, if set.
+        since: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// Select live resource IDs of `resource_type` belonging to the
+    /// compartment of any of these patient references. References are
+    /// normalized once using the same rules as `ViewFilters::patient`
+    /// (`strip_prefix("Patient/")` once for `Patient` owner IDs; `Patient/`
+    /// added only if missing for compartment reference lookups).
+    Patients(&'a [String]),
+}
+
+/// Result of [`SofRunner::peek_page_bound`]: the next page of up to `max`
+/// live resources of a type after a cursor, plus whether more exist past it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageBound {
+    /// Number of live resources in `(after, through]` (at most `max`).
+    pub count: usize,
+    /// Inclusive upper-bound cursor of the page, or `None` when no live
+    /// resource exists after `after` (or `max == 0`).
+    pub through: Option<String>,
+    /// True when at least one live resource exists strictly after `through`
+    /// (or after `after` when `max == 0`).
+    pub has_more: bool,
+}
 
 /// Filters that narrow which resources are processed by a view run.
 ///
@@ -72,6 +133,52 @@ pub struct ViewFilters {
     /// Read only resources stored under this FHIR version (#2254). `None`
     /// reads every version, as runners did before the filter existed.
     pub fhir_version: Option<helios_fhir::FhirVersion>,
+
+    /// The server's own base URL as the request addressed it, such as
+    /// `https://example.org/fhir` (with the tenant segment when the tenant is
+    /// in the URL). Not a filter: a runner that evaluates FHIRPath `resolve()`
+    /// in process reads an absolute reference `<base>/Type/id` as the relative
+    /// `Type/id`. `None` leaves every absolute reference unresolved (#3214).
+    pub local_base_url: Option<String>,
+
+    /// The resource types the run may read from storage through FHIRPath
+    /// `resolve()`. A reference to any other type stays unresolved, as one
+    /// to a missing resource does. `None` reads every type, which is what a
+    /// run without a principal (authentication disabled) gets.
+    pub resolve_grant: Option<ResolveGrant>,
+
+    /// Restrict the run to a bounded slice of resources in the backend's slice
+    /// order (used by `$sql-run` peek). Runners that do not support slices
+    /// MUST reject `Some(_)` with an error rather than silently running
+    /// unfiltered.
+    pub slice: Option<ViewSlice>,
+}
+
+/// Decides, per resource type, whether a view run may read a referenced
+/// resource of that type from storage to answer FHIRPath `resolve()`.
+///
+/// The caller that authorizes the run builds it from what the principal may
+/// read directly; a runner that dereferences references from storage asks it
+/// before every read.
+#[derive(Clone)]
+pub struct ResolveGrant(Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl ResolveGrant {
+    /// A grant that permits the resource types `permits` returns `true` for.
+    pub fn new(permits: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(permits))
+    }
+
+    /// Whether a referenced resource of `resource_type` may be read.
+    pub fn permits(&self, resource_type: &str) -> bool {
+        (self.0)(resource_type)
+    }
+}
+
+impl fmt::Debug for ResolveGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ResolveGrant(..)")
+    }
 }
 
 /// A single output row from a view run.
@@ -439,6 +546,27 @@ pub struct NativeRelation {
     pub labels: Vec<String>,
     /// Where its rows come from.
     pub source: NativeRelationSource,
+    /// Optional per-relation peek slice (`Some` only for `View` relations under
+    /// peek). Kept per relation rather than on [`NativeSqlQuery::filters`] so
+    /// each leaf ViewDefinition can carry its own cursor range or cohort ID list.
+    pub slice: Option<ViewSlice>,
+}
+
+/// Outer ordering wrapper applied to a SQL Query under `Prefer: peek`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PeekOrder {
+    /// Keep the subject's order as written (non-peek runs, or peek when the
+    /// subject has its own top-level `ORDER BY`).
+    #[default]
+    Preserve,
+    /// Wrap the subject in `SELECT * FROM (<subject>) AS __hfs_peek_q ORDER BY ... LIMIT <max_rows>`
+    /// so row order is deterministic across repeated peek requests (PostgreSQL
+    /// sorts by `ROW(__hfs_peek_q.*)::text COLLATE "C"`; SQLite sorts by
+    /// `1..=columns`).
+    Canonical {
+        /// Number of output columns from the validation run (used by SQLite).
+        columns: usize,
+    },
 }
 
 /// A SQL Query (or SQL View) Library and its resolved dependency graph, to be
@@ -452,12 +580,20 @@ pub struct NativeSqlQuery {
     /// Values for the `:name` parameters the SQL may use.
     pub bindings: Vec<BoundParam>,
     /// `patient`, `group`, `_since` and stored-version filters, applied to
-    /// every ViewDefinition relation. `limit` is ignored.
+    /// every ViewDefinition relation. `limit` is ignored; `slice` must be
+    /// `None` (per-relation slices live on [`NativeRelation::slice`]).
     pub filters: ViewFilters,
     /// Rows of the result to return; further rows are dropped, not an error.
     pub max_rows: usize,
     /// Time limit for the statement.
     pub timeout: Duration,
+    /// True when executing as part of a `$sql-run` peek (on PostgreSQL, sets
+    /// `SET LOCAL max_parallel_workers_per_gather = 0` for determinism).
+    pub peek: bool,
+    /// Outer ordering wrapper for deterministic peek output.
+    pub peek_order: PeekOrder,
+    /// True when executing as part of an asynchronous `$sql-export` job.
+    pub export: bool,
 }
 
 /// Abstraction over in-process and in-DB SQL-on-FHIR execution strategies.
@@ -567,8 +703,8 @@ pub trait SofRunner: Send + Sync {
     /// is read, not after it has been materialized.
     ///
     /// All caller-written SQL goes through
-    /// [`helios_sof::sqlquery::prepare_native_sql`] first; see that module for
-    /// what it may contain.
+    /// [`helios_sof::sqlquery::prepare_native_sql_with_options`] first; see
+    /// that module for what it may contain.
     ///
     /// Only called when [`native_sql_dialect`](Self::native_sql_dialect) is
     /// `Some`; the default answers with an internal error.
@@ -597,6 +733,108 @@ pub trait SofRunner: Send + Sync {
     /// reads in; the pool's `HFS_PG_STATEMENT_TIMEOUT_MS` is untouched.
     fn with_statement_timeout(&self, _budget: Duration) -> Option<Arc<dyn SofRunner>> {
         None
+    }
+
+    /// Whether this runner honours [`ViewFilters::slice`] and implements
+    /// [`peek_page_bound`](Self::peek_page_bound).
+    ///
+    /// Defaults to `false`. The REST peek handler never sets `slice` on a
+    /// runner that reports `false`, and every such runner must reject a
+    /// `slice: Some(_)` with an error rather than silently scanning in full.
+    fn supports_slices(&self) -> bool {
+        false
+    }
+
+    /// Optional per-page resource ceiling for slice peeks on `view_definition`.
+    ///
+    /// Defaults to `None` (no runner-specific cap beyond the caller's scan
+    /// cap). Backends with per-stage memory limits (for example MongoDB
+    /// `$facet` on `unionAll` views) override this to cap each page size.
+    fn max_slice_page(&self, _view_definition: &Value) -> Option<usize> {
+        None
+    }
+
+    /// Returns the next page of up to `max` live resources of `resource_type`
+    /// after cursor `after` (`""` starts from the beginning), in the backend's
+    /// slice order.
+    ///
+    /// Probes up to `max + 1` entries so [`PageBound::has_more`] distinguishes
+    /// "exactly `max` live resources remain" from "more exist past `through`".
+    /// Respects any budget installed via
+    /// [`with_statement_timeout`](Self::with_statement_timeout).
+    async fn peek_page_bound(
+        &self,
+        _tenant: &TenantContext,
+        _resource_type: &str,
+        _after: &str,
+        _max: usize,
+    ) -> Result<PageBound, SofError> {
+        Err(SofError::Uncompilable {
+            reason: format!(
+                "the {} runner does not support slice peeks",
+                self.runner_name()
+            ),
+        })
+    }
+
+    /// Whether this runner supports cohort peek slices (`ViewSlice::Ids` and
+    /// [`cohort_resource_ids`](Self::cohort_resource_ids)).
+    ///
+    /// Defaults to `false`. Enabled on SQLite, PostgreSQL, and MongoDB when
+    /// search indexing is local (`!search_offloaded`). Search-offloaded
+    /// composites and in-process/S3 runners report `false`.
+    fn supports_cohort(&self) -> bool {
+        false
+    }
+
+    /// Whether this runner supports caller-filtered (`patient`/`group`) cohort
+    /// peeks alongside slices.
+    ///
+    /// Defaults to `self.supports_cohort() && self.native_sql_dialect().is_some()`:
+    /// SQLite and PostgreSQL evaluate caller filters natively in SQL, whereas
+    /// MongoDB delegates `patient`/`group` filters to an in-process fallback
+    /// without slice support.
+    fn supports_caller_cohort(&self) -> bool {
+        self.supports_cohort() && self.native_sql_dialect().is_some()
+    }
+
+    /// Loads live, tenant-scoped, optional-version-filtered `Group` resources
+    /// for `group_refs` (`Group/<id>` or bare `<id>`), using the same Group
+    /// loader as the runner's ordinary SQL-on-FHIR execution path.
+    ///
+    /// Respects any budget installed via
+    /// [`with_statement_timeout`](Self::with_statement_timeout).
+    async fn load_live_groups(
+        &self,
+        _tenant: &TenantContext,
+        _stored_version: Option<helios_fhir::FhirVersion>,
+        _group_refs: &[String],
+    ) -> Result<Vec<Value>, SofError> {
+        Err(SofError::Uncompilable {
+            reason: format!(
+                "the {} runner does not support cohort Group resolution",
+                self.runner_name()
+            ),
+        })
+    }
+
+    /// Resolves up to `cap` live resource IDs of `resource_type` for a cohort
+    /// peek, returning `Ok(Some((ids, capped)))` where `capped` is `true` iff
+    /// more than `cap` matching resources exist, or `Ok(None)` when cohort is
+    /// unsupported or `resource_type` is not in the Patient compartment (for
+    /// [`CohortSource::Patients`]).
+    ///
+    /// Respects any budget installed via
+    /// [`with_statement_timeout`](Self::with_statement_timeout).
+    async fn cohort_resource_ids(
+        &self,
+        _tenant: &TenantContext,
+        _fhir_version: helios_fhir::FhirVersion,
+        _resource_type: &str,
+        _source: CohortSource<'_>,
+        _cap: usize,
+    ) -> Result<Option<(Vec<String>, bool)>, SofError> {
+        Ok(None)
     }
 }
 
@@ -907,5 +1145,42 @@ mod tests {
             SofError::Storage(m) => assert_eq!(m, text),
             other => panic!("expected SofError::Storage, got {other:?}"),
         }
+    }
+
+    struct DummyRunner;
+
+    #[async_trait]
+    impl SofRunner for DummyRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            if filters.slice.is_some() {
+                return Err(SofError::Uncompilable {
+                    reason: "dummy runner does not support slices".to_string(),
+                });
+            }
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "dummy"
+        }
+    }
+
+    #[tokio::test]
+    async fn default_sof_runner_does_not_support_slices() {
+        use crate::tenant::{TenantId, TenantPermissions};
+
+        let runner = DummyRunner;
+        assert!(!runner.supports_slices());
+        let tenant = TenantContext::new(TenantId::new("t"), TenantPermissions::full_access());
+        let err = runner
+            .peek_page_bound(&tenant, "Patient", "", 10)
+            .await
+            .expect_err("default peek_page_bound must error");
+        assert!(matches!(err, SofError::Uncompilable { .. }));
     }
 }

@@ -55,6 +55,14 @@ const OBSERVATION_ONLY: &str = "observation-only-token";
 /// unrestricted, Observation is confined to p1's compartment.
 const PATIENT_USER_OBSERVATION_P1: &str = "patient-user-observation-p1-token";
 
+/// `user/Observation.rs user/DiagnosticReport.r`: may read a DiagnosticReport
+/// by id, but not search the type.
+const OBSERVATION_REPORT_READ: &str = "observation-report-read-token";
+/// `user/Observation.rs user/DiagnosticReport.rs`.
+const OBSERVATION_REPORT: &str = "observation-report-token";
+/// `patient/Observation.rs` with `patient = p1`: no scope for any other type.
+const P1_OBSERVATION: &str = "p1-observation-token";
+
 struct StubProvider;
 
 #[async_trait]
@@ -74,6 +82,9 @@ impl AuthProvider for StubProvider {
             PATIENT_ONLY => ("user/Patient.rs", None),
             OBSERVATION_ONLY => ("user/Observation.rs", None),
             PATIENT_USER_OBSERVATION_P1 => ("user/Patient.rs patient/Observation.rs", Some("p1")),
+            OBSERVATION_REPORT_READ => ("user/Observation.rs user/DiagnosticReport.r", None),
+            OBSERVATION_REPORT => ("user/Observation.rs user/DiagnosticReport.rs", None),
+            P1_OBSERVATION => ("patient/Observation.rs", Some("p1")),
             _ => return Err(AuthError::InvalidSignature),
         };
         Ok(Principal {
@@ -112,6 +123,7 @@ pub fn serve(routes: Router) -> TestServer {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = routes
         .layer(axum::middleware::from_fn_with_state(
@@ -501,6 +513,231 @@ pub async fn other_patients_resources_are_refused_on_every_read_path(server: &Te
     assert_eq!(head.status_code(), StatusCode::FORBIDDEN, "HEAD");
 }
 
+/// A deleted resource has no payload to judge, so every read path refuses it
+/// under a `patient/` scope with the answer a live resource outside the
+/// compartment gets (#2976): the delete of another patient's resource is not
+/// observable. Holds for both `HFS_RETURN_GONE` values; an unknown id stays
+/// `404` and an unrestricted caller keeps the configured `410` / `404`.
+pub async fn deleted_resources_are_refused_on_every_read_path(server: &TestServer) {
+    let before = get(server, P1_READ, "/Observation/o2").await;
+    assert_forbidden(&before, "read before the delete");
+    let before: Value = before.json();
+
+    for path in ["/Observation/o2", "/Observation/o1"] {
+        let deleted = server
+            .delete(path)
+            .add_header(AUTHORIZATION, bearer(SYSTEM))
+            .await;
+        assert!(
+            deleted.status_code().is_success(),
+            "delete {path}: {} {}",
+            deleted.status_code(),
+            deleted.text()
+        );
+    }
+
+    // What an unrestricted caller is told, which the confined one must not be.
+    for path in ["/Observation/o2", "/Observation/o2/_history/2"] {
+        let status = get(server, SYSTEM, path).await.status_code();
+        assert!(
+            status == StatusCode::GONE || status == StatusCode::NOT_FOUND,
+            "unrestricted {path}: {status}"
+        );
+    }
+
+    let read = get(server, P1_READ, "/Observation/o2").await;
+    assert_forbidden(&read, "read of a deleted resource");
+    assert_eq!(
+        read.json::<Value>()["issue"],
+        before["issue"],
+        "the refusal must not change with the delete"
+    );
+
+    for token in [P1_READ, P1_REF, P1_WRITE] {
+        for id in ["o2", "o1"] {
+            assert_forbidden(
+                &get(server, token, &format!("/Observation/{id}")).await,
+                &format!("read of deleted {id} with {token}"),
+            );
+            assert_forbidden(
+                &get(server, token, &format!("/Observation/{id}/_history/2")).await,
+                &format!("vread of the tombstone of {id} with {token}"),
+            );
+            let head = server
+                .method(axum::http::Method::HEAD, &format!("/Observation/{id}"))
+                .add_header(AUTHORIZATION, bearer(token))
+                .await;
+            assert_eq!(
+                head.status_code(),
+                StatusCode::FORBIDDEN,
+                "HEAD of deleted {id} with {token}"
+            );
+        }
+    }
+
+    let conditional = server
+        .get("/Observation/o2")
+        .add_header(AUTHORIZATION, bearer(P1_READ))
+        .add_header(
+            HeaderName::from_static("if-none-match"),
+            HeaderValue::from_static("W/\"1\""),
+        )
+        .await;
+    assert_forbidden(&conditional, "conditional read of a deleted resource");
+
+    let urls = [
+        "Observation/o2",
+        "Observation/o2/_history/2",
+        "Observation/o1",
+        "Observation/o1/_history/2",
+    ];
+    let r = post_bundle(server, P1_READ, &get_entries("batch", &urls)).await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    let bundle: Value = r.json();
+    let entries = bundle["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), urls.len(), "{bundle}");
+    for (entry, url) in entries.iter().zip(urls) {
+        assert_eq!(entry_status(entry), 403, "batch GET {url}: {bundle}");
+        assert_eq!(
+            entry["response"]["outcome"]["issue"][0]["code"], "forbidden",
+            "batch GET {url}: {bundle}"
+        );
+    }
+
+    assert_eq!(
+        get(server, P1_READ, "/Observation/nope")
+            .await
+            .status_code(),
+        StatusCode::NOT_FOUND,
+        "an unknown id"
+    );
+    assert_forbidden(
+        &get(server, P1_READ, "/Observation/o2/_history/1").await,
+        "vread of a live version outside the compartment",
+    );
+    assert_eq!(
+        get(server, P1_READ, "/Observation/o3").await.status_code(),
+        StatusCode::OK,
+        "a live resource of the launch patient"
+    );
+}
+
+async fn patch_status(server: &TestServer, token: &str, path: &str) -> axum_test::TestResponse {
+    let ops = json!([{"op": "replace", "path": "/status", "value": "amended"}]);
+    server
+        .patch(path)
+        .add_header(AUTHORIZATION, bearer(token))
+        .content_type("application/json-patch+json")
+        .bytes(serde_json::to_vec(&ops).unwrap().into())
+        .await
+}
+
+/// What a p1 token is told by PATCH, PUT and instance history of
+/// `Observation/{id}`: a label, the status and the OperationOutcome issues
+/// (code and text) of each answer. The history is asked directly and as a
+/// batch `GET` entry.
+async fn write_and_history_answers(server: &TestServer, id: &str) -> Vec<(String, u16, Value)> {
+    let path = format!("/Observation/{id}");
+    let history = format!("Observation/{id}/_history");
+    let mut answers = Vec::new();
+
+    let r = patch_status(server, P1_WRITE, &path).await;
+    answers.push((
+        format!("PATCH {id}"),
+        r.status_code().as_u16(),
+        r.json::<Value>()["issue"].clone(),
+    ));
+    let r = put(server, P1_WRITE, &path, observation(id, "Patient/p1")).await;
+    answers.push((
+        format!("PUT {id}"),
+        r.status_code().as_u16(),
+        r.json::<Value>()["issue"].clone(),
+    ));
+    for token in [P1_READ, P1_WRITE] {
+        let r = get(server, token, &format!("/{history}")).await;
+        answers.push((
+            format!("history of {id} with {token}"),
+            r.status_code().as_u16(),
+            r.json::<Value>()["issue"].clone(),
+        ));
+    }
+    let r = post_bundle(server, P1_READ, &get_entries("batch", &[history.as_str()])).await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    let bundle: Value = r.json();
+    let entry = &bundle["entry"][0];
+    answers.push((
+        format!("batch GET history of {id}"),
+        entry_status(entry),
+        entry["response"]["outcome"]["issue"].clone(),
+    ));
+
+    answers
+}
+
+/// PATCH, PUT and instance history answer a `patient/` scope the same for a
+/// deleted resource as for a live one outside the compartment: same status,
+/// issue code and text (#3643), so the delete of another patient's resource
+/// is not observable there either. An unknown id stays `404` for PATCH.
+pub async fn deleted_resources_are_refused_on_patch_update_and_history(server: &TestServer) {
+    let before = write_and_history_answers(server, "o2").await;
+    for (label, status, issue) in &before {
+        assert_eq!(*status, 403, "{label} before the delete: {issue}");
+        assert_eq!(issue[0]["code"], "forbidden", "{label} before the delete");
+    }
+
+    for path in ["/Observation/o2", "/Observation/o1"] {
+        let deleted = server
+            .delete(path)
+            .add_header(AUTHORIZATION, bearer(SYSTEM))
+            .await;
+        assert!(
+            deleted.status_code().is_success(),
+            "delete {path}: {} {}",
+            deleted.status_code(),
+            deleted.text()
+        );
+    }
+
+    let after = write_and_history_answers(server, "o2").await;
+    assert_eq!(after, before, "the answers must not change with the delete");
+
+    // The refused PUT did not restore the resource.
+    let status = get(server, SYSTEM, "/Observation/o2").await.status_code();
+    assert!(
+        status == StatusCode::GONE || status == StatusCode::NOT_FOUND,
+        "Observation/o2 after the refused PUT: {status}"
+    );
+
+    // A tombstone has no payload to judge, so the launch patient's own
+    // deleted resource is refused too, as its read is (#2976).
+    for (label, status, issue) in write_and_history_answers(server, "o1").await {
+        assert_eq!(status, 403, "{label} after the delete: {issue}");
+        assert_eq!(issue[0]["code"], "forbidden", "{label} after the delete");
+    }
+
+    assert_eq!(
+        patch_status(server, P1_WRITE, "/Observation/nope")
+            .await
+            .status_code(),
+        StatusCode::NOT_FOUND,
+        "PATCH of an unknown id"
+    );
+    assert_eq!(
+        patch_status(server, P1_WRITE, "/Observation/o3")
+            .await
+            .status_code(),
+        StatusCode::OK,
+        "PATCH of a live resource of the launch patient"
+    );
+    assert_eq!(
+        get(server, P1_READ, "/Observation/o3/_history")
+            .await
+            .status_code(),
+        StatusCode::OK,
+        "history of a live resource of the launch patient"
+    );
+}
+
 pub async fn searches_are_filtered_to_the_compartment_whatever_the_client_asks(
     server: &TestServer,
 ) {
@@ -573,11 +810,13 @@ pub async fn included_types_outside_the_scopes_are_dropped(server: &TestServer) 
     let bundle: Value = r.json();
     assert_eq!(ids(&bundle), ["o3"]);
     assert!(included_ids(&bundle).is_empty(), "{bundle}");
-    assert_eq!(
-        omitted_types(&bundle),
-        ["Patient, Practitioner"],
-        "{bundle}"
-    );
+    // Every target type of the two parameters the token may not read is
+    // named, whichever of them the Observation happens to reference.
+    let named = omitted_type_names(&bundle);
+    assert!(named.contains(&"Patient".to_string()), "{bundle}");
+    assert!(named.contains(&"Practitioner".to_string()), "{bundle}");
+    assert!(named.contains(&"Organization".to_string()), "{bundle}");
+    assert!(!named.contains(&"Observation".to_string()), "{bundle}");
 
     // `_revinclude` reaches Observations from a Patient grant.
     let r = get(
@@ -602,7 +841,10 @@ pub async fn included_types_outside_the_scopes_are_dropped(server: &TestServer) 
     assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
     let bundle: Value = r.json();
     assert!(included_ids(&bundle).is_empty(), "{bundle}");
-    assert_eq!(omitted_types(&bundle), ["Practitioner"], "{bundle}");
+    assert!(
+        omitted_type_names(&bundle).contains(&"Practitioner".to_string()),
+        "{bundle}"
+    );
 
     // A grant on the included type returns it, with nothing to report.
     let r = get(
@@ -649,6 +891,109 @@ pub async fn included_types_outside_the_scopes_are_dropped(server: &TestServer) 
     let bundle: Value = r.json();
     assert_eq!(ids(&bundle), ["o2"]);
     assert!(included_ids(&bundle).is_empty(), "{bundle}");
+}
+
+/// The omitted-types outcome names the types the request asks for and the
+/// token may not read, whether or not a resource of them exists (#2992): the
+/// same request shape answers the same for a patient with an Encounter and
+/// for one without.
+pub async fn the_omitted_types_outcome_does_not_depend_on_the_data(server: &TestServer) {
+    // p1 has no Encounter; p2 has e2.
+    for patient in ["p1", "p2"] {
+        let r = get(
+            server,
+            PATIENT_ONLY,
+            &format!("/Patient?_id={patient}&_revinclude=Encounter:subject"),
+        )
+        .await;
+        assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+        let bundle: Value = r.json();
+        assert_eq!(ids(&bundle), [patient], "{bundle}");
+        assert!(included_ids(&bundle).is_empty(), "{bundle}");
+        assert_eq!(omitted_types(&bundle), ["Encounter"], "{patient}: {bundle}");
+    }
+
+    // o1 has no performer; o3's performer is Practitioner/pr1.
+    let mut outcomes = Vec::new();
+    for observation in ["o1", "o3"] {
+        let r = get(
+            server,
+            OBSERVATION_ONLY,
+            &format!("/Observation?_id={observation}&_include=Observation:performer:Practitioner"),
+        )
+        .await;
+        assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+        let bundle: Value = r.json();
+        assert!(included_ids(&bundle).is_empty(), "{bundle}");
+        assert_eq!(
+            omitted_types(&bundle),
+            ["Practitioner"],
+            "{observation}: {bundle}"
+        );
+
+        let r = get(
+            server,
+            OBSERVATION_ONLY,
+            &format!("/Observation?_id={observation}&_include=Observation:performer"),
+        )
+        .await;
+        assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+        let bundle: Value = r.json();
+        assert!(included_ids(&bundle).is_empty(), "{bundle}");
+        outcomes.push(omitted_types(&bundle));
+    }
+    assert_eq!(outcomes[0].len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0], outcomes[1]);
+
+    // The compartment search answers the same way.
+    let mut outcomes = Vec::new();
+    for observation in ["o1", "o3"] {
+        let r = get(
+            server,
+            OBSERVATION_ONLY,
+            &format!("/Patient/p1/Observation?_id={observation}&_include=Observation:performer"),
+        )
+        .await;
+        assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+        outcomes.push(omitted_types(&r.json()));
+    }
+    assert_eq!(outcomes[0].len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0], outcomes[1]);
+
+    // An untyped include keeps resolving the targets the token may read:
+    // the Patient comes back, the other targets are named.
+    let r = get(
+        server,
+        PATIENT_USER_OBSERVATION_P1,
+        "/Observation?_id=o1&_include=Observation:subject",
+    )
+    .await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    let bundle: Value = r.json();
+    assert_eq!(included_ids(&bundle), ["p1"], "{bundle}");
+    let named = omitted_type_names(&bundle);
+    assert!(named.contains(&"Group".to_string()), "{bundle}");
+    assert!(!named.contains(&"Patient".to_string()), "{bundle}");
+
+    // A token that may read every type gets no outcome.
+    let r = get(
+        server,
+        SYSTEM,
+        "/Patient?_id=p2&_revinclude=Encounter:subject",
+    )
+    .await;
+    let bundle: Value = r.json();
+    assert_eq!(included_ids(&bundle), ["e2"], "{bundle}");
+    assert!(omitted_types(&bundle).is_empty(), "{bundle}");
+}
+
+/// The individual type names of the omitted-types outcome entries.
+fn omitted_type_names(bundle: &Value) -> Vec<String> {
+    omitted_types(bundle)
+        .iter()
+        .flat_map(|entry| entry.split(", "))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The types named by the omitted-types outcome entries, one string per entry.
@@ -1474,13 +1819,254 @@ pub async fn patient_export_is_pinned_to_the_launch_patient(server: &TestServer)
 
 // --- Suite -------------------------------------------------------------------
 
+// --- `_contained` searches (GHSA-hjqv-wmqg-j54h) ------------------------------
+//
+// With `_containedType=container` (the default) a `_contained` search returns
+// the resources that *contain* a match, and those can be of any type and
+// belong to any patient. Each one is judged against the token, as an included
+// resource is: its type must be one the token may search, and under a
+// `patient/` scope it must be in the launch patient's compartment.
+
+/// A contained Observation about `patient`, matched by `code=inner`.
+fn inner_observation(patient: &str) -> Value {
+    json!({
+        "resourceType": "Observation",
+        "id": "c1",
+        "status": "final",
+        "code": {"coding": [{"system": "http://example.org/codes", "code": "inner"}]},
+        "subject": {"reference": format!("Patient/{patient}")}
+    })
+}
+
+/// Four containers, each holding one contained Observation about `p1`:
+/// `Observation/own-observation` and `DiagnosticReport/own-report` are
+/// `p1`'s, `Observation/other-observation` and
+/// `DiagnosticReport/other-report` are `p2`'s.
+async fn seed_containers(server: &TestServer) {
+    for (id, patient) in [("own-observation", "p1"), ("other-observation", "p2")] {
+        let body = json!({
+            "resourceType": "Observation",
+            "id": id,
+            "status": "final",
+            "code": {"coding": [{"system": "http://example.org/codes", "code": "outer"}]},
+            "subject": {"reference": format!("Patient/{patient}")},
+            "contained": [inner_observation("p1")],
+            "hasMember": [{"reference": "#c1"}]
+        });
+        let response = put(server, SYSTEM, &format!("/Observation/{id}"), body).await;
+        assert!(
+            response.status_code().is_success(),
+            "seed {id}: {}",
+            response.text()
+        );
+    }
+    for (id, patient) in [("own-report", "p1"), ("other-report", "p2")] {
+        let body = json!({
+            "resourceType": "DiagnosticReport",
+            "id": id,
+            "status": "final",
+            "code": {"text": "panel"},
+            "subject": {"reference": format!("Patient/{patient}")},
+            "contained": [inner_observation("p1")],
+            "result": [{"reference": "#c1"}]
+        });
+        let response = put(server, SYSTEM, &format!("/DiagnosticReport/{id}"), body).await;
+        assert!(
+            response.status_code().is_success(),
+            "seed {id}: {}",
+            response.text()
+        );
+    }
+}
+
+const ALL_CONTAINERS: [&str; 4] = [
+    "DiagnosticReport/other-report",
+    "DiagnosticReport/own-report",
+    "Observation/other-observation",
+    "Observation/own-observation",
+];
+
+/// The `Type/id` of every entry of a `200` search, sorted.
+async fn found(server: &TestServer, token: &str, path: &str) -> Vec<String> {
+    let body = searched(server, token, path).await;
+    let mut found: Vec<String> = body["entry"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}/{}",
+                        e["resource"]["resourceType"].as_str().unwrap_or("?"),
+                        e["resource"]["id"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+async fn searched(server: &TestServer, token: &str, path: &str) -> Value {
+    let response = get(server, token, path).await;
+    assert_eq!(
+        response.status_code(),
+        StatusCode::OK,
+        "{token} {path}: {}",
+        response.text()
+    );
+    response.json()
+}
+
+pub async fn contained_search_returns_every_container_to_an_unrestricted_caller(
+    server: &TestServer,
+) {
+    seed_containers(server).await;
+    for path in [
+        "/Observation?_contained=true&code=inner",
+        "/Observation?_contained=true&_containedType=container&code=inner",
+    ] {
+        assert_eq!(found(server, SYSTEM, path).await, ALL_CONTAINERS, "{path}");
+    }
+    let body = searched(
+        server,
+        SYSTEM,
+        "/Observation?_contained=true&code=inner&_total=accurate",
+    )
+    .await;
+    assert_eq!(body["total"], 4, "{body}");
+}
+
+pub async fn contained_search_withholds_containers_of_types_the_token_may_not_search(
+    server: &TestServer,
+) {
+    seed_containers(server).await;
+    for token in [OBSERVATION_ONLY, OBSERVATION_REPORT_READ] {
+        for path in [
+            "/Observation?_contained=true&code=inner",
+            "/Observation?_contained=true&_containedType=container&code=inner",
+            "/Observation?_contained=both&code=inner",
+            // A compartment search is judged the same way.
+            "/Patient/p1/Observation?_contained=true&code=inner",
+        ] {
+            assert_eq!(
+                found(server, token, path).await,
+                [
+                    "Observation/other-observation",
+                    "Observation/own-observation"
+                ],
+                "{token} {path}"
+            );
+        }
+    }
+    assert_eq!(
+        found(
+            server,
+            OBSERVATION_REPORT,
+            "/Observation?_contained=true&code=inner"
+        )
+        .await,
+        ALL_CONTAINERS
+    );
+}
+
+/// The backend's total counts every container, the withheld ones too.
+pub async fn contained_search_gives_no_total_when_containers_can_be_withheld(server: &TestServer) {
+    seed_containers(server).await;
+    for token in [OBSERVATION_ONLY, P1_READ] {
+        for path in [
+            "/Observation?_contained=true&code=inner&_total=accurate",
+            "/Observation?_contained=true&code=inner&_summary=count",
+        ] {
+            let body = searched(server, token, path).await;
+            assert!(body.get("total").is_none(), "{token} {path}: {body}");
+        }
+    }
+    // The contained resources themselves are of the searched type.
+    let body = searched(
+        server,
+        OBSERVATION_ONLY,
+        "/Observation?_contained=true&_containedType=contained&code=inner&_total=accurate",
+    )
+    .await;
+    assert_eq!(body["total"], 4, "{body}");
+}
+
+pub async fn contained_search_confines_containers_to_the_launch_patient(server: &TestServer) {
+    seed_containers(server).await;
+    for path in [
+        "/Observation?_contained=true&code=inner",
+        "/Patient/p1/Observation?_contained=true&code=inner",
+    ] {
+        assert_eq!(
+            found(server, P1_OBSERVATION, path).await,
+            ["Observation/own-observation"],
+            "{path}"
+        );
+        assert_eq!(
+            found(server, P1_READ, path).await,
+            ["DiagnosticReport/own-report", "Observation/own-observation"],
+            "{path}"
+        );
+    }
+    // The searched type is granted by a `user/` scope, the container type
+    // only by a `patient/` scope: each container is judged by its own type's
+    // grant.
+    assert_eq!(
+        found(server, MIXED, "/Observation?_contained=true&code=inner").await,
+        [
+            "DiagnosticReport/own-report",
+            "Observation/other-observation",
+            "Observation/own-observation"
+        ]
+    );
+    // Every member type is searched; each returns its containers.
+    let mut all_types = found(server, P1_READ, "/Patient/p1/*?_contained=true&code=inner").await;
+    all_types.dedup();
+    assert_eq!(
+        all_types,
+        ["DiagnosticReport/own-report", "Observation/own-observation"]
+    );
+}
+
+/// Under `_contained`, `_id` names a contained resource by its local id, so
+/// pinning a Patient search to the launch patient's id would select whichever
+/// contained Patient happens to carry it.
+pub async fn contained_patients_are_not_searchable_under_a_patient_scope(server: &TestServer) {
+    let response = put(
+        server,
+        SYSTEM,
+        "/Observation/holds-a-patient",
+        json!({
+            "resourceType": "Observation",
+            "id": "holds-a-patient",
+            "status": "final",
+            "code": {"text": "x"},
+            "subject": {"reference": "#p1"},
+            "contained": [{"resourceType": "Patient", "id": "p1", "name": [{"family": "Other"}]}]
+        }),
+    )
+    .await;
+    assert!(response.status_code().is_success(), "{}", response.text());
+    for path in [
+        "/Patient?_contained=true",
+        "/Patient?_contained=true&_containedType=contained",
+        "/Patient?_contained=both&_containedType=contained",
+        "/Patient/p1/Patient?_contained=true&_containedType=contained",
+    ] {
+        assert_forbidden(&get(server, P1_READ, path).await, path);
+    }
+    assert_eq!(found(server, P1_READ, "/Patient").await, ["Patient/p1"]);
+}
+
 /// Expands one `#[tokio::test]` per scenario. `$factory` is an
 /// `async fn(&str) -> Option<TestServer>` taking the scenario name (for a
 /// per-test tenant or database); `None` skips the scenario (no Docker).
 #[macro_export]
 macro_rules! patient_scope_suite {
     ($factory:path) => {
-        $crate::patient_scope_suite!(@each $factory; the_issue_repro_is_closed, the_launch_patient_and_its_resources_are_readable, other_patients_resources_are_refused_on_every_read_path, searches_are_filtered_to_the_compartment_whatever_the_client_asks, includes_outside_the_compartment_are_dropped, included_types_outside_the_scopes_are_dropped, compartment_search_includes_outside_the_compartment_are_dropped, compartment_search_does_not_return_linked_patients, chained_and_has_hops_are_judged_like_direct_searches, types_outside_the_patient_compartment_are_not_reachable, compartment_paths_are_the_launch_patients_only, endpoints_that_cannot_be_confined_are_refused, writes_stay_inside_the_compartment, bundles_confine_reads_and_refuse_writes, bundle_history_entries_are_confined_like_the_direct_requests, transaction_get_entries_are_confined_by_their_own_scope, a_patient_scope_without_a_usable_launch_patient_is_refused_everywhere, a_wider_context_scope_is_not_confined_but_the_patient_scope_still_is, unrestricted_callers_are_unchanged, patient_export_is_pinned_to_the_launch_patient);
+        $crate::patient_scope_suite!(@each $factory; the_issue_repro_is_closed, the_launch_patient_and_its_resources_are_readable, other_patients_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_patch_update_and_history, searches_are_filtered_to_the_compartment_whatever_the_client_asks, includes_outside_the_compartment_are_dropped, included_types_outside_the_scopes_are_dropped, the_omitted_types_outcome_does_not_depend_on_the_data, compartment_search_includes_outside_the_compartment_are_dropped, compartment_search_does_not_return_linked_patients, chained_and_has_hops_are_judged_like_direct_searches, types_outside_the_patient_compartment_are_not_reachable, compartment_paths_are_the_launch_patients_only, endpoints_that_cannot_be_confined_are_refused, writes_stay_inside_the_compartment, bundles_confine_reads_and_refuse_writes, bundle_history_entries_are_confined_like_the_direct_requests, transaction_get_entries_are_confined_by_their_own_scope, a_patient_scope_without_a_usable_launch_patient_is_refused_everywhere, a_wider_context_scope_is_not_confined_but_the_patient_scope_still_is, unrestricted_callers_are_unchanged, patient_export_is_pinned_to_the_launch_patient, contained_search_returns_every_container_to_an_unrestricted_caller, contained_search_withholds_containers_of_types_the_token_may_not_search, contained_search_gives_no_total_when_containers_can_be_withheld, contained_search_confines_containers_to_the_launch_patient, contained_patients_are_not_searchable_under_a_patient_scope);
     };
     (@each $factory:path; $($name:ident),* $(,)?) => {
         $(

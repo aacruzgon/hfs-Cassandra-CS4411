@@ -22,6 +22,7 @@
 //! | `bulk_entry_results` | one per ingested NDJSON line, keyed by `(manifest, file_url, line)` |
 //! | `bulk_submission_changes` | the rollback change log |
 //! | `bulk_submit_files` | finalized status-manifest artifacts (`output` / `error` / `deleted`) |
+//! | `bulk_submit_locks` | short-lived single-document lease serializing cross-instance manifest claims |
 //!
 //! Values that are arbitrary JSON (resource payloads, `OperationOutcome`s,
 //! `fileEncryptionKey`, `countSeverity`) are stored as JSON **strings**, not as
@@ -34,10 +35,11 @@ use helios_fhir::FhirVersion;
 use mongodb::{
     Collection,
     bson::{Bson, DateTime as BsonDateTime, Document, doc},
-    options::{FindOptions, ReturnDocument},
+    options::{FindOptions, ReadConcern, ReturnDocument},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::time::Duration as StdDuration;
 use tokio::io::AsyncBufRead;
 use uuid::Uuid;
@@ -56,6 +58,7 @@ use crate::core::bulk_submit::{
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
 };
+use crate::core::bulk_submit_secrets::{self, FetchSecretScope};
 use crate::core::bulk_submit_stream::BatchTicket;
 use crate::core::bulk_submit_worker::split_file_progress;
 use crate::core::bulk_submit_worker::{
@@ -64,6 +67,7 @@ use crate::core::bulk_submit_worker::{
 };
 use crate::error::{
     BackendError, BulkSubmitError, QueryErrorExt, ResourceError, StorageError, StorageResult,
+    mongodb_error_code,
 };
 use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
@@ -82,6 +86,15 @@ pub(crate) const ENTRY_RESULTS_COLLECTION: &str = "bulk_entry_results";
 pub(crate) const CHANGES_COLLECTION: &str = "bulk_submission_changes";
 /// Finalized status-manifest artifacts.
 pub(crate) const SUBMIT_FILES_COLLECTION: &str = "bulk_submit_files";
+/// Short-lived cross-instance lock document for serializing manifest claims.
+pub(crate) const SUBMIT_LOCKS_COLLECTION: &str = "bulk_submit_locks";
+
+const CLAIM_LOCK_ID: &str = "claim_queue";
+const CLAIM_LOCK_TTL_SECS: i64 = 5;
+/// Must exceed `CLAIM_LOCK_TTL_SECS` so a waiting worker outlasts both normal
+/// DB latency spikes and a full crashed-holder TTL expiry before deferring.
+const CLAIM_LOCK_WAIT_BUDGET: StdDuration = StdDuration::from_secs(10);
+const DUPLICATE_KEY_CODE: i32 = 11000;
 
 /// How many eligible manifests a single claim attempt will race for before
 /// giving up and reporting "nothing available".
@@ -143,6 +156,21 @@ fn opt_json<T: serde::de::DeserializeOwned>(doc: &Document, key: &str) -> Option
 /// arbitrary JSON is not stored as a BSON sub-document).
 fn json_string<T: serde::Serialize + ?Sized>(value: &T) -> StorageResult<String> {
     serde_json::to_string(value).map_err(|e| internal_error(format!("encode JSON field: {e}")))
+}
+
+/// The scope a manifest's fetch credentials are sealed for
+/// (GHSA-g93p-8hm6-4f25).
+fn fetch_secret_scope<'a>(
+    tenant: &'a TenantContext,
+    id: &'a SubmissionId,
+    manifest_id: &'a str,
+) -> FetchSecretScope<'a> {
+    FetchSecretScope {
+        tenant: tenant.tenant_id().as_str(),
+        submitter: &id.submitter,
+        submission_id: &id.submission_id,
+        manifest_id,
+    }
 }
 
 /// Builds a `LeaseError::LeaseLost` for a submit manifest (the shared variant
@@ -534,7 +562,10 @@ fn file_charge(
                 doc! { "$elemMatch": { "file_url": file_url, "max_line": prior } },
             );
             doc! {
-                "$set": { format!("{FILE_PROGRESS_FIELD}.$.max_line"): tally.last_line },
+                "$set": {
+                    format!("{FILE_PROGRESS_FIELD}.$.max_line"): tally.last_line,
+                    "attempts": 0_i64,
+                },
                 "$inc": tally.counters(),
             }
         }
@@ -548,6 +579,7 @@ fn file_charge(
                     FILE_PROGRESS_FIELD: { "file_url": file_url, "max_line": tally.last_line },
                 },
                 "$inc": tally.counters(),
+                "$set": { "attempts": 0_i64 },
             }
         }
     };
@@ -676,6 +708,13 @@ impl MongoBackend {
             .get_database()
             .await?
             .collection(SUBMIT_FILES_COLLECTION))
+    }
+
+    async fn submit_locks(&self) -> StorageResult<Collection<Document>> {
+        Ok(self
+            .get_database()
+            .await?
+            .collection(SUBMIT_LOCKS_COLLECTION))
     }
 
     /// Loads a submission document, or `SubmissionNotFound`.
@@ -1374,7 +1413,13 @@ impl BulkSubmitProvider for MongoBackend {
         manifests
             .update_many(
                 pending_filter,
-                doc! { "$set": { "status": ManifestStatus::Failed.to_string() } },
+                // An aborted manifest is never fetched for again, so its
+                // fetch credentials go with it (GHSA-g93p-8hm6-4f25).
+                doc! { "$set": {
+                    "status": ManifestStatus::Failed.to_string(),
+                    "file_request_headers": null,
+                    "file_encryption_key": null,
+                }},
             )
             .await
             .map_err(|e| internal_error(format!("fail pending manifests: {e}")))?;
@@ -1900,7 +1945,9 @@ enum ClaimAttempt {
 }
 
 impl MongoBackend {
-    /// The oldest [`CLAIM_CANDIDATES`] manifests matching `filter`.
+    /// The oldest [`CLAIM_CANDIDATES`] manifests matching `filter`, read from
+    /// the primary at read concern `local` so claims acknowledged under the
+    /// lock are always visible regardless of URI read preference/concern.
     async fn claim_candidates(&self, filter: Document) -> StorageResult<Vec<Document>> {
         let options = FindOptions::builder()
             .sort(doc! { "added_at": 1_i32 })
@@ -1911,6 +1958,8 @@ impl MongoBackend {
             .await?
             .find(filter)
             .with_options(options)
+            .selection_criteria(primary_selection())
+            .read_concern(ReadConcern::local())
             .await
             .or_query_error("scan claimable manifests")?;
         collect(cursor).await
@@ -1943,6 +1992,9 @@ impl MongoBackend {
             .submissions()
             .await?
             .find_one(submission_filter(&tenant, &id))
+            .projection(doc! { "status": 1 })
+            .selection_criteria(primary_selection())
+            .read_concern(ReadConcern::local())
             .await
             .or_query_error("read submission for claim")?
             .and_then(|d| opt_str(&d, "status"));
@@ -1994,14 +2046,170 @@ impl MongoBackend {
     }
 }
 
-#[async_trait]
-impl SubmitClaimStrategy for MongoBackend {
-    async fn claim_next_manifest(
+fn eligible_manifest_filter(now: DateTime<Utc>) -> Document {
+    // Eligible: has something to fetch, and is either untouched or held by a
+    // worker that stopped heartbeating. A `processing` manifest with no lease
+    // is not eligible: a synchronous `process_entries` caller is ingesting it
+    // right now, having promoted it from `pending` without taking a lease
+    // (#1530). `$lt` never matches a null or missing `lease_expiry`.
+    doc! {
+        "manifest_url": { "$ne": null },
+        "$or": [
+            { "status": ManifestStatus::Pending.to_string() },
+            {
+                "status": ManifestStatus::Processing.to_string(),
+                "lease_expiry": { "$lt": to_bson_time(now) },
+            },
+        ],
+    }
+}
+
+impl MongoBackend {
+    /// Ensures the single sentinel lock document exists in `bulk_submit_locks`
+    /// with an already-expired lease so steady-state acquisition uses a plain
+    /// non-upserting `findOneAndUpdate` (zero `E11000` errors under contention).
+    async fn seed_claim_lock(&self, locks: &Collection<Document>) -> StorageResult<bool> {
+        let seed = doc! {
+            "_id": CLAIM_LOCK_ID,
+            "owner": "",
+            "lease_expiry": BsonDateTime::from_millis(0),
+        };
+        match locks.insert_one(seed).await {
+            Ok(_) => {
+                self.submit_claim_lock_seeded.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(e) if mongodb_error_code(&e) == Some(DUPLICATE_KEY_CODE) => {
+                self.submit_claim_lock_seeded.store(true, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(e) => Err(e).or_query_error("seed submit claim lock"),
+        }
+    }
+
+    /// Acquires a short-lived single-document lease on `bulk_submit_locks` so
+    /// claims across separate server instances serialize their `distinct` +
+    /// candidate scan + CAS swap without requiring multi-document transactions.
+    ///
+    /// Expiry is evaluated and written with MongoDB server time (`$$NOW`), so
+    /// clock skew across server instances cannot steal a live lock. The lease
+    /// is bounded by [`CLAIM_LOCK_TTL_SECS`] without renewal: if a holder
+    /// stalls longer than the TTL, another instance can take over (per-manifest
+    /// CAS still guarantees at-most-once manifest claiming).
+    ///
+    /// Returns `Ok(None)` if [`CLAIM_LOCK_WAIT_BUDGET`] expires so the caller
+    /// defers to its next poll rather than claiming unlocked.
+    async fn acquire_claim_lock(&self) -> StorageResult<Option<String>> {
+        let locks = self.submit_locks().await?;
+        let token = Uuid::new_v4().to_string();
+        let start = tokio::time::Instant::now();
+        let deadline = start + CLAIM_LOCK_WAIT_BUDGET;
+        let mut backoff_ms: u64 = 5;
+        let mut checked_missing = false;
+
+        // Compare and compute lease expiry on the primary's server clock (`$$NOW`)
+        // to eliminate cross-instance wall-clock skew on the short 5 s TTL.
+        let filter = doc! {
+            "_id": CLAIM_LOCK_ID,
+            "$expr": {
+                "$lt": [
+                    { "$ifNull": ["$lease_expiry", BsonDateTime::from_millis(0)] },
+                    "$$NOW",
+                ],
+            },
+        };
+        let update = vec![doc! {
+            "$set": {
+                "owner": &token,
+                "lease_expiry": { "$add": ["$$NOW", CLAIM_LOCK_TTL_SECS * 1000] },
+            },
+        }];
+
+        loop {
+            let acquired = locks
+                .find_one_and_update(filter.clone(), update.clone())
+                .await
+                .or_query_error("acquire submit claim lock")?;
+            if acquired.is_some() {
+                self.submit_claim_lock_seeded.store(true, Ordering::Relaxed);
+                return Ok(Some(token));
+            }
+
+            if !self.submit_claim_lock_seeded.load(Ordering::Relaxed)
+                && self.seed_claim_lock(&locks).await?
+            {
+                // Newly inserted sentinel is already expired; acquire immediately.
+                continue;
+            }
+
+            if !checked_missing
+                && tokio::time::Instant::now().saturating_duration_since(start)
+                    >= StdDuration::from_millis(50)
+            {
+                checked_missing = true;
+                let exists = locks
+                    .find_one(doc! { "_id": CLAIM_LOCK_ID })
+                    .projection(doc! { "_id": 1 })
+                    .selection_criteria(primary_selection())
+                    .read_concern(ReadConcern::local())
+                    .await
+                    .or_query_error("check submit claim lock document")?
+                    .is_some();
+                if !exists {
+                    self.submit_claim_lock_seeded
+                        .store(false, Ordering::Relaxed);
+                    if self.seed_claim_lock(&locks).await? {
+                        continue;
+                    }
+                }
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    wait_ms = CLAIM_LOCK_WAIT_BUDGET.as_millis() as u64,
+                    "timed out waiting for MongoDB bulk-submit claim lock; deferring to next poll"
+                );
+                return Ok(None);
+            }
+            let jitter_ms = u64::from(Uuid::new_v4().as_bytes()[0] % 8);
+            tokio::time::sleep(StdDuration::from_millis(backoff_ms + jitter_ms)).await;
+            backoff_ms = (backoff_ms + 5).min(25);
+        }
+    }
+
+    async fn release_claim_lock(&self, token: &str) {
+        let locks = match self.submit_locks().await {
+            Ok(locks) => locks,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "failed to open bulk_submit_locks for release; lock will expire after TTL"
+                );
+                return;
+            }
+        };
+        if let Err(e) = locks
+            .update_one(
+                doc! { "_id": CLAIM_LOCK_ID, "owner": token },
+                doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(0) } },
+            )
+            .await
+        {
+            tracing::warn!(
+                error = %e,
+                "failed to release MongoDB bulk-submit claim lock; lock will expire after TTL"
+            );
+        }
+    }
+
+    async fn claim_next_manifest_locked(
         &self,
         worker_id: &WorkerId,
         lease_duration: StdDuration,
     ) -> StorageResult<Option<ManifestLease>> {
         let manifests = self.manifests().await?;
+        // Read after the lock: a lease another worker took while this one
+        // waited must count as live below.
         let now = Utc::now();
         // Rounded to what BSON stores, so the expiry the worker reasons about is
         // exactly the one a reclaiming worker compares against.
@@ -2009,21 +2217,7 @@ impl SubmitClaimStrategy for MongoBackend {
             + chrono::Duration::from_std(lease_duration)
                 .unwrap_or_else(|_| chrono::Duration::seconds(60));
 
-        // Eligible: has something to fetch, and is either untouched or held by a
-        // worker that stopped heartbeating. A `processing` manifest with no lease
-        // is not eligible: a synchronous `process_entries` caller is ingesting it
-        // right now, having promoted it from `pending` without taking a lease
-        // (#1530). `$lt` never matches a null or missing `lease_expiry`.
-        let eligible = doc! {
-            "manifest_url": { "$ne": null },
-            "$or": [
-                { "status": ManifestStatus::Pending.to_string() },
-                {
-                    "status": ManifestStatus::Processing.to_string(),
-                    "lease_expiry": { "$lt": to_bson_time(now) },
-                },
-            ],
-        };
+        let eligible = eligible_manifest_filter(now);
         // A tenant that already holds a live lease waits behind the tenants
         // that hold none: one tenant's slow origins cannot take every worker
         // while another tenant's manifests queue. Arrival order within each
@@ -2036,6 +2230,8 @@ impl SubmitClaimStrategy for MongoBackend {
                     "lease_expiry": { "$gte": to_bson_time(now) },
                 },
             )
+            .selection_criteria(primary_selection())
+            .read_concern(ReadConcern::local())
             .await
             .or_query_error("list tenants holding a live lease")?
             .into_iter()
@@ -2047,22 +2243,16 @@ impl SubmitClaimStrategy for MongoBackend {
         // more than `CLAIM_CANDIDATES` manifests queued would otherwise fill
         // the window and hide everyone behind it.
         //
-        // Idle workers poll on the same cadence, so several of them scan the
-        // same queue at the same instant and all read the same "nobody is
-        // busy". The swap settles it: losing one means another worker took
-        // that manifest a moment ago, so its tenant is busy now and the rest
-        // of its manifests are passed over. When a lost swap leaves nothing
-        // else to take, the scan is repeated without the tenants found busy,
-        // a bounded number of times.
+        // The claim lock above serializes `distinct` and the swap across
+        // workers; losing a swap still marks that tenant busy if a manifest
+        // changes concurrently (for example during a rolling deploy or after
+        // a lock TTL expiry).
         for _ in 0..IDLE_TENANT_SCANS {
             let mut idle = eligible.clone();
             idle.insert(
                 "tenant_id",
                 doc! { "$nin": busy_tenants.iter().cloned().collect::<Vec<_>>() },
             );
-            // With nobody busy this scan already covers every tenant, so the
-            // arrival-order scan below would only repeat it: an idle worker's
-            // poll of an empty queue stays at two reads.
             let scans_every_tenant = busy_tenants.is_empty();
             let mut lost_a_swap = false;
             for candidate in self.claim_candidates(idle).await? {
@@ -2103,6 +2293,48 @@ impl SubmitClaimStrategy for MongoBackend {
         }
 
         Ok(None)
+    }
+}
+
+#[async_trait]
+impl SubmitClaimStrategy for MongoBackend {
+    async fn claim_next_manifest(
+        &self,
+        worker_id: &WorkerId,
+        lease_duration: StdDuration,
+    ) -> StorageResult<Option<ManifestLease>> {
+        // Serialize workers sharing this backend in memory, mirroring SQLite's
+        // claim lock and PostgreSQL's `pg_advisory_xact_lock`. Without a lock
+        // spanning `distinct` and `claim_candidates`, a second worker whose
+        // `distinct` ran before the first worker's CAS swap can run its
+        // candidate scan *after* the swap, skip the already-claimed head of
+        // the busy tenant's backlog, and claim the busy tenant's second
+        // manifest with no CAS conflict.
+        let _local_guard = self.submit_claim_lock.lock().await;
+
+        // Fast path for idle polls: an empty queue costs one primary index
+        // probe and zero lock writes.
+        let manifests = self.manifests().await?;
+        if manifests
+            .find_one(eligible_manifest_filter(Utc::now()))
+            .projection(doc! { "_id": 1 })
+            .selection_criteria(primary_selection())
+            .read_concern(ReadConcern::local())
+            .await
+            .or_query_error("probe claimable manifests")?
+            .is_none()
+        {
+            return Ok(None);
+        }
+
+        let Some(lock_token) = self.acquire_claim_lock().await? else {
+            return Ok(None);
+        };
+        let outcome = self
+            .claim_next_manifest_locked(worker_id, lease_duration)
+            .await;
+        self.release_claim_lock(&lock_token).await;
+        outcome
     }
 
     async fn heartbeat(&self, lease: &ManifestLease) -> Result<DateTime<Utc>, LeaseError> {
@@ -2155,6 +2387,105 @@ impl SubmitClaimStrategy for MongoBackend {
             .await
             .map_err(|e| internal_error(format!("release manifest lease: {e}")))?;
         Ok(released.modified_count == 1)
+    }
+}
+
+impl MongoBackend {
+    /// Counts submissions with work in flight, for one tenant or, with
+    /// `None`, across all tenants.
+    async fn active_submission_count(&self, tenant_id: Option<&str>) -> StorageResult<u64> {
+        type Key = (String, String, String);
+        let key_of = |d: &Document| -> Option<Key> {
+            Some((
+                opt_str(d, "tenant_id")?,
+                opt_str(d, "submitter")?,
+                opt_str(d, "submission_id")?,
+            ))
+        };
+        let key_doc = |(tenant_id, submitter, submission_id): &Key| {
+            doc! {
+                "tenant_id": tenant_id,
+                "submitter": submitter,
+                "submission_id": submission_id,
+            }
+        };
+        let scoped = |mut filter: Document| {
+            if let Some(tenant_id) = tenant_id {
+                filter.insert("tenant_id", tenant_id);
+            }
+            filter
+        };
+
+        // Submissions with a manifest still pending or processing, read
+        // through the `status`-prefixed claim index.
+        let cursor = self
+            .manifests()
+            .await?
+            .find(scoped(doc! { "status": { "$in": [
+                ManifestStatus::Pending.to_string(),
+                ManifestStatus::Processing.to_string(),
+            ] } }))
+            .projection(doc! { "_id": 0, "tenant_id": 1, "submitter": 1, "submission_id": 1 })
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        let live: HashSet<Key> = collect(cursor).await?.iter().filter_map(key_of).collect();
+
+        // Open submissions: one counts with a live manifest, or with no
+        // manifests at all (awaiting its first kick-off). With every manifest
+        // terminal it is drained and holds no place.
+        let cursor = self
+            .submissions()
+            .await?
+            .find(scoped(
+                doc! { "status": SubmissionStatus::InProgress.to_string() },
+            ))
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        let open: Vec<Key> = collect(cursor).await?.iter().filter_map(key_of).collect();
+        let idle: Vec<&Key> = open.iter().filter(|key| !live.contains(*key)).collect();
+        let mut active = (open.len() - idle.len()) as u64;
+        if !idle.is_empty() {
+            let has_manifests: HashSet<Key> = {
+                let cursor = self
+                    .manifests()
+                    .await?
+                    .find(doc! { "$or": idle.iter().map(|key| key_doc(key)).collect::<Vec<_>>() })
+                    .projection(
+                        doc! { "_id": 0, "tenant_id": 1, "submitter": 1, "submission_id": 1 },
+                    )
+                    .await
+                    .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+                collect(cursor).await?.iter().filter_map(key_of).collect()
+            };
+            active += idle
+                .iter()
+                .filter(|key| !has_manifests.contains(**key))
+                .count() as u64;
+        }
+
+        // A `complete` submission still holds its place while a manifest of
+        // its is live: the kick-off that closed it may have queued that
+        // manifest in the same request, and the worker claims it all the
+        // same. Looked up from the live manifests, so that completed
+        // submissions kept until the TTL sweep cost nothing here.
+        let open: HashSet<&Key> = open.iter().collect();
+        let closed_candidates: Vec<Document> = live
+            .iter()
+            .filter(|key| !open.contains(key))
+            .map(key_doc)
+            .collect();
+        if !closed_candidates.is_empty() {
+            active += self
+                .submissions()
+                .await?
+                .count_documents(doc! {
+                    "status": SubmissionStatus::Complete.to_string(),
+                    "$or": closed_candidates,
+                })
+                .await
+                .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        }
+        Ok(active)
     }
 }
 
@@ -2266,23 +2597,43 @@ impl SubmitWorkerStorage for MongoBackend {
             .map_err(|e| LeaseError::Storage(internal_error(format!("read leased manifest: {e}"))))?
             .ok_or_else(|| lease_lost(lease))?;
 
+        let owner_subject = self
+            .submissions()
+            .await
+            .map_err(LeaseError::Storage)?
+            .find_one(submission_filter(&lease.tenant, &lease.submission_id))
+            .await
+            .map_err(|e| {
+                LeaseError::Storage(internal_error(format!("read submission owner: {e}")))
+            })?
+            .and_then(|submission| opt_str(&submission, "owner_subject"));
+
         let output_format = opt_str(&document, "output_format");
         let (completed_output_files, file_resume_lines) =
             split_file_progress(&file_progress_rows(&document));
+        // Sealed at rest (GHSA-g93p-8hm6-4f25); a value that does not open
+        // fails the manifest rather than fetching without it.
+        let secrets = bulk_submit_secrets::open_fetch_secrets(
+            &fetch_secret_scope(&lease.tenant, &lease.submission_id, &lease.manifest_id),
+            document.get_str("file_request_headers").ok(),
+            document.get_str("file_encryption_key").ok(),
+        );
         Ok(ManifestWorkerView {
             manifest_id: lease.manifest_id.clone(),
             manifest_url: opt_str(&document, "manifest_url"),
             fhir_base_url: opt_str(&document, "fhir_base_url"),
             fhir_version: fhir_version_from_output_format(output_format.as_deref()),
             output_format,
-            file_request_headers: opt_json(&document, "file_request_headers").unwrap_or_default(),
+            file_request_headers: secrets.file_request_headers,
             oauth_metadata_urls: opt_json(&document, "oauth_metadata_urls").unwrap_or_default(),
-            file_encryption_key: opt_json(&document, "file_encryption_key"),
+            file_encryption_key: secrets.file_encryption_key,
             import_directives: opt_json(&document, "import_directives").unwrap_or_default(),
             metadata: opt_json(&document, "submission_metadata").unwrap_or_default(),
             last_processed_line: document.get_i64("last_processed_line").unwrap_or(0).max(0) as u64,
             file_resume_lines,
             completed_output_files,
+            owner_subject,
+            fetch_secrets_error: secrets.error,
         })
     }
 
@@ -2385,7 +2736,12 @@ impl SubmitWorkerStorage for MongoBackend {
             .fenced_update_filtered(
                 lease,
                 flagged,
-                doc! { "$set": { format!("{FILE_PROGRESS_FIELD}.$.completed"): true } },
+                doc! {
+                    "$set": {
+                        format!("{FILE_PROGRESS_FIELD}.$.completed"): true,
+                        "attempts": 0_i64,
+                    },
+                },
             )
             .await
         {
@@ -2402,13 +2758,16 @@ impl SubmitWorkerStorage for MongoBackend {
             .fenced_update_filtered(
                 lease,
                 absent,
-                doc! { "$push": {
-                    FILE_PROGRESS_FIELD: {
-                        "file_url": file_url,
-                        "max_line": 0_i64,
-                        "completed": true,
+                doc! {
+                    "$push": {
+                        FILE_PROGRESS_FIELD: {
+                            "file_url": file_url,
+                            "max_line": 0_i64,
+                            "completed": true,
+                        },
                     },
-                }},
+                    "$set": { "attempts": 0_i64 },
+                },
             )
             .await;
         self.settle_purged_manifest_writes(lease, result).await
@@ -2539,6 +2898,9 @@ impl SubmitWorkerStorage for MongoBackend {
                 "status": ManifestStatus::Completed.to_string(),
                 "worker_id": null,
                 "lease_expiry": null,
+                // Nothing fetches for a finished manifest (GHSA-g93p-8hm6-4f25).
+                "file_request_headers": null,
+                "file_encryption_key": null,
             }},
         )
         .await
@@ -2557,6 +2919,8 @@ impl SubmitWorkerStorage for MongoBackend {
                 "error_message": error_message,
                 "worker_id": null,
                 "lease_expiry": null,
+                "file_request_headers": null,
+                "file_encryption_key": null,
             }},
         )
         .await
@@ -2569,10 +2933,13 @@ impl SubmitWorkerStorage for MongoBackend {
         manifest_id: &str,
         params: ManifestFetchParams<'_>,
     ) -> StorageResult<()> {
-        let file_encryption_key = match params.file_encryption_key {
-            Some(v) => Some(json_string(v)?),
-            None => None,
-        };
+        // Never stored in the clear (GHSA-g93p-8hm6-4f25).
+        let sealed = bulk_submit_secrets::seal_fetch_secrets(
+            &fetch_secret_scope(tenant, id, manifest_id),
+            params.file_request_headers,
+            params.file_encryption_key,
+        )
+        .map_err(|e| internal_error(format!("seal manifest fetch credentials: {e}")))?;
         self.manifests()
             .await?
             .update_one(
@@ -2580,9 +2947,9 @@ impl SubmitWorkerStorage for MongoBackend {
                 doc! { "$set": {
                     "fhir_base_url": params.fhir_base_url,
                     "output_format": params.output_format,
-                    "file_request_headers": json_string(params.file_request_headers)?,
+                    "file_request_headers": sealed.file_request_headers,
                     "oauth_metadata_urls": json_string(params.oauth_metadata_urls)?,
-                    "file_encryption_key": file_encryption_key,
+                    "file_encryption_key": sealed.file_encryption_key,
                     "import_directives": json_string(params.import_directives)?,
                     "submission_metadata": json_string(params.metadata)?,
                 }},
@@ -2620,7 +2987,11 @@ impl SubmitWorkerStorage for MongoBackend {
         manifests
             .update_many(
                 filter,
-                doc! { "$set": { "status": ManifestStatus::Replaced.to_string() } },
+                doc! { "$set": {
+                    "status": ManifestStatus::Replaced.to_string(),
+                    "file_request_headers": null,
+                    "file_encryption_key": null,
+                }},
             )
             .await
             .map_err(|e| internal_error(format!("mark manifests replaced: {e}")))?;
@@ -2787,68 +3158,12 @@ impl SubmitWorkerStorage for MongoBackend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
-        let tenant_id = tenant.tenant_id().as_str();
-        let cursor = self
-            .submissions()
-            .await?
-            .find(doc! {
-                "tenant_id": tenant_id,
-                "status": SubmissionStatus::InProgress.to_string(),
-            })
+        self.active_submission_count(Some(tenant.tenant_id().as_str()))
             .await
-            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
-        let subs = collect(cursor).await?;
-        if subs.is_empty() {
-            return Ok(0);
-        }
+    }
 
-        let keys: Vec<Document> = subs
-            .iter()
-            .filter_map(|d| {
-                Some(doc! {
-                    "submitter": opt_str(d, "submitter")?,
-                    "submission_id": opt_str(d, "submission_id")?,
-                })
-            })
-            .collect();
-        let cursor = self
-            .manifests()
-            .await?
-            .find(doc! { "tenant_id": tenant_id, "$or": keys })
-            .await
-            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
-        // (submitter, submission_id) → has a non-terminal manifest. Presence in
-        // the map at all means the submission has manifests.
-        let mut manifests: HashMap<(String, String), bool> = HashMap::new();
-        for m in &collect(cursor).await? {
-            let (Some(submitter), Some(submission_id)) =
-                (opt_str(m, "submitter"), opt_str(m, "submission_id"))
-            else {
-                continue;
-            };
-            let live = matches!(
-                m.get_str("status").unwrap_or_default(),
-                "pending" | "processing"
-            );
-            *manifests.entry((submitter, submission_id)).or_insert(false) |= live;
-        }
-
-        Ok(subs
-            .iter()
-            .filter(|d| {
-                let (Some(submitter), Some(submission_id)) =
-                    (opt_str(d, "submitter"), opt_str(d, "submission_id"))
-                else {
-                    return false;
-                };
-                // No manifests yet → awaiting its first kick-off; otherwise it
-                // counts only while a manifest is still pending/processing.
-                manifests
-                    .get(&(submitter, submission_id))
-                    .copied()
-                    .unwrap_or(true)
-            })
-            .count() as u64)
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        self.active_submission_count(None).await
     }
 
     async fn list_expired_submissions(
@@ -2859,8 +3174,9 @@ impl SubmitWorkerStorage for MongoBackend {
     ) -> StorageResult<Vec<crate::core::bulk_submit_worker::ExpiredSubmission>> {
         let cutoff = now
             - chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(86_400));
-        // In-progress submissions that still have an unfinished manifest are live
-        // work (heartbeats do not touch `updated_at`): never list them. The
+        // Complete or in-progress submissions that still have an unfinished
+        // manifest are live work (heartbeats do not touch `updated_at`): never
+        // list them. `complete` only means no further manifests will come. The
         // active set is read through the `status`-prefixed claim index.
         let active_ids = self
             .manifests()
@@ -2884,11 +3200,11 @@ impl SubmitWorkerStorage for MongoBackend {
             .find(doc! {
                 "updated_at": { "$lt": to_bson_time(cutoff) },
                 "$or": [
+                    { "status": SubmissionStatus::Aborted.to_string() },
                     { "status": { "$in": [
                         SubmissionStatus::Complete.to_string(),
-                        SubmissionStatus::Aborted.to_string(),
-                    ] } },
-                    { "status": SubmissionStatus::InProgress.to_string(),
+                        SubmissionStatus::InProgress.to_string(),
+                    ] },
                       "submission_id": { "$nin": active_ids } },
                 ],
             })
@@ -2936,6 +3252,26 @@ impl SubmitWorkerStorage for MongoBackend {
             .await
             .map_err(|e| internal_error(format!("purge check: {e}")))?
             == 0
+        {
+            return Ok(false);
+        }
+        // A complete submission whose manifest is still being ingested is live
+        // work. Aborted ones have no such manifest: the abort failed them.
+        let mut unfinished = submission_filter(tenant, id);
+        unfinished.insert(
+            "status",
+            doc! { "$in": [
+                ManifestStatus::Pending.to_string(),
+                ManifestStatus::Processing.to_string(),
+            ] },
+        );
+        if self
+            .manifests()
+            .await?
+            .count_documents(unfinished)
+            .await
+            .map_err(|e| internal_error(format!("purge check manifests: {e}")))?
+            > 0
         {
             return Ok(false);
         }
@@ -3199,6 +3535,10 @@ mod tests {
             update.get_document("$push").unwrap(),
             &doc! { "file_progress": { "file_url": url, "max_line": 9_i64 } }
         );
+        assert_eq!(
+            update.get_document("$set").unwrap(),
+            &doc! { "attempts": 0_i64 }
+        );
         assert_eq!(update.get_document("$inc").unwrap(), &tally.counters());
 
         let (filter, update) =
@@ -3210,7 +3550,7 @@ mod tests {
         );
         assert_eq!(
             update.get_document("$set").unwrap(),
-            &doc! { "file_progress.$.max_line": 9_i64 }
+            &doc! { "file_progress.$.max_line": 9_i64, "attempts": 0_i64 }
         );
         assert_eq!(update.get_document("$inc").unwrap(), &tally.counters());
     }

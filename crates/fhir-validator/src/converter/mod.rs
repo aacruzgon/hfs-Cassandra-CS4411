@@ -17,6 +17,7 @@
 //! | `min >= 1` | parent `required` (choice base name for `foo[x]`) |
 //! | `base.max` (else `max`) `*`/`>1` | `array: true` + numeric `min`/`max` |
 //! | multi-type / `foo[x]` | `choices` declarer + one `choiceOf` branch per type |
+//! | `foo[x]` without `type` (types inherited) | value-level keywords on the declarer, no `choices` list |
 //! | `contentReference: "#A.b"` | `elementReference: ["A", "elements", "b"]` |
 //! | `contentReference: "<url>#A.b"` | `elementReference: ["<url>", "elements", "b"]` |
 //! | `slicing.discriminator` | `slicing.slices[].match` (pattern) — see `slicing` |
@@ -24,7 +25,8 @@
 //! | extension slice + type profile | parent `extensions` sugar |
 //! | `binding` | `{valueSet, strength}` carried for all strengths |
 //! | `constraint[]` | `constraints` map (`ele-1`/`ext-1` dropped off non-root elements — they are enforced once via the `Element`/`Extension` type schemas) |
-//! | `fixed[x]` / `pattern[x]` | `fixed` / `pattern` |
+//! | `fixed[x]` / `pattern[x]` | `fixed` / `pattern` (on a multi-type choice, only the branches of the keyword's type stay in `choices`) |
+//! | `minValue[x]` / `maxValue[x]` | `minValue` / `maxValue` (on a multi-type choice, only the branch whose type matches the keyword suffix) |
 //! | `type[].targetProfile` | `refers` |
 //! | primitive `<t>.value` regex extension | schema `regex` |
 //!
@@ -104,7 +106,10 @@ pub(crate) struct Ed {
     pub short: Option<String>,
     #[serde(default)]
     pub constraint: Vec<EdConstraint>,
-    /// Everything else — scanned for `fixed[x]` / `pattern[x]`.
+    #[serde(rename = "sliceIsConstraining")]
+    pub slice_is_constraining: Option<bool>,
+    /// Everything else — scanned for `fixed[x]` / `pattern[x]` /
+    /// `minValue[x]` / `maxValue[x]` / `maxLength`.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, Value>,
 }
@@ -249,9 +254,67 @@ impl EdType {
     }
 }
 
+/// Conversion switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConvertOptions {
+    /// Emit `resolve()` discriminators as `resolve-ref` matchers. The engine
+    /// looks the target up in `contained`, Bundle entries and
+    /// `ValidationOptions::resolution_resources`, so turn this on only where
+    /// the caller supplies the resources a reference can point to.
+    ///
+    /// Off by default: a slice with a `resolve()` discriminator then gets no
+    /// matcher and no `min`, with a warning, instead of failing every
+    /// instance whose target the engine cannot see.
+    pub resolve_matchers: bool,
+    /// Emit required-binding `value`/`pattern` discriminators as `binding`
+    /// matchers. The engine expands the ValueSet through
+    /// `ValidationOptions::slice_terminology` or `slice_binding_version`, so
+    /// turn this on only where the caller sets one of them.
+    ///
+    /// Off by default: such a slice then gets no matcher and no `min`, with a
+    /// warning, instead of failing every instance because nothing can expand
+    /// its ValueSet.
+    pub binding_matchers: bool,
+}
+
+/// Most characters a conversion error detail or a conversion warning may
+/// have. Both can quote text from the StructureDefinition (an element id, a
+/// slice name, a value serde rejected), and callers log them.
+pub const MAX_MESSAGE_CHARS: usize = 512;
+
+/// Cut `message` to [`MAX_MESSAGE_CHARS`] characters, marking the cut.
+fn bounded(mut message: String) -> String {
+    if let Some((cut, _)) = message.char_indices().nth(MAX_MESSAGE_CHARS) {
+        message.truncate(cut);
+        message.push_str("...");
+    }
+    message
+}
+
 /// Convert a StructureDefinition (raw JSON, snapshot or differential) to a
-/// FHIR Schema.
+/// FHIR Schema, with default [`ConvertOptions`].
+///
+/// The detail of a [`ConvertError::Malformed`] and every warning are at most
+/// [`MAX_MESSAGE_CHARS`] characters long (plus a `...` marker when cut),
+/// whatever the StructureDefinition contains.
 pub fn convert(sd: &Value) -> Result<Conversion, ConvertError> {
+    convert_with(sd, &ConvertOptions::default())
+}
+
+/// [`convert`] with explicit [`ConvertOptions`]. Messages are bounded the
+/// same way.
+pub fn convert_with(sd: &Value, options: &ConvertOptions) -> Result<Conversion, ConvertError> {
+    match convert_unbounded(sd, options) {
+        Ok(mut conversion) => {
+            conversion.warnings = conversion.warnings.into_iter().map(bounded).collect();
+            Ok(conversion)
+        }
+        Err(ConvertError::Malformed(detail)) => Err(ConvertError::Malformed(bounded(detail))),
+        Err(other) => Err(other),
+    }
+}
+
+fn convert_unbounded(sd: &Value, options: &ConvertOptions) -> Result<Conversion, ConvertError> {
     if sd.get("resourceType").and_then(Value::as_str) != Some("StructureDefinition") {
         return Err(ConvertError::NotAStructureDefinition);
     }
@@ -330,9 +393,15 @@ pub fn convert(sd: &Value) -> Result<Conversion, ConvertError> {
         tree::apply(&mut root, &segments, ed, &mut warnings);
     }
 
-    let mut schema = tree::finalize(root, &mut warnings)
-        .map(|schema| *schema)
-        .unwrap_or_default();
+    let mut schema = tree::finalize(
+        root,
+        &mut tree::FinalizeCx {
+            warnings: &mut warnings,
+            options: *options,
+        },
+    )
+    .map(|schema| *schema)
+    .unwrap_or_default();
 
     // Extension applicability contexts (#363): element expressions only.
     let contexts: Vec<String> = sd

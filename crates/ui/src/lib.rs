@@ -44,8 +44,10 @@ mod capability;
 mod compartments;
 mod conformance;
 mod editor;
+mod framing;
 mod history;
 mod i18n;
+mod limits;
 mod login;
 mod lookup;
 mod navigation;
@@ -64,6 +66,7 @@ pub(crate) use helios_ui_chrome::json_view;
 mod sql_libraries;
 mod sql_views;
 mod subscriptions;
+mod terminology_access;
 // Public but hidden: the coordinator's counters and view are what #1849's
 // integration tests and evidence harnesses observe.
 mod cross_site;
@@ -73,8 +76,14 @@ mod tenants;
 mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
+pub use cross_site::{CrossSiteRefusal, set_cross_site_refusal_recorder};
+pub use framing::set_frame_ancestors;
+pub use helios_ui_chrome::framing::{FrameAncestors, InvalidFrameAncestor};
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
-pub use tenants::{register_tenant_purge_export_jobs, register_tenant_purge_output};
+pub use tenants::{
+    TenantPurgeHook, register_tenant_purge_export_jobs, register_tenant_purge_hook,
+    register_tenant_purge_output,
+};
 
 #[doc(hidden)]
 pub use conformance::{
@@ -93,6 +102,7 @@ pub use conformance::{
 /// `RequestLocale` comes along because it is the only public way to build an
 /// [`I18n`].
 pub use i18n::{I18n, RequestLocale};
+pub use limits::set_request_timeout;
 
 use askama::Template;
 use axum::{
@@ -321,14 +331,36 @@ pub(crate) struct RequestTenant {
     /// nothing may be read for it from process state: see
     /// [`RequestTenant::live_counts`].
     pub(crate) unverified: bool,
+    /// Whether the FHIR API answers this request's self-calls for `id`
+    /// ([`self_calls_answer_for`]). Only then may a conformance read be
+    /// cached under `id`: see [`RequestTenant::catalog`].
+    pub(crate) catalog_keyed: bool,
 }
 
 impl RequestTenant {
+    /// This tenant as the conformance catalogs read it (#2801): cached under
+    /// its id only when the API answers the request's self-calls for it.
+    pub(crate) fn catalog(&self) -> conformance::CatalogTenant<'_> {
+        conformance::CatalogTenant {
+            id: &self.id,
+            keyed: self.catalog_keyed,
+        }
+    }
+
+    /// Whether the tenant's figures held in process state are withheld from
+    /// this request: its session carries no verified tenant claim, or the
+    /// server runs in the bearer-only posture, where no principal ever
+    /// reaches `/ui` and the caller is anonymous. Nothing the FHIR API would
+    /// refuse such a caller is read for it from the process instead.
+    pub(crate) fn state_withheld(&self) -> bool {
+        self.unverified || (bearer_only_auth() && self.signed_in.is_none())
+    }
+
     /// The tenant's live per-type figures for a type rail, read from process
-    /// state. `None` for a session with no verified tenant, so the rail
-    /// renders without counts instead of with the default tenant's.
+    /// state. `None` when [`Self::state_withheld`], so the rail renders
+    /// without counts instead of with the default tenant's.
     pub(crate) async fn live_counts(&self) -> Option<DashboardSnapshot> {
-        if self.unverified {
+        if self.state_withheld() {
             return None;
         }
         helios_observability::dashboard::snapshot(DashboardWindow::default(), &self.id, &[], false)
@@ -356,27 +388,42 @@ where
                 multi: false,
                 signed_in: None,
                 unverified: false,
+                catalog_keyed: false,
             }))
     }
 }
 
-/// The tenant a signed-in principal is bound to: its token's tenant claim,
-/// else the server default. Without a login installed there is no principal
-/// to bind, and the default applies.
-fn claimed_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> String {
-    match principal {
-        Some(principal) if state.login.is_some() => principal
-            .tenant_id
-            .clone()
-            .unwrap_or_else(|| state.default_tenant.clone()),
-        _ => state.default_tenant.clone(),
+/// The tenant a signed-in principal is bound to, derived from its token's
+/// tenant claim by the rule the FHIR API applies
+/// ([`TenantId::from_claim`](helios_persistence::tenant::TenantId::from_claim)):
+/// the claimed tenant, the server default for an absent or empty claim, and
+/// `None` for a claim that is malformed or names a reserved tenant. Without a
+/// login installed there is no principal to bind, and the default applies.
+fn bound_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> Option<String> {
+    let Some(principal) = principal.filter(|_| state.login.is_some()) else {
+        return Some(state.default_tenant.clone());
+    };
+    match helios_persistence::tenant::TenantId::from_claim(principal.tenant_id()) {
+        Ok(Some(tenant)) => Some(tenant.as_str().to_string()),
+        Ok(None) => Some(state.default_tenant.clone()),
+        Err(_) => None,
     }
+}
+
+/// The tenant id a request renders under before any stored choice applies:
+/// the one its principal is [bound to](bound_tenant). A principal bound to no
+/// tenant renders under the server default's id, and the session gate has
+/// marked the request so that nothing is read for that id from process state
+/// ([`login::refuse_unverified_tenant_reads`], [`RequestTenant::live_counts`]).
+fn claimed_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> String {
+    bound_tenant(state, principal).unwrap_or_else(|| state.default_tenant.clone())
 }
 
 /// Whether this request may act in `choice`. With a login installed the
 /// answer comes from the verified token the session gate stamped: a
 /// `system/*.r` scope spans every registered tenant, as it does for the
 /// `/admin/tenants` roster; anything else is confined to the claimed tenant.
+/// A principal whose claim binds it to no tenant may act in none.
 /// Without a login installed every registered tenant stays selectable, as the
 /// bearer-only posture refuses the selector outright and the open posture has
 /// no principal to confine.
@@ -388,15 +435,40 @@ fn tenant_allowed(
     if state.login.is_none() {
         return true;
     }
-    match principal {
-        Some(principal) => {
+    match (principal, bound_tenant(state, principal)) {
+        (Some(principal), Some(bound)) => {
             principal
                 .scopes
                 .has_system_scope(helios_auth::SmartPermissions::READ)
-                || claimed_tenant(state, Some(principal)) == choice
+                || bound == choice
         }
-        None => false,
+        _ => false,
     }
+}
+
+/// Whether the FHIR API answers a self-call made for this request for
+/// `tenant`, the tenant the request renders under (#2801). The API takes the
+/// tenant from the credential's claim and ignores a differing `X-Tenant-ID`
+/// unless strict validation is on, so the answer is known to be `tenant`'s
+/// only when the credential is.
+///
+/// `own_authorization`: the request sent an `Authorization` header, which
+/// its self-calls forward in place of the session's bearer. The UI has not
+/// verified that token, so its tenant is unknown. `bound`: the tenant the
+/// session's verified token is [bound to](bound_tenant), `None` without one.
+/// With authentication off the API has no claim to prefer and follows the
+/// header the self-call sends.
+fn self_calls_answer_for(
+    login_installed: bool,
+    bearer_only: bool,
+    own_authorization: bool,
+    bound: Option<&str>,
+    tenant: &str,
+) -> bool {
+    if !login_installed {
+        return !(bearer_only && own_authorization);
+    }
+    !own_authorization && bound == Some(tenant)
 }
 
 /// Middleware: stamps [`RequestVersion`] and [`RequestTenant`] from the user's
@@ -428,6 +500,9 @@ async fn resolve_prefs(
         .get::<login::SignedIn>()
         .map(|s| s.0.clone());
     let unverified = request.extensions().get::<login::Unverified>().is_some();
+    let own_authorization = request
+        .headers()
+        .contains_key(axum::http::header::AUTHORIZATION);
     let mut version = state.fhir_version;
     let mut tenant = RequestTenant {
         id: claimed_tenant(&state, principal.as_ref()),
@@ -435,6 +510,7 @@ async fn resolve_prefs(
         multi: false,
         signed_in: signed_in.clone(),
         unverified,
+        catalog_keyed: false,
     };
     // The single settings read every rail page's state (`rail_state::RequestSettings`,
     // stamped below) is built from too — reading it again per page would break
@@ -466,9 +542,21 @@ async fn resolve_prefs(
                 multi: false,
                 signed_in: signed_in.clone(),
                 unverified,
+                catalog_keyed: false,
             };
         }
     }
+    let bound = principal
+        .as_ref()
+        .filter(|_| !unverified)
+        .and_then(|principal| bound_tenant(&state, Some(principal)));
+    tenant.catalog_keyed = self_calls_answer_for(
+        state.login.is_some(),
+        bearer_only_auth(),
+        own_authorization,
+        bound.as_deref(),
+        &tenant.id,
+    );
     // The picker is pointless on a single-tenant install: show it only when
     // the effective tenant already differs from the default, or the registry
     // knows a second tenant. One indexed registry read per page load, the
@@ -888,6 +976,10 @@ struct WindowEntry {
 /// - [`Figures::Approximate`] — [`Self::Approximate`], dated with its
 ///   `read_at`; [`Self::HistoryLoading`] instead when a charted series has
 ///   no storage history yet (#1603).
+///
+/// One line does not follow the snapshot at all: [`Self::Withheld`], for a
+/// request the tenant's figures are not read for
+/// ([`RequestTenant::state_withheld`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DashboardNotice {
     /// Exact figures ([`Figures::Exact`]). Its line carries only the "as of"
@@ -913,6 +1005,11 @@ enum DashboardNotice {
     /// late, the figures simply do not exist here — so no "as of", no retry and
     /// no polling.
     Unsupported,
+    /// The tenant's figures are not read for this request: it carries no
+    /// verified sign-in ([`RequestTenant::state_withheld`]). Rendered like
+    /// [`Self::Unsupported`] — no figure, no chart, no "as of", no retry and
+    /// no polling — under a line of its own.
+    Withheld,
 }
 
 impl DashboardNotice {
@@ -926,6 +1023,7 @@ impl DashboardNotice {
             DashboardNotice::HistoryLoading => Some("chart-approximate-history-note"),
             DashboardNotice::Sample => Some("chart-sample-note"),
             DashboardNotice::Unsupported => Some("chart-counts-unsupported-note"),
+            DashboardNotice::Withheld => Some("chart-withheld-note"),
         }
     }
 
@@ -938,13 +1036,15 @@ impl DashboardNotice {
             DashboardNotice::Approximate | DashboardNotice::HistoryLoading => "approximate",
             DashboardNotice::Sample => "sample",
             DashboardNotice::Unsupported => "unsupported",
+            DashboardNotice::Withheld => "withheld",
         }
     }
 
     /// Whether the line is a warning (`.notice--warn`) rather than a plain
     /// label: something is missing or invented. Approximate and live figures
     /// are real readings, so they are labelled, not flagged; a backend that
-    /// cannot count is a fact about the deployment, not a fault.
+    /// cannot count is a fact about the deployment, not a fault, and so are
+    /// figures withheld from a caller without a verified sign-in.
     fn is_warning(self) -> bool {
         !matches!(
             self,
@@ -952,6 +1052,7 @@ impl DashboardNotice {
                 | DashboardNotice::Approximate
                 | DashboardNotice::HistoryLoading
                 | DashboardNotice::Unsupported
+                | DashboardNotice::Withheld
         )
     }
 
@@ -1114,12 +1215,14 @@ struct IndexPage {
     /// that left resources unindexed (#1125), rendered as a warning line
     /// inside the live region so each refresh keeps it current.
     rebuild: Option<ReindexActivity>,
-    /// Whether the storage backend cannot count at all
-    /// ([`Figures::Unsupported`]): the chart area says so
-    /// instead of waiting or charting, and nothing polls.
+    /// Whether no figure can be shown at all: the storage backend cannot
+    /// count ([`Figures::Unsupported`]), or the figures are withheld from
+    /// this request ([`DashboardNotice::Withheld`]). The chart area says
+    /// which, through [`Self::figures_unknown_key`], instead of waiting or
+    /// charting, and nothing polls.
     chart_unsupported: bool,
-    /// The i18n key naming why a figure renders as "—": still waiting, or not
-    /// available on this backend.
+    /// The i18n key naming why a figure renders as "—": still waiting, not
+    /// available on this backend, or withheld from this request.
     figures_unknown_key: &'static str,
     /// The same view, re-requested. Rendered as a "retry now" link in the
     /// waiting notice so the page is recoverable without JavaScript.
@@ -1739,6 +1842,7 @@ pub fn mount_with_conformance_source_and_runtime(
     write_observer: Option<Arc<dyn helios_persistence::core::WriteObserver>>,
 ) -> Router {
     let nl_enabled = nl.enabled;
+    let framing_headers = framing::FramingHeaders::new(&framing::installed());
     let mut parsed_self_base = reqwest::Url::parse(&self_base_url)
         .expect("UI mount requires a valid HTTP(S) self base URL");
     let trimmed_path = parsed_self_base.path().trim_end_matches('/').to_string();
@@ -2099,12 +2203,30 @@ pub fn mount_with_conformance_source_and_runtime(
             state.clone(),
             login::require_session,
         ))
+        // Around the session gate and every handler: a UI route answers
+        // within the request timeout, as the FHIR routes do.
+        .layer(middleware::from_fn(limits::enforce_request_timeout))
         // Outside the session gate: a form posted by a page on another site
         // is refused before it can ride the browser's session or, with
-        // authentication off, act for anyone who can reach the UI.
+        // authentication off, act for anyone who can reach the UI. So is a
+        // read that another origin's page sends with the session cookie,
+        // unless it is a navigation.
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            cross_site::refuse_cross_site_writes,
+            cross_site::refuse_cross_site_requests,
+        ))
+        // Outermost, so the session gate's redirects and every refusal above
+        // are covered along with the pages and fragments: none of them is
+        // kept by the browser to be shown again once the session has ended.
+        // The embedded assets and the handlers that choose their own policy
+        // keep it.
+        .layer(middleware::from_fn(no_store_pages))
+        // Outermost, so the refusals and redirects of the layers above carry
+        // the framing policy like every page, fragment and asset does.
+        .layer(middleware::from_fn(
+            move |request: axum::extract::Request, next: middleware::Next| {
+                framing::restrict_framing(framing_headers.clone(), request, next)
+            },
         ))
         .with_state(state)
         // Registered after the UI layers so neither arm of `/` picks them up:
@@ -2171,6 +2293,13 @@ fn lowercase_ui_prefix(uri: &axum::http::Uri) -> Option<String> {
 /// the conformance reads fall back to that token; every other self-call goes
 /// out with no credential (#2692). Assets make no self-calls and skip the
 /// session lookup.
+///
+/// The terminology server is the one upstream a page asks with the server's
+/// own credentials, so the request also runs with the kinds its caller may
+/// search there in scope ([`terminology_access::TerminologyAccess`]). The
+/// session gate ([`login::require_session`]) is the layer outside this one,
+/// so its principal and its [`login::Unverified`] marker are already in the
+/// request's extensions here.
 async fn scope_request_authorization(
     State(state): State<WebState>,
     request: axum::extract::Request,
@@ -2182,7 +2311,16 @@ async fn scope_request_authorization(
     let authorization = login::caller_for(&state, request.headers(), "")
         .await
         .authorization;
-    conformance::with_request_authorization(authorization, next.run(request)).await
+    let access = terminology_access::TerminologyAccess::for_request(
+        request.extensions().get::<helios_auth::Principal>(),
+        request.extensions().get::<login::Unverified>().is_some(),
+        state.login.is_none() && !bearer_only_auth(),
+    );
+    conformance::with_request_authorization(
+        authorization,
+        terminology_access::scope(access, next.run(request)),
+    )
+    .await
 }
 
 /// The UI routes refused outright to an anonymous caller in the bearer-only
@@ -2479,6 +2617,26 @@ async fn revalidate_assets(request: axum::extract::Request, next: middleware::Ne
     response
 }
 
+/// Adds `Cache-Control: no-store` to every UI response that does not set its
+/// own, so a page or htmx fragment is never written to the browser's HTTP
+/// cache or kept in its back/forward cache: a Back navigation asks the server
+/// again, which checks the session. Responses that already carry a
+/// `Cache-Control` (the embedded assets' `no-cache`, a download's
+/// `private, no-store`) are left as they are.
+async fn no_store_pages(request: axum::extract::Request, next: middleware::Next) -> Response {
+    let mut response = next.run(request).await;
+    if !response
+        .headers()
+        .contains_key(axum::http::header::CACHE_CONTROL)
+    {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
+}
+
 /// Full landing page. `?types=<A,B,â€¦>` selects which resource types the chart
 /// plots (defaults to the tenant's largest stored types); unknown names are
 /// dropped by the provider, so the set is always real. The legacy `?type=`
@@ -2590,7 +2748,10 @@ async fn index(
     // The full type list is only fetched when offered â€” the common,
     // flag-off case pays nothing extra for it.
     let spec_types = if all_types {
-        state.compartments.resource_type_names(&rt.id, rv.0).await
+        state
+            .compartments
+            .resource_type_names(rt.catalog(), rv.0)
+            .await
     } else {
         Vec::new()
     };
@@ -2959,7 +3120,10 @@ async fn search(
     Query(query): Query<SearchQuery>,
     settings: rail_state::RequestSettings,
 ) -> Response {
-    let resource_types = state.compartments.resource_type_names(&rt.id, rv.0).await;
+    let resource_types = state
+        .compartments
+        .resource_type_names(rt.catalog(), rv.0)
+        .await;
     let explicit_type = query.resource_type.as_deref().filter(|t| !t.is_empty());
     let rail = record_type_selection(
         &state,
@@ -3022,7 +3186,10 @@ async fn resources(
     Query(query): Query<ResourcesQuery>,
     settings: rail_state::RequestSettings,
 ) -> Response {
-    let resource_types = state.compartments.resource_type_names(&rt.id, rv.0).await;
+    let resource_types = state
+        .compartments
+        .resource_type_names(rt.catalog(), rv.0)
+        .await;
     // `url` is the builder's actual query, so it wins over the convenience
     // `type` bookmark. Parse it here too: Create must be safe before the
     // deferred client script hydrates the page. `explicit_type` is `None`
@@ -3232,7 +3399,7 @@ async fn resources_params_catalog(
     rv: RequestVersion,
     Query(raw): Query<ParamsCatalogQuery>,
 ) -> Response {
-    let snapshot = state.sp_catalog.snapshot(&rt.id, rv.0).await;
+    let snapshot = state.sp_catalog.snapshot(rt.catalog(), rv.0).await;
     let resource_type = raw.resource_type.unwrap_or_default();
     let mut params: Vec<ParamOption> = snapshot
         .params
@@ -3394,9 +3561,9 @@ async fn search_parameters(
         .and_then(search_params::version_from_str)
         .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
     if raw.refresh.is_some() {
-        state.sp_catalog.invalidate(&rt.id, fhir_version);
+        state.sp_catalog.invalidate(rt.catalog(), fhir_version);
     }
-    let snapshot = state.sp_catalog.snapshot(&rt.id, fhir_version).await;
+    let snapshot = state.sp_catalog.snapshot(rt.catalog(), fhir_version).await;
     let bases: std::collections::HashSet<&str> = snapshot
         .params
         .iter()
@@ -3456,6 +3623,9 @@ async fn render_json_view(
     const MAX_LINES: usize = 4_000;
     const MAX_ESTIMATED_HTML_BYTES: usize = 2 * 1024 * 1024;
 
+    let Some(_permit) = limits::cpu_permit().await else {
+        return limits::busy();
+    };
     let json_lines = match json_view::try_lines(
         &document,
         json_view::RenderOptions {
@@ -5183,10 +5353,16 @@ async fn resolve_table_reference(
                     let target = sql_libraries::classify_table_artifact("Library", lib);
                     (target, Some(lib.clone()))
                 }
-                None => match resolve_terminology_reference(state, reference).await {
-                    Some((target, artifact)) => (target, Some(artifact)),
-                    None => (TableTarget::NotFound, None),
-                },
+                None => {
+                    let access = terminology_access::current();
+                    match resolve_terminology_reference(state, reference, access).await {
+                        Some((target, artifact)) => (target, Some(artifact)),
+                        None if state.terminology.is_some() && !access.is_complete() => {
+                            (TableTarget::Withheld, None)
+                        }
+                        None => (TableTarget::NotFound, None),
+                    }
+                }
             }
         }
     }
@@ -5201,11 +5377,20 @@ async fn resolve_table_reference(
 /// configured, it knows neither, or it cannot be reached within the same
 /// 2500ms budget the editor's own `$expand` picker uses — the row then shows
 /// as not found, which is what `$sql-run` would report too.
+///
+/// The lookup goes out with the server's own credentials, so `access` decides
+/// which of the two requests is made at all: neither for a session that may
+/// search neither kind, and never the one for a kind it may not search. Such
+/// a kind also answers `None`.
 async fn resolve_terminology_reference(
     state: &WebState,
     reference: &str,
+    access: terminology_access::TerminologyAccess,
 ) -> Option<(sql_libraries::TableTarget, serde_json::Value)> {
     use helios_sof::sqlquery::TerminologyKind;
+    if access.is_empty() {
+        return None;
+    }
     let base = state.terminology.as_deref()?.trim_end_matches('/');
     let client = editor::terminology_client();
     let timeout = std::time::Duration::from_millis(2500);
@@ -5217,14 +5402,15 @@ async fn resolve_terminology_reference(
             {"name": "count", "valueInteger": 0}
         ]
     });
-    if let Ok(response) = client
-        .post(format!("{base}/ValueSet/$expand"))
-        .header("Content-Type", "application/fhir+json")
-        .header("Accept", "application/fhir+json")
-        .json(&expand)
-        .timeout(timeout)
-        .send()
-        .await
+    if access.value_set
+        && let Ok(response) = client
+            .post(format!("{base}/ValueSet/$expand"))
+            .header("Content-Type", "application/fhir+json")
+            .header("Accept", "application/fhir+json")
+            .json(&expand)
+            .timeout(timeout)
+            .send()
+            .await
         && response.status().is_success()
         && let Ok(value_set) = response.json::<serde_json::Value>().await
         && value_set.get("resourceType").and_then(|t| t.as_str()) == Some("ValueSet")
@@ -5237,6 +5423,9 @@ async fn resolve_terminology_reference(
         return Some((target, value_set));
     }
 
+    if !access.concept_map {
+        return None;
+    }
     let (canonical, version) = sql_libraries::split_canonical_version(reference);
     let mut query = vec![("url", canonical)];
     if let Some(version) = version {
@@ -5543,6 +5732,18 @@ fn table_row_view(i18n: &I18n, row: sql_libraries::TableRow, origin: &str) -> Ta
                 "lib-tables-target-unresolved-detail",
                 "max",
                 MAX_RESOLVED_DEPENDENCIES as i64,
+            )),
+            label: row.label,
+        },
+        sql_libraries::TableTarget::Withheld => TableRowView {
+            chip: i18n.t("lib-tables-target-unresolved"),
+            chip_class: "failed",
+            link_href: None,
+            link_label: None,
+            detail: Some(i18n.t_arg(
+                "lib-tables-target-withheld-detail",
+                "resource",
+                row.resource,
             )),
             label: row.label,
         },
@@ -8833,9 +9034,10 @@ async fn compartments_page(
         .and_then(search_params::version_from_str)
         .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
     if raw.refresh.is_some() {
-        state.compartments.invalidate(&rt.id, fhir_version);
+        state.compartments.invalidate(rt.catalog(), fhir_version);
     }
-    let defs = state.compartments.definitions(&rt.id, fhir_version).await;
+    let listing = state.compartments.listing(rt.catalog(), fhir_version).await;
+    let defs = listing.defs;
     let codes: Vec<String> = defs.iter().map(|d| d.code.clone()).collect();
 
     let explicit_def = raw.def.as_deref().filter(|d| !d.is_empty());
@@ -8883,8 +9085,8 @@ async fn compartments_page(
             status: current_status(&state, rv.0, &rt),
             i18n: I18n::new(locale),
             active_page: "compartments",
-            unsupported: state.compartments.listing_unsupported(&rt.id, fhir_version),
-            empty: state.compartments.listing_empty(&rt.id, fhir_version),
+            unsupported: listing.unsupported,
+            empty: listing.empty,
         }),
     }
 }
@@ -8980,29 +9182,37 @@ async fn history_diff(locale: RequestLocale, axum::Form(form): axum::Form<DiffFo
         });
     };
 
-    // Diffing two posted documents is CPU work sized by the caller; keep it
-    // off the runtime's worker threads.
-    let diff = tokio::task::spawn_blocking(move || history::diff(&from, &to, show_metadata)).await;
-    let Ok(diff) = diff else {
-        return render(HistoryDiffFragment {
+    // Diffing two posted documents and rendering the rows are both CPU work
+    // sized by the caller; keep them off the runtime's worker threads.
+    let (from_label, to_label) = (form.from_label, form.to_label);
+    let Some(permit) = limits::cpu_permit().await else {
+        return limits::busy();
+    };
+    let rendered = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        render(HistoryDiffFragment {
+            i18n,
+            diff: history::diff(&from, &to, show_metadata),
+            from_label,
+            to_label,
+            show_metadata,
+            deleted,
+            parse_error: false,
+        })
+    })
+    .await;
+    match rendered {
+        Ok(response) => response,
+        Err(_) => render(HistoryDiffFragment {
             i18n,
             diff: history::diff(&serde_json::Value::Null, &serde_json::Value::Null, true),
-            from_label: form.from_label,
-            to_label: form.to_label,
+            from_label: String::new(),
+            to_label: String::new(),
             show_metadata,
             deleted,
             parse_error: true,
-        });
-    };
-    render(HistoryDiffFragment {
-        i18n,
-        diff,
-        from_label: form.from_label,
-        to_label: form.to_label,
-        show_metadata,
-        deleted,
-        parse_error: false,
-    })
+        }),
+    }
 }
 
 /// How many times the pending dashboard re-requests itself before it stops and
@@ -9182,6 +9392,11 @@ fn dash_state(
 ///   renders the placeholder snapshot, labelled as invented (#555).
 ///
 /// Only the last of those may show numbers nobody measured, and it says so.
+///
+/// A request the tenant's figures are withheld from
+/// ([`RequestTenant::state_withheld`]) gets none of the three: the snapshot
+/// is not read, and the page renders as one that measured nothing, under
+/// [`DashboardNotice::Withheld`].
 #[allow(clippy::too_many_arguments)]
 async fn build_index_page(
     state: &WebState,
@@ -9198,11 +9413,21 @@ async fn build_index_page(
 ) -> IndexPage {
     let status = current_status(state, fhir_version, tenant);
     let i18n = I18n::new(locale);
-    let live =
-        helios_observability::dashboard::snapshot_state(window, &tenant.id, &types, all_types)
-            .await;
+    let withheld = tenant.state_withheld();
+    let live = if withheld {
+        SnapshotState::Ready(DashboardSnapshot {
+            window,
+            figures: Figures::Unsupported,
+            ..Default::default()
+        })
+    } else {
+        helios_observability::dashboard::snapshot_state(window, &tenant.id, &types, all_types).await
+    };
 
-    let notice = dashboard_notice(&live, Utc::now());
+    let mut notice = dashboard_notice(&live, Utc::now());
+    if withheld {
+        notice.kind = DashboardNotice::Withheld;
+    }
     let ready = matches!(live, SnapshotState::Ready(_));
     let unsupported = matches!(&live, SnapshotState::Ready(s) if s.figures == Figures::Unsupported);
     // No figure is known yet: the cache's own cold state, or a provider still
@@ -9250,6 +9475,9 @@ async fn build_index_page(
             focus.as_deref(),
             &i18n.lang(),
         );
+    }
+    if withheld {
+        dash.picker.clear();
     }
     if chart_waiting || unsupported {
         // No figure is known yet at all — or none can ever be measured here.
@@ -9317,7 +9545,9 @@ async fn build_index_page(
         rebuild: snapshot.reindex_active.clone(),
         chart_waiting,
         chart_unsupported: unsupported,
-        figures_unknown_key: if unsupported {
+        figures_unknown_key: if withheld {
+            "chart-withheld"
+        } else if unsupported {
             "chart-counts-unsupported"
         } else {
             "chart-pending-empty"
@@ -10159,6 +10389,39 @@ mod tests {
 
     fn i18n(tag: &str) -> I18n {
         I18n::from_tag(tag).expect("supported locale")
+    }
+
+    /// #2801: a conformance read is cached under the selected tenant only
+    /// when the API answers the request's self-calls for that tenant.
+    #[test]
+    fn self_calls_answer_for_the_tenant_only_when_the_credential_is_known_to() {
+        // Signed in: the session's verified token decides.
+        assert!(self_calls_answer_for(
+            true,
+            false,
+            false,
+            Some("acme"),
+            "acme"
+        ));
+        assert!(
+            !self_calls_answer_for(true, false, false, Some("acme"), "beta"),
+            "a system scope selects beta, the API still answers for the claim"
+        );
+        assert!(
+            !self_calls_answer_for(true, false, false, None, "default"),
+            "no verified token, no known tenant"
+        );
+        assert!(
+            !self_calls_answer_for(true, false, true, Some("acme"), "acme"),
+            "a forwarded Authorization header replaces the session's bearer"
+        );
+
+        // No login installed. Authentication off: the header decides.
+        assert!(self_calls_answer_for(false, false, false, None, "beta"));
+        assert!(self_calls_answer_for(false, false, true, None, "beta"));
+        // Bearer-only: a forwarded token's tenant is unknown.
+        assert!(self_calls_answer_for(false, true, false, None, "default"));
+        assert!(!self_calls_answer_for(false, true, true, None, "default"));
     }
 
     #[test]
@@ -11355,9 +11618,7 @@ mod tests {
             page.refresh_secs = refresh.secs(moving);
             let html = page.render().expect("index renders");
             assert!(
-                html.contains(&format!(
-                    r#"hx-trigger="every {secs}s [hfsDashCanRefresh()]""#
-                )),
+                html.contains(&format!(r#"hx-trigger="every {secs}s""#)),
                 "moving={moving}"
             );
             assert!(

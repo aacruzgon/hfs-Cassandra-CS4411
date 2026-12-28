@@ -48,11 +48,20 @@ pub(super) trait CrudTransaction: Transaction {
         kind: ResourceKind,
         id: &str,
     ) -> Result<Option<Value>, HtsError>;
+    /// The `authority_rank` of the normalized row with this public id.
+    async fn authority_rank(
+        &mut self,
+        kind: ResourceKind,
+        id: &str,
+    ) -> Result<Option<i32>, HtsError>;
+    /// Write the normalized rows of `content`. A code system whose closure
+    /// would take more than `max_closure_rows` rows is refused.
     async fn normalize(
         &mut self,
         kind: ResourceKind,
         content: Value,
         replace: bool,
+        max_closure_rows: usize,
     ) -> Result<(), HtsError>;
     async fn remove_normalized(&mut self, kind: ResourceKind, id: &str) -> Result<(), HtsError>;
 }
@@ -163,11 +172,27 @@ impl CrudTransaction for SqliteTransaction {
         .map_err(storage_error)?
     }
 
+    async fn authority_rank(
+        &mut self,
+        kind: ResourceKind,
+        id: &str,
+    ) -> Result<Option<i32>, HtsError> {
+        let id = id.to_owned();
+        self.run_on_connection(move |conn| {
+            Ok(crate::backends::sqlite::resource_identity::authority_rank(
+                conn, kind, &id,
+            ))
+        })
+        .await
+        .map_err(storage_error)?
+    }
+
     async fn normalize(
         &mut self,
         kind: ResourceKind,
         content: Value,
         replace: bool,
+        max_closure_rows: usize,
     ) -> Result<(), HtsError> {
         self.run_on_connection(move |conn| {
             let id = if replace {
@@ -180,6 +205,7 @@ impl CrudTransaction for SqliteTransaction {
                 kind.resource_type(),
                 &content,
                 id,
+                max_closure_rows,
             ))
         })
         .await
@@ -252,11 +278,21 @@ impl CrudTransaction for PostgresTransaction {
         crate::backends::postgres::resource_identity::read(client, kind, id).await
     }
 
+    async fn authority_rank(
+        &mut self,
+        kind: ResourceKind,
+        id: &str,
+    ) -> Result<Option<i32>, HtsError> {
+        let client = self.transaction_client().await.map_err(storage_error)?;
+        crate::backends::postgres::resource_identity::authority_rank(client, kind, id).await
+    }
+
     async fn normalize(
         &mut self,
         kind: ResourceKind,
         content: Value,
         replace: bool,
+        max_closure_rows: usize,
     ) -> Result<(), HtsError> {
         let client = self.transaction_client().await.map_err(storage_error)?;
         let id = if replace {
@@ -269,6 +305,7 @@ impl CrudTransaction for PostgresTransaction {
             kind.resource_type(),
             &content,
             id,
+            max_closure_rows,
         )
         .await
     }

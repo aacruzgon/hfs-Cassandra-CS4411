@@ -2097,6 +2097,14 @@ fn patient_past_the_render_budget() -> Value {
     })
 }
 
+/// Few nodes, under a key long enough that the paths of the rows add up past
+/// the path budget: every row would carry the key in its path and its label.
+fn patient_past_the_path_budget() -> Value {
+    let mut patient = serde_json::json!({ "resourceType": "Patient" });
+    patient["k".repeat(64 * 1024)] = serde_json::json!(vec![0; 200]);
+    patient
+}
+
 /// What every response for a document past the budget has in common: the
 /// notice instead of rows, and a body of bounded size. Unbounded, either
 /// document above renders tens of megabytes.
@@ -2111,6 +2119,18 @@ fn assert_too_large_for_the_form(body: &str, sent: usize) {
     );
 }
 
+#[tokio::test]
+async fn editor_render_replaces_the_rows_of_a_document_past_its_path_budget() {
+    let doc = patient_past_the_path_budget().to_string();
+    for pane in ["", "form"] {
+        let (status, body) = post_form("/ui/editor/render", &[("doc", &doc), ("pane", pane)]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_too_large_for_the_form(&body, doc.len());
+        assert!(body.contains("id=\"editor-form\""));
+        assert!(body.contains("id=\"editor-doc\""));
+    }
+}
+
 /// The guided form does not render a document without bound: one with more
 /// nodes than it builds rows for, and one whose add pickers exceed the render
 /// budget, get a notice in place of the rows. The rest of the response is as
@@ -2118,9 +2138,10 @@ fn assert_too_large_for_the_form(body: &str, sent: usize) {
 /// resource still gets its rows.
 #[tokio::test]
 async fn editor_render_replaces_the_rows_of_a_document_past_its_budget() {
-    for doc in [
-        patient_past_the_node_budget(),
-        patient_past_the_render_budget(),
+    // Each empty contact is an error (#3973); the names are all valid.
+    for (doc, errors) in [
+        (patient_past_the_node_budget(), 0),
+        (patient_past_the_render_budget(), 4_000),
     ] {
         let doc = doc.to_string();
         for pane in ["", "form"] {
@@ -2130,7 +2151,7 @@ async fn editor_render_replaces_the_rows_of_a_document_past_its_budget() {
             assert_too_large_for_the_form(&body, doc.len());
             // What the editor scripts need to mount, mirror and save.
             assert!(body.contains("id=\"editor-form\""));
-            assert!(body.contains("data-error-count=\"0\""));
+            assert!(body.contains(&format!("data-error-count=\"{errors}\"")));
             assert!(body.contains("id=\"editor-doc\""));
             assert!(body.contains("id=\"editor-pretty\""));
             assert_eq!(body.contains("id=\"editor-source\""), pane.is_empty());
@@ -2149,6 +2170,8 @@ async fn editor_render_replaces_the_rows_of_a_document_past_its_budget() {
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains("data-editor-too-large"));
         assert!(body.contains(" data-path=\""));
+        // An item added but not filled in yet holds Save back (#3973).
+        assert!(body.contains("data-error-count=\"1\""));
     }
 }
 
@@ -3303,6 +3326,74 @@ async fn unparseable_versions_report_an_error_not_an_empty_diff() {
     assert!(html.contains("history__banner--error"));
 }
 
+#[tokio::test]
+async fn a_diff_past_its_budgets_is_truncated_with_a_notice() {
+    let array = |start: usize| {
+        let items: Vec<String> = (start..start + 20_000).map(|n| n.to_string()).collect();
+        format!("%5B{}%5D", items.join("%2C"))
+    };
+    let html = diff(&format!(
+        "from={}&to={}&show_metadata=true",
+        array(0),
+        array(1_000_000)
+    ))
+    .await;
+
+    assert_eq!(
+        html.matches(r#"class="diff-line diff-line--"#).count(),
+        4_000
+    );
+    assert_eq!(
+        html.matches(r#"class="diff-change diff-change--"#).count(),
+        1_000
+    );
+    assert_eq!(html.matches("diff__truncated").count(), 2);
+    assert!(html.contains("Only the first 4,000 lines are shown"));
+    assert!(html.contains("Only the first 1,000 field changes are shown"));
+    assert!(
+        html.len() < 4 * 1024 * 1024,
+        "the fragment stays bounded, got {} bytes",
+        html.len()
+    );
+}
+
+#[tokio::test]
+async fn a_diff_within_its_budgets_carries_no_truncation_notice() {
+    let html = diff("from=%5B1%2C2%2C3%5D&to=%5B4%2C5%2C6%5D&show_metadata=true").await;
+    assert!(html.contains("diff-table"));
+    assert!(!html.contains("diff__truncated"));
+}
+
+/// A thousand changes under one long key: every row's path names the key, so
+/// the fragment is only bounded if a row cuts what it prints.
+#[tokio::test]
+async fn a_diff_under_a_long_key_does_not_repeat_the_key_in_every_row() {
+    let key = "k".repeat(100_000);
+    let document = |value: u8| {
+        let fields: Vec<String> = (0..1_000)
+            .map(|n| format!("%22a{n}%22%3A{value}"))
+            .collect();
+        format!("%7B%22{key}%22%3A%7B{}%7D%7D", fields.join("%2C"))
+    };
+    let html = diff(&format!(
+        "from={}&to={}&show_metadata=true",
+        document(0),
+        document(1)
+    ))
+    .await;
+
+    assert_eq!(
+        html.matches(r#"class="diff-change diff-change--"#).count(),
+        1_000
+    );
+    assert!(html.contains("/a999</code>"));
+    assert!(
+        html.len() < 2 * 1024 * 1024,
+        "the fragment stays bounded, got {} bytes",
+        html.len()
+    );
+}
+
 /* Resources workspace (#282): the nav submenu + the page that ties the type
  * filter, search, and edit modal together. */
 
@@ -3729,6 +3820,102 @@ async fn expand_tolerates_an_expansion_without_contains() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
     assert_eq!(body["codes"].as_array().unwrap().len(), 0);
+}
+
+/// A loopback terminology server whose `GET /ValueSet/$expand` always answers
+/// one code. Returns its base URL and the count of requests it answered.
+async fn counting_terminology() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counted = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/ValueSet/$expand",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&counted);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    [("content-type", "application/fhir+json")],
+                    r#"{"resourceType":"ValueSet","expansion":{"contains":[
+                        {"system":"http://loinc.org","code":"8302-2","display":"Body height"}
+                    ]}}"#,
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), hits)
+}
+
+/// `GET /ui/editor/expand` for a caller whose principal carries `scopes`
+/// (`None`: no principal at all, as with authentication off). Returns the
+/// status, the body, and how many requests the terminology server received.
+async fn expand_as(scopes: Option<&str>) -> (StatusCode, String, usize) {
+    let (base, hits) = counting_terminology().await;
+    let mut app = app_with_terminology(Some(base));
+    if let Some(scopes) = scopes {
+        app = app.layer(axum::Extension(helios_auth::Principal {
+            subject: "clinician".to_string(),
+            issuer: "https://idp.example.com".to_string(),
+            scopes: helios_auth::ScopeSet::parse(scopes),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            ..Default::default()
+        }));
+    }
+    let response = app
+        .oneshot(
+            Request::get("/ui/editor/expand?url=http%3A%2F%2Floinc.org%2Fvs&filter=he")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = body_text(response).await;
+    (status, body, hits.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// The proxy asks the terminology server with the server's own credentials,
+/// so a caller who may not search `ValueSet` gets the "no terminology server"
+/// answer and causes no request (#3773).
+#[tokio::test]
+async fn expand_for_a_caller_who_may_not_search_value_sets_returns_no_content_and_asks_nothing() {
+    for scopes in [
+        "",
+        "openid",
+        "user/Patient.cruds user/Observation.cruds",
+        "user/ConceptMap.rs",
+        "patient/*.rs",
+        "user/ValueSet.c",
+        "user/ValueSet.r",
+    ] {
+        let (status, body, hits) = expand_as(Some(scopes)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{scopes}");
+        assert!(body.is_empty(), "{scopes}: {body}");
+        assert_eq!(hits, 0, "{scopes}: the terminology server was asked");
+    }
+}
+
+#[tokio::test]
+async fn expand_for_a_caller_who_may_search_value_sets_proxies_the_expansion() {
+    for scopes in ["user/ValueSet.rs", "user/*.rs", "system/*.rs"] {
+        let (status, body, hits) = expand_as(Some(scopes)).await;
+        assert_eq!(status, StatusCode::OK, "{scopes}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["codes"][0]["code"], "8302-2", "{scopes}");
+        assert_eq!(hits, 1, "{scopes}");
+    }
+}
+
+/// With authentication off there is no caller to judge: the proxy answers.
+#[tokio::test]
+async fn expand_with_authentication_off_proxies_the_expansion() {
+    let (status, body, hits) = expand_as(None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["codes"][0]["code"], "8302-2");
+    assert_eq!(hits, 1);
 }
 
 /// An add that names a slice routes through `add_slice_element`. Core schemas
@@ -6632,6 +6819,25 @@ async fn complete(body: Value) -> (StatusCode, Value) {
     (status, body)
 }
 
+#[tokio::test]
+async fn complete_refuses_a_pointer_past_its_length_limit() {
+    let pointer = "/select/0".repeat(20_000);
+    for body in [
+        serde_json::json!({ "kind": "key", "pointer": pointer }),
+        serde_json::json!({
+            "kind": "fhirpath",
+            "pointer": pointer,
+            "document": { "resourceType": "ViewDefinition", "resource": "Patient" },
+            "expression": "",
+            "cursor": 0
+        }),
+    ] {
+        let (status, body) = complete(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "pointer exceeds 4 KiB");
+    }
+}
+
 fn item_labels<'a>(body: &'a Value, kind: &str) -> Vec<&'a str> {
     body["items"]
         .as_array()
@@ -9287,6 +9493,122 @@ async fn shared_builder_asset_is_served_and_the_legacy_asset_is_absent() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// The argument text of every `fetch(` call in a script. Calls named in a
+/// comment are skipped.
+fn fetch_calls(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut calls = Vec::new();
+    let mut from = 0;
+    while let Some(found) = source[from..].find("fetch(") {
+        let start = from + found;
+        let open = start + "fetch(".len();
+        from = open;
+        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+        let before = source[line_start..start].trim_start();
+        if before.starts_with("//")
+            || before.starts_with("/*")
+            || before.starts_with('*')
+            || before.contains(" //")
+        {
+            continue;
+        }
+        if start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b'_' | b'$' | b':'))
+        {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        let mut end = open;
+        while end < bytes.len() && depth > 0 {
+            let byte = bytes[end];
+            match quote {
+                Some(q) => {
+                    if byte == b'\\' {
+                        end += 1;
+                    } else if byte == q {
+                        quote = None;
+                    }
+                }
+                None => match byte {
+                    b'"' | b'\'' | b'`' => quote = Some(byte),
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    _ => {}
+                },
+            }
+            end += 1;
+        }
+        assert_eq!(depth, 0, "unbalanced fetch call: {}", &source[start..]);
+        calls.push(&source[open..end - 1]);
+    }
+    calls
+}
+
+/// A `fetch` call with no `method`, or with `method: "GET"`.
+fn is_read(call: &str) -> bool {
+    match call.split_once("method:") {
+        None => true,
+        Some((_, rest)) => rest.trim_start().starts_with(r#""GET""#),
+    }
+}
+
+// #3765: a response a script reads is stored under its URL alone, so the
+// browser can answer Back with rows read for another tenant or session.
+// Every read a script makes therefore skips the HTTP cache.
+#[test]
+fn script_reads_skip_the_http_cache() {
+    let sample = r#"a(); fetch("/x(", { headers: h() }).then(b); // fetch("/c")
+        // Never fetch("")
+        return fetch(u, { method: "POST", body: f(1) });
+        fetch(u + "?_elements=id", { method: "GET", cache: "no-store" });"#;
+    let calls = fetch_calls(sample);
+    assert_eq!(
+        calls,
+        [
+            r#""/x(", { headers: h() }"#,
+            r#"u, { method: "POST", body: f(1) }"#,
+            r#"u + "?_elements=id", { method: "GET", cache: "no-store" }"#,
+        ]
+    );
+    assert!(is_read(calls[0]));
+    assert!(!is_read(calls[1]));
+    assert!(is_read(calls[2]));
+
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let mut reads = 0;
+    let mut cached = Vec::new();
+    for entry in std::fs::read_dir(&assets).expect("assets directory") {
+        let path = entry.expect("assets entry").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !name.ends_with(".js") || name.ends_with(".min.js") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        for call in fetch_calls(&source) {
+            if !is_read(call) {
+                continue;
+            }
+            reads += 1;
+            if !call.contains(r#"cache: "no-store""#) {
+                cached.push(format!("{name}: fetch({call})"));
+            }
+        }
+    }
+    assert!(reads > 0, "no read found under {}", assets.display());
+    assert!(
+        cached.is_empty(),
+        "reads without `cache: \"no-store\"`:\n{}",
+        cached.join("\n")
+    );
 }
 
 // #1723: navigation metadata follows native posts and fragment replacements,

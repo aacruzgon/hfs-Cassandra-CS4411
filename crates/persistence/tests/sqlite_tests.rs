@@ -78,6 +78,17 @@ async fn sqlite_sof_terminology_store_suite() {
     sof_terminology_suite::run_all(&backend, "sof-term", None).await;
 }
 
+#[path = "common/subscription_authority_suite.rs"]
+mod subscription_authority_suite;
+
+/// #3021: the Subscription writer-authority store contract every primary
+/// backend shares.
+#[tokio::test]
+async fn sqlite_subscription_authority_store_suite() {
+    let backend = create_backend();
+    subscription_authority_suite::run_all(&backend, "sub-auth").await;
+}
+
 /// The backend-agnostic conditional-criteria suite (#1312). `#[path]` resolves
 /// relative to this file, the same arrangement the other backends' binaries
 /// use for their shared suites.
@@ -3574,6 +3585,131 @@ async fn test_reindex_leaves_offloaded_sqlite_index_untouched_when_wired_as_writ
     }
 }
 
+/// A search-offloaded write skips the local index and says so in
+/// `search_index_dirty`. That record stays one row per tenant and resource
+/// type however many resources are written, stays while the index is not
+/// maintained locally, and is cleared by a clean tenant-wide reindex once it
+/// is.
+#[tokio::test]
+async fn test_offloaded_writes_keep_one_ledger_row_per_type_until_a_clean_local_reindex() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fhir.db");
+    let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("data"))
+        .unwrap_or_else(|| PathBuf::from("data"));
+    let tenant = create_tenant("test-tenant");
+    let ledger = || -> Vec<(String, i64)> {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT resource_type, COUNT(*) FROM search_index_dirty \
+                 WHERE tenant_id = 'test-tenant' GROUP BY 1 ORDER BY 1",
+            )
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let one_row_per_type = vec![("Observation".to_string(), 1), ("Patient".to_string(), 1)];
+    let observation = |i: usize, status: &str| {
+        json!({
+            "resourceType": "Observation",
+            "id": format!("o{i}"),
+            "status": status,
+            "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4"}]}
+        })
+    };
+
+    {
+        let offloaded = SqliteBackend::with_config(
+            &path,
+            SqliteBackendConfig {
+                data_dir: Some(data_dir.clone()),
+                search_offloaded: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        offloaded.init_schema().unwrap();
+        let offloaded = Arc::new(offloaded);
+        for i in 0..40 {
+            offloaded
+                .create(
+                    &tenant,
+                    "Observation",
+                    observation(i, "preliminary"),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        for i in 0..5 {
+            offloaded
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": format!("p{i}")}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        for i in 0..10 {
+            offloaded
+                .create_or_update(
+                    &tenant,
+                    "Observation",
+                    &format!("o{i}"),
+                    observation(i, "final"),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        offloaded.delete(&tenant, "Patient", "p0").await.unwrap();
+        assert_eq!(
+            ledger(),
+            one_row_per_type,
+            "56 offloaded writes must leave one row per resource type"
+        );
+        assert_eq!(count_index_rows(&path, "search_index"), 0);
+
+        // A reindex while search is offloaded rebuilds the secondary only, so
+        // the local index is as incomplete as before and the record stays.
+        let secondary = Arc::new(SpyReindexTarget::default());
+        let op = ReindexOperation::with_parts(
+            offloaded.clone(),
+            vec![offloaded.clone(), secondary.clone()],
+            offloaded.tenant_registries().clone(),
+        );
+        run_reindex_to_completion(&op, &tenant, ReindexRequest::all()).await;
+        assert_eq!(secondary.written.lock().unwrap().len(), 44);
+        assert_eq!(ledger(), one_row_per_type);
+    }
+
+    // The same database with search served locally again: the index is still
+    // incomplete, and a clean tenant-wide reindex both rebuilds it and clears
+    // the record.
+    let local = SqliteBackend::with_config(
+        &path,
+        SqliteBackendConfig {
+            data_dir: Some(data_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    local.init_schema().unwrap();
+    let local = Arc::new(local);
+    assert_eq!(ledger(), one_row_per_type);
+    let op = ReindexOperation::new(local.clone(), local.tenant_registries().clone());
+    run_reindex_to_completion(&op, &tenant, ReindexRequest::all()).await;
+    assert_eq!(ledger(), Vec::<(String, i64)>::new());
+    assert!(count_index_rows(&path, "search_index") > 0);
+}
+
 /// The id-scoped lookup a retry of failed resources uses (#1125): only live
 /// resources of the requested type come back, duplicates and unknown ids are
 /// harmless, and a list longer than one `IN (...)` batch is fully covered.
@@ -5879,6 +6015,19 @@ async fn test_bulk_submit_marked_manifest_is_listed_until_cleared() {
         &create_backend(),
         &create_tenant("submit-index-pending"),
         false,
+    )
+    .await;
+}
+
+/// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
+#[tokio::test]
+async fn test_bulk_submit_finished_rebuild_clears_the_marker() {
+    let backend = Arc::new(create_backend());
+    let registries = backend.tenant_registries().clone();
+    index_pending_contract::finished_rebuild_clears_the_marker(
+        backend,
+        registries,
+        &create_tenant("submit-index-pending-ledger"),
     )
     .await;
 }

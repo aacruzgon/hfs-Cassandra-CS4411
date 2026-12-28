@@ -216,6 +216,10 @@ pub(crate) fn default_fhir_version() -> helios_fhir::FhirVersion {
     helios_fhir::FhirVersion::default_enabled()
 }
 
+// The address rule for requests to caller-chosen destinations, for crates that
+// reach it through this one.
+pub use helios_observability::egress;
+
 // Re-export commonly used types at crate root
 pub use error::{StorageError, StorageResult};
 pub use tenant::{TenantContext, TenantId, TenantPermissions};
@@ -223,8 +227,8 @@ pub use types::{Pagination, SearchQuery, StoredResource};
 
 // Re-export core traits
 pub use core::{
-    Backend, BackendKind, CapabilityProvider, ResourceStorage, SearchProvider, Transaction,
-    TransactionProvider, VersionedStorage,
+    Backend, BackendKind, ResourceStorage, SearchProvider, Transaction, TransactionProvider,
+    VersionedStorage,
 };
 
 // NOTE: `IsolationLevel` is deliberately NOT re-exported here. This path used to

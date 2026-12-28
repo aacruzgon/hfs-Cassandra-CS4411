@@ -31,7 +31,8 @@ HFS_SERVER_PORT=3000 HFS_LOG_LEVEL=debug cargo run --bin hfs
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_SERVER_PORT` | `8080` | Server port |
-| `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind. With authentication off (`HFS_AUTH_ENABLED`), any other address than loopback is logged as a warning at startup: any peer that can reach the listener can read and write every tenant's resources |
+| `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 | `HFS_LOG_LEVEL` | `info` | Log level: error, warn, info, debug, trace |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public HTTP(S) base for Location headers and Bundle links |
 | `HFS_DATA_DIR` | `./data` | FHIR data directory, including search parameters |
@@ -52,10 +53,15 @@ a startup warning.
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_MAX_BODY_SIZE` | `134217728` | Max request body size in bytes (128 MiB), applied after decompression; sized for the largest per-patient Synthea Bundle (#1662); such a bundle takes minutes, so raise `HFS_REQUEST_TIMEOUT` too |
-| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout in seconds |
+| `HFS_LARGE_BUNDLE_CONCURRENCY` | `2` on SQLite, off elsewhere | Most Bundle requests with bodies of 8 MiB or more parsed and executed at once; further ones queue (#2020). A SQLite setting: unset, the gate is on (2) only when the primary backend is SQLite, where it stops write-lock timeouts under concurrent large imports; other backends handle that concurrency well, so it stays off there unless set. `0` disables it. The permit is taken after the body is buffered, so it bounds parse-and-execute memory, not the buffered bodies themselves, and time spent queued counts toward `HFS_REQUEST_TIMEOUT` — queued Bundles can time out without running if that is set tightly. |
+| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout in seconds; `/ui` routes answer within it plus 5 seconds (`504`), except a tenant delete |
 | `HFS_DEFAULT_PAGE_SIZE` | `20` | Default search result page size |
 | `HFS_MAX_PAGE_SIZE` | `1000` | Maximum search result page size |
 | `HFS_EVERYTHING_MAX_UNPAGED` | `10000` | Ceiling on `match` entries for an unpaged `Patient/$everything`; when reached the response is paged and carries a `next` link. |
+| `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | Prefix length (0-128) an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
+| `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | `48` | Shorter prefix length (0-128) an unauthenticated IPv6 client is also rate limited by, together with every other client in it; not applied unless shorter than `HFS_RATE_LIMIT_IPV6_PREFIX` |
+| `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` | `16` | Multiple of the per-client limits that all clients in one wide network have together; `0` disables the wider limit |
+| `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) and the bound on failed-authentication log lines and AuditEvents then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |
 
 ## Compression
 
@@ -66,7 +72,7 @@ a startup warning.
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_ENABLE_CORS` | `true` | Enable CORS |
-| `HFS_CORS_ORIGINS` | `*` | Allowed origins |
+| `HFS_CORS_ORIGINS` | `*` | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none). A `$export` kick-off and `$get-ws-binding-token` sent by `GET` count as writes |
 | `HFS_CORS_METHODS` | `GET,POST,PUT,PATCH,DELETE,OPTIONS` | Allowed methods |
 | `HFS_CORS_HEADERS` | `Content-Type,Authorization,Accept,...` | Allowed headers |
 
@@ -75,7 +81,7 @@ a startup warning.
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_STORAGE_BACKEND` | `sqlite` | Storage mode |
-| `HFS_DATABASE_URL` | none | Database connection string |
+| `HFS_DATABASE_URL` | none | Database connection string. On Unix a SQLite database file the server creates is `0600` (its `-wal`/`-shm` files follow) and a directory it creates to hold a database is `0700`; a dangling symbolic link or a `file:` URI gets the same `0600` file; an existing database keeps its mode, so `chmod 600` it and its `-wal`/`-shm` files yourself when upgrading. When one of them is readable or writable by group or others the server logs one warning at startup and does not change the mode. |
 | `HFS_ELASTICSEARCH_NODES` | `http://localhost:9200` | Comma-separated Elasticsearch node URLs |
 | `HFS_ELASTICSEARCH_INDEX_PREFIX` | `hfs` | Elasticsearch index prefix |
 | `HFS_ELASTICSEARCH_USERNAME` | none | Elasticsearch basic auth username |
@@ -87,6 +93,8 @@ a startup warning.
 | `HFS_COMPOSITE_SYNC_MODE` | `asynchronous` | ES-backed composite write sync mode: asynchronous, synchronous, or hybrid |
 | `HFS_COMPOSITE_SYNC_SHUTDOWN_TIMEOUT` | `8` | Seconds the graceful shutdown spends flushing the composite sync queue to the search backend (#2277). What is still queued when it runs out is recorded as needs-reindex instead of written; `0` skips the flush. Runs after the bulk workers drain (`HFS_WORKER_SHUTDOWN_TIMEOUT`, 20 by default), so the two fit the usual 30 s grace period. Without a ledger (S3-backed composite) those items are only counted and logged |
 | `HFS_MONGODB_SOF_CURSOR_BATCH_SIZE` | `512` | Documents per cursor batch of a SQL-on-FHIR scan (`1` to `100000`; anything else fails startup). Lower = lower first-row latency on selective views (the first row waits for one full batch); higher = fewer round trips against a remote MongoDB (about 3,500 `getMore` per 1.8M rows at `512`, about 7,000 at `256`). Memory is bounded by this many documents per reply. |
+| `HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK` | `true` | A token+quantity composite search of a tenant without a `tuple_code` marker starts a background coverage check (one check at a time per instance, one per tenant; none while the post-upgrade block is in force); a clean tenant gets marked and switches to the tuple index without `$reindex`. `false` turns the check off on this instance. See `crates/persistence/mongodb/search-indexes.md` |
+| `HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS` | `24` | Hours, from its `blocked_at`, that the post-upgrade block (the `composite_tuple_auto_blocked` document in `search_layout`, written on an upgrade from generation 5 or lower) stops the background check; covers older instances still running after a rolling deploy. `0` keeps it until deleted; a hand-inserted block without `blocked_at` never expires. Stop every older instance before the grace ends. See `crates/persistence/mongodb/search-indexes.md` |
 
 MongoDB pool and timeout options resolve as: an explicitly set `HFS_MONGODB_*` variable (`MAX_CONNECTIONS`, `CONNECT_TIMEOUT_MS`, `SERVER_SELECTION_TIMEOUT_MS`) > the same option in the connection URI (`maxPoolSize`, `connectTimeoutMS`, `serverSelectionTimeoutMS`) > the HFS default (pool `10`, idle `60s`). `appName` and `maxIdleTimeMS` have no variable: URI, else the default (`helios-persistence`, `60s`). An unset variable defers to the URI; an unparsable one is treated as unset. `waitQueueTimeoutMS` has no effect (the Rust driver has no checkout timeout); watch `mongodb_pool_waiting_callers` and `mongodb_pool_checkout_wait_seconds` on `/metrics`. Full table: `README.md`, "MongoDB pool and timeout precedence".
 
@@ -109,6 +117,17 @@ On an ES-backed composite the primary is the system of record: a write succeeds 
 | `HFS_COMPOSITE_SYNC_REPAIR_BATCH` | `100` | Records examined per pass, least recently failed first |
 
 To list what is owed: `SELECT * FROM secondary_sync_failures ORDER BY last_failed_at;` on the primary.
+
+### Startup check for stored non-FHIR resource types (#3106)
+
+After the backend is up, a background task checks each tenant for resources stored under a type that is not a FHIR resource type. Releases before the `$bulk-submit` type check could store them. The FHIR API refuses the type, so they cannot be read, searched or deleted through it.
+
+- **Log**: one `WARN` "Resources are stored under a type that is not a FHIR resource type" per tenant and type, with fields `tenant`, `resource_type` (quoted, escaped, cut to 64 characters) and `count`. At most 20 such lines, then one closing `WARN` with `tenant_and_type_pairs`, `not_listed` and `resources`, which says the resources are not reachable through the FHIR API. Nothing is logged when none are found.
+- **Scope**: tenants in the tenant registry plus the default tenant; current, non-deleted resources only (no history or search-index rows). One grouped count per tenant, no resource body is read.
+- **Rule**: exact, case-sensitive match against the resource types of every FHIR version in the build, the rule `$bulk-submit` refuses an output file by.
+- **Backends**: SQLite, PostgreSQL and MongoDB, alone or with Elasticsearch. S3 with Elasticsearch counts from the search index. Standalone S3 has no per-type counts and is not checked.
+- **Failure**: the check never delays or fails startup. A count that fails or takes longer than 60 seconds leaves the tenant unchecked: one `WARN` with the number of unchecked tenants, detail at `debug`.
+- **Removal**: the check only reports. HFS has no command that removes these resources; they stay until they are removed in the database.
 
 ## Storage Backends
 
@@ -315,7 +334,9 @@ endpoints.
 | `HFS_DEFAULT_TENANT` | `default` | Default tenant ID |
 | `HFS_TENANT_ROUTING_MODE` | `header_only` | `header_only`, `url_path`, or `both` |
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
+| `HFS_TENANT_REQUIRE_PROVISIONED` | `false` | Reject (`404`) a request for a tenant that was not provisioned through the admin API (backends that keep a tenant registry). While this and authentication are both off, a caller chooses its tenant, so per-tenant caps do not bound it: only the shared `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS`, `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` and `HFS_EXPORT_MAX_JOBS_ANONYMOUS` budgets do, and startup logs a warning saying so |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled (`helios-auth`); `HFS_JWT_TENANT_CLAIM` is refused at startup |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Never serve a token without the tenant claim from the default tenant: a user token is refused `401`; a token whose scopes are all `system/` scopes keeps the cross-tenant admin API and is refused `403` on tenant-scoped routes (`helios-auth`) |
 
 ```bash
 # Via header, default
@@ -334,6 +355,7 @@ curl http://localhost:8080/clinic-a/Patient
 | `HFS_RETURN_GONE` | `true` | Return 410 Gone for deleted resources instead of 404 |
 | `HFS_ENABLE_VERSIONING` | `true` | Enable ETag versioning |
 | `HFS_REQUIRE_IF_MATCH` | `false` | Require If-Match header for updates and deletes |
+| `HFS_UPDATE_CREATE` | `true` | Whether a `PUT` may create a resource under the id the client chose (update as create): `true` (every resource type), `false` (none), `only:Patient,Group` (the listed types) or `except:Patient,Group` (every type but those). Where it is off, a `PUT` that finds no current resource to update answers `405 Method Not Allowed`, a deleted resource is not restored by a `PUT`, `/metadata` reports `updateCreate: false` for the type, and `POST` is the way to create it. Applies to `PUT [type]/[id]`, to a conditional `PUT` whose body names an id, and to `PUT` entries of batch and transaction Bundles; `$bulk-submit` loads keep the ids of their source |
 
 ## Resource Validation
 
@@ -348,15 +370,46 @@ StructureDefinitions (per tenant) become validatable profiles on write.
 | `HFS_VALIDATION_META_PROFILES` | `true` | Validate against `meta.profile` claims |
 | `HFS_VALIDATION_UNKNOWN_PROFILE` | `warn` | Unresolvable profiles: `warn`, `error`, or `ignore` |
 | `HFS_VALIDATION_CONSTRAINTS` | `true` | Evaluate FHIRPath invariants |
-| `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | `10000` | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (`0` = no limit) |
+| `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | `10000` | Time one resource's FHIRPath invariants may take; it also ends an invariant that is running, and the ones not reached or not finished are reported as one error (`0` = no limit) |
 | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | `dom-6` | Comma-separated constraint ids to skip |
-| `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`) |
+| `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check). A redirect to another scheme, host or port is not followed: the check fails with the `3xx` status, like any other failed call (#3639) |
 | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | `3000` | Per-check terminology timeout |
 | `HFS_VALIDATION_TERMINOLOGY_FAIL` | `open` | Terminology outage posture: `open` (warn) or `closed` (error) |
 | `HFS_VALIDATION_STORED_PROFILES` | `true` | Maintain per-tenant profile registries from stored StructureDefinitions |
 
 Note: tenant profile registries are in-memory and populated by
 StructureDefinition writes since process start (no startup warm-load yet).
+
+## Referential Integrity
+
+Off by default: a literal reference is stored as it was sent, also when it
+names a resource that does not exist.
+
+| Variable | Default | Description |
+|---|---|---|
+| `HFS_REFERENCE_POLICY` | `off` | Comma-separated list of `enforced` and `local`, or `off` |
+
+- `enforced`: a literal reference to a resource of this server (`Type/id`,
+  with or without `_history/vid` or this server's base URL) must resolve to
+  an existing, not deleted resource **in the request's tenant**, or the write
+  answers `422` with one issue per broken reference naming its element
+  (`Encounter.serviceProvider`). An id that exists only in another tenant is
+  a missing resource.
+- `local`: a reference to another server (an absolute URL outside this
+  server's base) is refused with `422`.
+- Checked: create, update, patch, and batch and transaction write entries. A
+  transaction is checked before anything executes; references between its
+  entries (`urn:uuid:` fullUrls, the `Type/id` of a `PUT` entry) resolve. A
+  patch is checked for the references its patch document introduces.
+- Not checked: `$bulk-submit` ingestion, and deletes (a delete can still
+  leave a stored reference dangling). Contained (`#id`) and logical
+  (`identifier`-only) references are left alone.
+- With authentication on, the check is judged as the token's read of the
+  referenced type: no read or search grant on it is a `403`, and under a
+  `patient/` grant a resource outside the compartment counts as missing.
+- `/metadata` lists the active codes in `rest.resource.referencePolicy`.
+
+Code: `crates/rest/src/reference_integrity.rs`.
 
 ## API Endpoints
 

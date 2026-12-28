@@ -152,9 +152,28 @@ where
             &mut resource,
         )
         .await?;
+    super::subscription_activation::apply(
+        &state,
+        fhir_version,
+        &resource_type,
+        &mut resource,
+        None,
+    );
 
     // #1014: an unknown ViewDefinition.resource is rejected on every write.
     super::sof::reject_unknown_view_definition_resource(&resource_type, &resource)?;
+
+    // #3609: under `HFS_REFERENCE_POLICY`, every literal reference resolves
+    // in this tenant. A create has no id of its own to refer to.
+    crate::reference_integrity::check_write(
+        &state,
+        &tenant,
+        principal.as_ref().map(|p| &p.0),
+        &resource_type,
+        None,
+        &resource,
+    )
+    .await?;
 
     // #1824: a SQLQuery/SQLView Library's ValueSet/ConceptMap dependencies
     // are expanded by the terminology server before anything is stored.
@@ -190,6 +209,14 @@ where
                     tenant.context(),
                     stored.id(),
                     terminology,
+                )
+                .await;
+                super::subscription_authority::record_writer(
+                    &state,
+                    tenant.context(),
+                    &resource_type,
+                    stored.id(),
+                    principal.as_ref().map(|p| &p.0),
                 )
                 .await;
                 // A conditional create that created announces like the
@@ -294,6 +321,14 @@ where
         tenant.context(),
         stored.id(),
         terminology,
+    )
+    .await;
+    super::subscription_authority::record_writer(
+        &state,
+        tenant.context(),
+        &resource_type,
+        stored.id(),
+        principal.as_ref().map(|p| &p.0),
     )
     .await;
     super::write_event::report(

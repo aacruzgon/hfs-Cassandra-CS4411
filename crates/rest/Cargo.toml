@@ -52,19 +52,19 @@ otel = ["helios-observability/otel"]
 
 [dependencies]
 # Core dependencies
-helios-fhir = { path = "../fhir", version = "0.2.11", default-features = false }
-helios-persistence = { path = "../persistence", version = "0.2.11", default-features = false }
-helios-serde = { path = "../serde", version = "0.2.11", optional = true, default-features = false }
-helios-sof = { path = "../sof", version = "0.2.11", default-features = false }
-helios-auth = { path = "../auth", version = "0.2.11" }
+helios-fhir = { path = "../fhir", version = "0.2.15", default-features = false }
+helios-persistence = { path = "../persistence", version = "0.2.15", default-features = false }
+helios-serde = { path = "../serde", version = "0.2.15", optional = true, default-features = false }
+helios-sof = { path = "../sof", version = "0.2.15", default-features = false }
+helios-auth = { path = "../auth", version = "0.2.15" }
 # `SearchProvider::search_param_registry` returns a `parking_lot::RwLock`; the
 # patient-compartment confinement (#1618) names it, as do the batch unit
 # tests' mock storage.
 parking_lot = "0.12"
-helios-audit = { path = "../audit", version = "0.2.11", default-features = false }
-helios-subscriptions = { path = "../subscriptions", version = "0.2.11", optional = true, default-features = false }
-helios-fhir-validator = { path = "../fhir-validator", version = "0.2.11", default-features = false, features = ["fhirpath"] }
-helios-observability = { path = "../observability", version = "0.2.11" }
+helios-audit = { path = "../audit", version = "0.2.15", default-features = false }
+helios-subscriptions = { path = "../subscriptions", version = "0.2.15", optional = true, default-features = false }
+helios-fhir-validator = { path = "../fhir-validator", version = "0.2.15", default-features = false, features = ["fhirpath"] }
+helios-observability = { path = "../observability", version = "0.2.15" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -80,9 +80,17 @@ async-trait = "0.1"
 
 # Web framework
 axum = { version = "0.8", features = ["json", "query", "matched-path", "ws"] }
-# Names the size-limit error of axum's WebSocket, so an over-limit message is
-# answered with close code 1009. Must stay the version axum is built on.
+# The subscription bind route sends large notifications as fragmented frames,
+# which axum's WebSocket cannot, so it runs tokio-tungstenite on the upgraded
+# connection. Must stay the versions axum is built on.
 tungstenite = "0.29"
+# The router axum matches paths with: the authorization layer resolves a
+# request to its declared route through it (#3464). Must stay the version
+# axum is built on.
+matchit = "0.8.4"
+tokio-tungstenite = { version = "0.29", default-features = false }
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "request-id", "compression-full", "decompression-full", "set-header"] }
 http = "1.0"
@@ -156,6 +164,7 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 libc = "0.2"
 
 [dev-dependencies]
+helios-persistence = { path = "../persistence", version = "0.2.15", default-features = false, features = ["test-utils"] }
 http-body = "1"
 # WebSocket client for the subscription bind route tests
 tokio-tungstenite = "0.29"
@@ -166,9 +175,6 @@ axum-test = "18.0"
 # Inject synthetic request-log traffic in console-metrics tests (the same
 # in-process request log the handlers read for per-tenant traffic).
 helios-observability = { path = "../observability" }
-
-# Key generation for the JWE round-trip tests
-rand = "0.8"
 
 
 # Direct SQLite fixture access for legacy-row REST tests. Bounded to the version
@@ -187,9 +193,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-test = "0.4"
 futures = "0.3"
-
-# JSON path for test assertions
-jsonpath-rust = "0.7"
 
 # base64url decoding for OAuth assertion inspection in tests
 base64 = "0.22"

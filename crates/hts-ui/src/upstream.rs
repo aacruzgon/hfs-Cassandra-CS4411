@@ -14,6 +14,9 @@
 //! - otherwise a loopback URL derived from the `hts` binary's `HTS_SERVER_HOST`
 //!   / `HTS_SERVER_PORT` (passed by the mount site in [`crate::HtsUiState`]).
 //!
+//! A redirect from the upstream is followed only on the same scheme, host and
+//! port; any other `3xx` fails the call with that status (#3639).
+//!
 //! # Error contract
 //!
 //! Every fetch returns [`UpstreamOutcome`]: either the parsed payload or a
@@ -63,6 +66,10 @@ impl UpstreamClient {
     /// Build a client with custom timeouts. Exposed for tests that point at
     /// a closed loopback port and want the whole matrix to finish in seconds
     /// rather than minutes; production callers should use [`Self::new`].
+    ///
+    /// A redirect is followed only within the origin of the request (same
+    /// scheme, host and port); any other 3xx fails the call with
+    /// [`UpstreamError::HttpStatus`] carrying that status.
     pub fn new_with_timeouts(
         base_url: impl Into<String>,
         request_timeout: Duration,
@@ -78,6 +85,7 @@ impl UpstreamClient {
         // upstream in the Rust test ring binds to `127.0.0.1:0`; production
         // sidecar deployments frequently point HTS at loopback too.
         let mut builder = reqwest::Client::builder()
+            .redirect(same_origin_redirects())
             .timeout(request_timeout)
             .connect_timeout(connect_timeout)
             .user_agent(concat!("helios-hts-ui/", env!("CARGO_PKG_VERSION")));
@@ -1027,6 +1035,9 @@ impl UpstreamClient {
             .await
             .map_err(|e| UpstreamError::from_reqwest("cs-search", &url, e))?;
         let status = response.status();
+        if let Some(error) = redirect_error("cs-search", &url, status) {
+            return Err(error);
+        }
         let body: Value = response.json().await.map_err(|e| UpstreamError::Decode {
             op: "cs-search",
             url: url.clone(),
@@ -1074,6 +1085,11 @@ impl UpstreamClient {
     /// Paging rather than one huge `_count` because a detail page must not
     /// pull 20k resources over the wire to render one concept; the first
     /// page still resolves the common case in a single round trip.
+    ///
+    /// **Follows the Bundle's `next` link, not the page length.** HTS ends a
+    /// page early when its entries would exceed `HTS_MAX_SEARCH_PAGE_BYTES`,
+    /// so a page may hold fewer rows than `_count` and still not be the
+    /// last. The next request starts at the number of rows read so far.
     ///
     /// A targeted lookup would be better still, but HTS offers none that
     /// works from an id: `GET /{type}/{id}` 404s on bootstrap-imported
@@ -1127,21 +1143,28 @@ impl UpstreamClient {
         /// Rows per request. Matches the pre-2026-08-28 single-shot size, so
         /// anything that resolved before still resolves in one round trip.
         const PAGE: usize = 1000;
-        /// Hard stop, in pages. 20,689 ValueSets is 21 pages; 40 leaves room
-        /// for a store to roughly double before this silently truncates
-        /// again. A malicious or broken upstream that always returns a full
-        /// page cannot spin this forever.
-        const MAX_PAGES: usize = 40;
+        /// Hard stop, in rows. 20,689 ValueSets is 21 full pages; 40,000
+        /// rows leaves room for a store to roughly double before this
+        /// silently truncates again.
+        const MAX_ROWS: usize = 40 * PAGE;
+        /// Hard stop, in requests. HTS ends a page early when its entries
+        /// would exceed `HTS_MAX_SEARCH_PAGE_BYTES`, so a page may hold far
+        /// fewer than `PAGE` rows and the row limit alone would allow one
+        /// request per row. A malicious or broken upstream that always
+        /// links to a next page cannot spin this forever.
+        const MAX_PAGES: usize = 400;
 
         let notfound_url = format!("{}/{}/{}", self.base_url, resource_type, id);
         let want = base_id(id);
+        // Rows read so far, which is also the offset of the next page: a
+        // page that ended early holds fewer rows than `_count`, so the
+        // offset must follow what was returned, not `PAGE`.
+        let mut offset = 0usize;
 
-        for page in 0..MAX_PAGES {
+        for _ in 0..MAX_PAGES {
             let list_url = format!(
-                "{}/{}?_count={PAGE}&_offset={}",
-                self.base_url,
-                resource_type,
-                page * PAGE
+                "{}/{}?_count={PAGE}&_offset={offset}",
+                self.base_url, resource_type
             );
             let response = self
                 .client
@@ -1187,9 +1210,17 @@ impl UpstreamClient {
                 return Ok(found);
             }
 
-            // A short page is the last page. Stopping here keeps the common
-            // case — a store smaller than one page — at exactly one request.
-            if entries.len() < PAGE {
+            // The last page has no `next` link. A page shorter than `PAGE`
+            // is not necessarily the last: HTS ends a page early at its byte
+            // limit and links to the rest. Only an HTS from before #1537,
+            // which sends no links at all, is read by page length. Either
+            // way a store smaller than one page stays at exactly one request.
+            let more = match SearchPaging::from_bundle(&bundle).has_next {
+                Some(has_next) => has_next && !entries.is_empty(),
+                None => entries.len() >= PAGE,
+            };
+            offset += entries.len();
+            if !more || offset >= MAX_ROWS {
                 break;
             }
         }
@@ -1586,6 +1617,36 @@ impl UpstreamClient {
     ) -> Result<(String, Value), OpFailure> {
         self.post_parameters_with_headers(op, url, body, None).await
     }
+}
+
+/// How many redirects one upstream request follows within its own origin.
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 10;
+
+/// Whether `target` has the scheme, host and port of `origin`.
+fn is_same_origin(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    origin.origin() == target.origin()
+}
+
+/// The redirect policy of [`UpstreamClient`]: a redirect is followed only
+/// when it stays on the scheme, host and port the request was sent to, at
+/// most [`MAX_SAME_ORIGIN_REDIRECTS`] times.
+///
+/// Any other redirect is not followed. Its 3xx response is handed back as the
+/// answer, so the call fails with that status and no request, query or body
+/// reaches a host the upstream named (#3639).
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let previous = attempt.previous();
+        let stays = previous.len() <= MAX_SAME_ORIGIN_REDIRECTS
+            && previous
+                .first()
+                .is_some_and(|first| is_same_origin(first, attempt.url()));
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 // -- Small parsing helpers (private) -------------------------------------
@@ -2135,6 +2196,9 @@ impl UpstreamClient {
             .await
             .map_err(|e| UpstreamError::from_reqwest("vs-search", &url, e))?;
         let status = response.status();
+        if let Some(error) = redirect_error("vs-search", &url, status) {
+            return Err(error);
+        }
         let body: Value = response.json().await.map_err(|e| UpstreamError::Decode {
             op: "vs-search",
             url: url.clone(),
@@ -2512,6 +2576,9 @@ impl UpstreamClient {
             .await
             .map_err(|e| fail(UpstreamError::from_reqwest(op, url, e), &exchange))?;
         let status = response.status();
+        if let Some(error) = redirect_error(op, url, status) {
+            return Err(fail(error, &exchange));
+        }
         let raw = response.text().await.map_err(|e| {
             fail(
                 UpstreamError::Decode {
@@ -2641,6 +2708,21 @@ fn parse_expansion_parameters(node: Option<&Value>) -> Vec<(String, String)> {
         out.push((name, value));
     }
     out
+}
+
+/// The error for a 3xx answer, which is one the client did not follow (see
+/// [`same_origin_redirects`]). Checked before the body is decoded, so the
+/// failure names the status instead of an empty body.
+fn redirect_error(
+    op: &'static str,
+    url: &str,
+    status: reqwest::StatusCode,
+) -> Option<UpstreamError> {
+    status.is_redirection().then(|| UpstreamError::HttpStatus {
+        op,
+        url: url.to_owned(),
+        status: status.as_u16(),
+    })
 }
 
 /// Map a non-success HTTP status to a typed [`UpstreamError`] variant,
@@ -2954,8 +3036,8 @@ impl ConceptMapSummary {
 }
 
 /// Direction the operator submitted on the Translate tab. Governs which
-/// FHIR parameters the wire body carries and whether `reverse=true` is
-/// attached (hts-details.md §`$translate`).
+/// FHIR parameters the wire body carries: the source concept forward, the
+/// target concept (`targetCode`) in reverse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TranslateDirection {
     #[default]
@@ -3039,8 +3121,8 @@ impl MappingKind {
 ///
 /// The `mapping_value` string is the concrete `equivalence` / `relationship`
 /// value HTS returned (e.g. `equivalent`, `wider`, `related-to`, ...) —
-/// the template renders it as a compact code chip. `origin` is the
-/// `originMap` URI in forward mode and the `source` URI in reverse mode.
+/// the template renders it as a compact code chip. `origin` is the map the
+/// match came from: `originMap`, or the R4 `source`.
 #[derive(Clone, Debug, Default)]
 pub struct TranslateMatch {
     pub code: String,
@@ -3048,6 +3130,27 @@ pub struct TranslateMatch {
     pub display: Option<String>,
     pub mapping_value: Option<String>,
     pub origin: Option<String>,
+    /// The match's `sourceConcept`: the source side of the mapping.
+    pub source_code: Option<String>,
+    pub source_system: Option<String>,
+}
+
+impl TranslateMatch {
+    /// The row to show for a translation asked in `direction`. A match
+    /// states a mapping the way the map has it, `concept` being its target
+    /// side. Asked in reverse, the operator named that target, and the
+    /// answer is the source side (`sourceConcept`): it takes the row's code
+    /// and system. A response without `sourceConcept` is shown as it came.
+    fn answering(mut self, direction: TranslateDirection) -> Self {
+        if direction == TranslateDirection::Reverse
+            && let Some(code) = self.source_code.clone()
+        {
+            self.code = code;
+            self.system = self.source_system.clone().unwrap_or_default();
+            self.display = None;
+        }
+        self
+    }
 }
 
 /// Parsed shape of the `Parameters` response (§7.5). `raw_body` is the
@@ -3088,6 +3191,9 @@ impl UpstreamClient {
             .await
             .map_err(|e| UpstreamError::from_reqwest("cm-search", &url, e))?;
         let status = response.status();
+        if let Some(error) = redirect_error("cm-search", &url, status) {
+            return Err(error);
+        }
         let body: Value = response.json().await.map_err(|e| UpstreamError::Decode {
             op: "cm-search",
             url: url.clone(),
@@ -3143,8 +3249,9 @@ impl UpstreamClient {
     /// Parameter emission:
     /// - Forward: `code` (valueCode), `system` (valueUri), optional
     ///   `display` (valueString).
-    /// - Reverse: `targetCode` (valueCode) plus `reverse=true` (valueBoolean)
-    ///   per hts-details.md §`$translate` "Explicit reverse mode".
+    /// - Reverse: `targetCode` (valueCode), which is what asks HTS for the
+    ///   concepts that map to it. `reverse` is not sent: it is an R4
+    ///   parameter that an R5 HTS refuses.
     /// - Both: optional `targetSystem` (valueUri), `source` (valueUri —
     ///   source ValueSet), `target` (valueUri — target ValueSet), `date`
     ///   (valueDateTime).
@@ -3170,7 +3277,6 @@ impl UpstreamClient {
                 }
             }
             TranslateDirection::Reverse => {
-                parameters.push(json!({"name": "reverse", "valueBoolean": true}));
                 if let Some(v) = params.target_code.as_deref().and_then(non_empty_str) {
                     parameters.push(json!({"name": "targetCode", "valueCode": v}));
                 }
@@ -3221,7 +3327,7 @@ impl UpstreamClient {
                         if out.mapping_kind == MappingKind::Unknown {
                             out.mapping_kind = kind;
                         }
-                        out.matches.push(mat);
+                        out.matches.push(mat.answering(params.direction));
                     }
                 }
                 _ => {}
@@ -3258,7 +3364,6 @@ impl UpstreamClient {
                 }
             }
             TranslateDirection::Reverse => {
-                parameters.push(json!({"name": "reverse", "valueBoolean": true}));
                 if let Some(v) = params.target_code.as_deref().and_then(non_empty_str) {
                     parameters.push(json!({"name": "targetCode", "valueCode": v}));
                 }
@@ -3305,7 +3410,7 @@ impl UpstreamClient {
                         if out.mapping_kind == MappingKind::Unknown {
                             out.mapping_kind = kind;
                         }
-                        out.matches.push(mat);
+                        out.matches.push(mat.answering(params.direction));
                     }
                 }
                 _ => {}
@@ -3364,38 +3469,30 @@ fn parse_translate_match(param: &Value) -> Option<(TranslateMatch, MappingKind)>
                     mat.display = display;
                 }
             }
-            // Forward mode: HTS attaches an `originMap` part. The backend emits
-            // it as **valueCanonical** (`crates/hts/src/operations/translate.rs`
-            // builds `{"name":"originMap","valueCanonical": canonical}`); an
-            // earlier revision here read only `valueUri`, so the Origin column
-            // was silently always empty against a real server. Accept the
-            // canonical spelling first and keep `valueUri` as a tolerant
-            // fallback for non-HTS upstreams.
-            "originMap" => {
+            // The map the match came from: `originMap` (valueCanonical). An
+            // R4 server names it `source` as well; that is read only when
+            // there is no `originMap`. `valueUri` is accepted for upstreams
+            // that type it so.
+            "originMap" | "source" => {
                 let mut v = value_obj_str(part, "valueCanonical").to_owned();
                 if v.is_empty() {
                     v = value_obj_str(part, "valueUri").to_owned();
                 }
-                if !v.is_empty() {
+                if !v.is_empty() && (name == "originMap" || mat.origin.is_none()) {
                     mat.origin = Some(v);
                 }
             }
-            // Reverse mode: HTS attaches a `source` part. The backend emits a
-            // **valueCoding** (`{"system":…,"code":…}`), not a bare URI, so read
-            // the coding's system and fall back to `valueUri` for tolerance.
-            "source" => {
-                let mut v = value_obj_str(part, "valueUri").to_owned();
-                if v.is_empty() {
-                    if let Some(c) = part.get("valueCoding").and_then(|c| c.as_object()) {
-                        v = c
-                            .get("system")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_owned();
-                    }
-                }
-                if !v.is_empty() && mat.origin.is_none() {
-                    mat.origin = Some(v);
+            "sourceConcept" => {
+                if let Some(coding) = part.get("valueCoding") {
+                    let text = |key: &str| {
+                        coding
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned)
+                    };
+                    mat.source_code = text("code");
+                    mat.source_system = text("system");
                 }
             }
             _ => {}
@@ -3438,10 +3535,13 @@ pub const HTS_UI_BATCH_FANOUT_CONCURRENCY: usize = 8;
 
 /// Input to `POST /ConceptMap/$closure` (design doc §7.6 Closure op).
 ///
-/// HTS's `$closure` accepts a `name` (required) plus repeatable `concept`
-/// Coding entries. The empty-concept case (just a `name`) is a legal
-/// initial-state seed — HTS returns an empty ConceptMap that the UI
-/// renders as a neutral state, not an error (§7.6.1 F6/F7 decision).
+/// HTS's `$closure` maintains a closure table it keeps under `name`
+/// (required). [`UpstreamClient::cm_closure`] sends the repeatable
+/// `concept` Coding entries with `reset`, so each call starts the table
+/// over and answers with the edges among exactly these codings. The
+/// empty-concept case (just a `name`) is a legal initial-state seed — HTS
+/// returns an empty ConceptMap that the UI renders as a neutral state,
+/// not an error (§7.6.1 F6/F7 decision).
 #[derive(Clone, Debug, Default)]
 pub struct ClosureParams {
     pub name: String,
@@ -3590,12 +3690,17 @@ pub struct VsValidateResult {
 impl UpstreamClient {
     /// `POST /ConceptMap/$closure` (design doc §7.6, ui-design-map §9).
     ///
+    /// HTS keeps the closure table between calls and refuses to add to one
+    /// that was not initialised, so the request carries `reset`: the table
+    /// is started over and the codings are added to it in one call.
+    ///
     /// The empty-`concept` case is a legal seed — HTS returns an empty
     /// ConceptMap with no groups, which the workbench renders neutrally
     /// (`is_empty_graph = true`) rather than as an error.
     pub async fn cm_closure(&self, params: &ClosureParams) -> Result<ClosureResult, UpstreamError> {
         let mut parameters: Vec<Value> = Vec::new();
         parameters.push(json!({"name": "name", "valueString": params.name}));
+        parameters.push(json!({"name": "reset", "valueBoolean": true}));
         for concept in &params.concepts {
             let system = concept.system.trim();
             let code = concept.code.trim();
@@ -3621,9 +3726,8 @@ impl UpstreamClient {
         let url = format!("{}/ConceptMap/$closure", self.base_url);
         let (raw, parsed) = self.post_parameters("cm-closure", &url, &body).await?;
 
-        // HTS wraps the ConceptMap in the classical `return.resource`
-        // slot; some builds return the map at the top level, so we
-        // accept both shapes.
+        // HTS returns the ConceptMap itself; builds before #4121 wrapped
+        // it in a `return.resource` slot, so we accept both shapes.
         let resource = iter_parameters(&parsed)
             .find(|(name, _)| *name == "return")
             .and_then(|(_, value_obj)| value_obj.get("resource").cloned())
@@ -3716,6 +3820,10 @@ impl UpstreamClient {
                 }
                 if !params.system.is_empty() {
                     parameters.push(json!({"name": "system", "valueUri": params.system.clone()}));
+                } else if !params.code.is_empty() {
+                    // A code with no system is refused (400) unless the
+                    // server is asked to take the system from the value set.
+                    parameters.push(json!({"name": "inferSystem", "valueBoolean": true}));
                 }
                 if let Some(v) = trim_opt(params.system_version.clone()) {
                     parameters.push(json!({"name": "systemVersion", "valueString": v}));
@@ -3952,8 +4060,13 @@ pub struct ImportResult {
     /// URL the request was sent to, for the "Request URL" line in
     /// the status partial (matches the workbench pattern from §7.3).
     pub request_url: String,
-    /// Pretty-printed raw response body. Empty on 413.
+    /// Pretty-printed raw response body; as received when it is not JSON.
+    /// Usually empty on 413.
     pub raw_body: String,
+    /// HTTP status of a 4xx answer whose body is not JSON, such as the empty
+    /// 408 of the HTS timeout layer. The status is then all the UI can
+    /// explain. `None` for every other answer.
+    pub unexplained_status: Option<u16>,
 }
 
 impl UpstreamClient {
@@ -3969,13 +4082,24 @@ impl UpstreamClient {
     /// generic `UpstreamError::Outcome` / `HttpStatus` arms. 5xx
     /// still flows through `UpstreamError` so the shared degraded
     /// banner picks it up.
-    pub async fn import_bundle(&self, bundle_json: &str) -> Result<ImportResult, UpstreamError> {
+    ///
+    /// `authorization` is the caller's `Authorization` header, passed on
+    /// as is so an HTS with `HTS_API_TOKEN` set admits the import.
+    pub async fn import_bundle(
+        &self,
+        bundle_json: &str,
+        authorization: Option<&str>,
+    ) -> Result<ImportResult, UpstreamError> {
         let url = format!("{}/import", self.base_url);
-        let response = self
+        let mut request = self
             .client
             .post(&url)
             .header("Accept", "application/fhir+json")
-            .header("Content-Type", "application/fhir+json")
+            .header("Content-Type", "application/fhir+json");
+        if let Some(authorization) = authorization {
+            request = request.header("Authorization", authorization);
+        }
+        let response = request
             .body(bundle_json.to_owned())
             .send()
             .await
@@ -3998,22 +4122,35 @@ impl UpstreamClient {
                 outcome: None,
                 request_url: url,
                 raw_body: raw,
+                unexplained_status: None,
             });
         }
 
-        // 5xx (and anything else outside the handled 200/207/400/413
-        // matrix) surfaces through the standard error path so the
+        // 5xx surfaces through the standard error path so the
         // degraded banner catches it.
         if status_u16 >= 500 {
             let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
             return Err(status_to_error("import", &url, status_u16, &parsed));
         }
 
-        // 400 — body is an OperationOutcome per HTS's error mapping.
+        // Any other 4xx — 400, 401 from an HTS whose `HTS_API_TOKEN` the
+        // request lacked, 422 for a hierarchy too large to index — body is an OperationOutcome per HTS's error mapping.
         // Parse loosely so a body that isn't quite an OO still surfaces
         // a rejection state (never a 5xx-shaped panic).
-        if status_u16 == 400 {
-            let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+        if status_u16 >= 400 {
+            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                // Not from HTS's error mapping: the timeout layer or a proxy.
+                // Keep the body as received and report the status.
+                return Ok(ImportResult {
+                    status: ImportStatus::Rejected,
+                    counts: None,
+                    issues: Vec::new(),
+                    outcome: None,
+                    request_url: url,
+                    raw_body: raw,
+                    unexplained_status: Some(status_u16),
+                });
+            };
             let outcome = if parsed
                 .get("resourceType")
                 .and_then(|v| v.as_str())
@@ -4033,6 +4170,7 @@ impl UpstreamClient {
                 outcome,
                 request_url: url,
                 raw_body: pretty,
+                unexplained_status: None,
             });
         }
 
@@ -4050,6 +4188,7 @@ impl UpstreamClient {
                     outcome: Some(OutcomeView::invalid_input(err.to_string())),
                     request_url: url,
                     raw_body: raw,
+                    unexplained_status: None,
                 });
             }
         };
@@ -4076,6 +4215,7 @@ impl UpstreamClient {
             outcome: None,
             request_url: url,
             raw_body: pretty,
+            unexplained_status: None,
         })
     }
 }
@@ -5903,5 +6043,120 @@ mod concept_plane_tests {
         };
         assert!(!manual.is_conflict());
         assert_eq!(manual.tag_modifier(), "muted");
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Serves `router` on a loopback port and returns its base URL.
+    async fn serve(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream listener");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        base
+    }
+
+    /// A server that counts its requests and answers each with `{}`.
+    async fn counting_server() -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let router = axum::Router::new().fallback(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({}))
+            }
+        });
+        (serve(router).await, hits)
+    }
+
+    /// A server that answers every request with a 307 to `location`.
+    async fn redirecting_server(location: String) -> String {
+        let router = axum::Router::new().fallback(move || {
+            let location = location.clone();
+            async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, location)],
+                )
+            }
+        });
+        serve(router).await
+    }
+
+    fn assert_refused(error: &UpstreamError) {
+        assert!(
+            matches!(error, UpstreamError::HttpStatus { status: 307, .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("HTTP 307"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        let (other, hits) = counting_server().await;
+        let base = redirecting_server(format!("{other}/elsewhere")).await;
+        let client = UpstreamClient::new(base.as_str()).expect("client builds");
+
+        assert_refused(
+            &client
+                .health()
+                .await
+                .expect_err("GET /health is redirected"),
+        );
+        assert_refused(
+            &client
+                .search_code_systems(&CsBrowserFilters::default())
+                .await
+                .expect_err("GET /CodeSystem is redirected"),
+        );
+        let failure = client
+            .post_parameters(
+                "cs-lookup",
+                &format!("{base}/CodeSystem/$lookup"),
+                &json!({"resourceType": "Parameters"}),
+            )
+            .await
+            .expect_err("POST $lookup is redirected");
+        assert_refused(&UpstreamError::from(failure));
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a request reached the redirect target"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_within_the_origin_is_followed() {
+        let router = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/health/")],
+                    )
+                }),
+            )
+            .route(
+                "/health/",
+                axum::routing::get(|| async { axum::Json(json!({"status": "ok"})) }),
+            );
+        let base = serve(router).await;
+        let client = UpstreamClient::new(base).expect("client builds");
+
+        client
+            .health()
+            .await
+            .expect("a redirect on the same origin is followed");
     }
 }

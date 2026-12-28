@@ -15,6 +15,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::HtsError;
+use crate::import::hierarchy_edges::{CodeSpellings, EdgeKind, HierarchyProperties};
 
 // ── Public intermediate types ─────────────────────────────────────────────────
 
@@ -96,9 +97,11 @@ pub const AUTHORITY_UNKNOWN: i32 = 1;
 /// it, rather than reading as an authoritative 0 and pinning a stale copy.
 ///
 /// It must stay strictly greater than every real rank. Note the deliberate
-/// asymmetry: on WRITE, NULL is the *weakest* value (this sentinel); on READ it
-/// coalesces to 0, the *strongest*, so that a database which has not yet
-/// re-imported behaves exactly as it did before the column existed.
+/// asymmetry: on WRITE, NULL is the *weakest* value (this sentinel); on a
+/// CodeSystem or ValueSet READ it coalesces to 0, the *strongest*, so that a
+/// database which has not yet re-imported behaves exactly as it did before the
+/// column existed. ConceptMaps are read differently: [`claims_id`] and
+/// `$translate` without a `url` read a NULL rank as [`AUTHORITY_UNKNOWN`].
 pub const AUTHORITY_UNCLAIMED: i32 = 9;
 
 /// Classify a resource against the canonical base declared by the package that
@@ -177,6 +180,8 @@ pub struct ParsedCodeSystem {
     /// Flat list of all concepts in the system (including nested descendants).
     /// Each entry carries `parent_code` so the hierarchy can be reconstructed.
     pub concepts: Vec<ParsedConcept>,
+    /// The properties under which this code system states its hierarchy.
+    pub hierarchy_properties: HierarchyProperties,
     /// The full original JSON resource (stored in `resource_json` column).
     pub resource_json: Value,
     /// Provenance precedence among rows sharing this canonical URL.
@@ -186,8 +191,8 @@ pub struct ParsedCodeSystem {
 
 /// One concept row, already flattened from the potentially nested FHIR tree.
 ///
-/// `parent_code` is `Some` when the concept was either nested under another
-/// concept **or** carried a `property[{code:"parent", valueCode:"X"}]` entry.
+/// The concept's hierarchy edges are [`ParsedConcept::edges`]: its nesting
+/// parent and what its `parent` / `child` properties state.
 #[derive(Debug)]
 pub struct ParsedConcept {
     pub code: String,
@@ -195,8 +200,34 @@ pub struct ParsedConcept {
     pub definition: Option<String>,
     pub properties: Vec<ParsedProperty>,
     pub designations: Vec<ParsedDesignation>,
-    /// The direct parent code, if any.  Used to populate `concept_hierarchy`.
+    /// The concept this one is nested in, if any (or, from a native importer,
+    /// its first parent). One of the edges [`ParsedConcept::edges`] yields.
     pub parent_code: Option<String>,
+}
+
+impl ParsedConcept {
+    /// Every hierarchy edge this concept states, as `(parent, child)` codes:
+    /// the concept it is nested in, each `parent` property value above it and
+    /// each `child` property value below it. An edge can come up more than
+    /// once; an edge from a concept to itself is left out.
+    ///
+    /// This is the only reading of a concept's edges: the writers of both
+    /// backends and `$closure` take them from here.
+    pub fn edges(&self) -> impl Iterator<Item = (&str, &str)> {
+        let code = self.code.as_str();
+        let nested = self.parent_code.as_deref().map(|parent| (parent, code));
+        let stated = self.properties.iter().filter_map(move |property| {
+            let (kind, other) = property.edge_target()?;
+            Some(match kind {
+                EdgeKind::Parent => (other, code),
+                EdgeKind::Child => (code, other),
+            })
+        });
+        nested
+            .into_iter()
+            .chain(stated)
+            .filter(|(parent, child)| parent != child)
+    }
 }
 
 /// A single FHIR concept property (e.g. `inactive`, `parent`).
@@ -205,10 +236,22 @@ pub struct ParsedProperty {
     pub code: String,
     pub value_type: String,
     pub value: String,
-    /// Set to `true` when this property encodes a hierarchy edge (`code == "parent"`).
-    pub is_parent_edge: bool,
-    /// The parent code for the hierarchy edge (only meaningful when `is_parent_edge`).
-    pub parent_code_value: Option<String>,
+    /// What the property states about the hierarchy, if anything: its value
+    /// is a parent or a child of the concept. See [`HierarchyProperties`].
+    pub edge: Option<EdgeKind>,
+    /// The stored spelling of the code the value names, when the code system
+    /// is not case sensitive and writes that code in another case than the
+    /// value does. `None` when the value is the code as stored.
+    pub edge_code: Option<String>,
+}
+
+impl ParsedProperty {
+    /// The edge this property states: its direction and the code at the
+    /// other end.
+    pub fn edge_target(&self) -> Option<(EdgeKind, &str)> {
+        let kind = self.edge?;
+        Some((kind, self.edge_code.as_deref().unwrap_or(&self.value)))
+    }
 }
 
 /// A single FHIR concept designation (alternate name or translation).
@@ -249,6 +292,9 @@ pub struct ParsedConceptMap {
     pub source_uri: Option<String>,
     pub target_uri: Option<String>,
     pub status: String,
+    /// The groups of the map: which code systems it maps between, and what
+    /// each does with a code it has no element for.
+    pub groups: Vec<ParsedMapGroup>,
     /// Flat list of all source→target mappings across all groups.
     pub elements: Vec<ParsedMapElement>,
     pub resource_json: Value,
@@ -257,14 +303,44 @@ pub struct ParsedConceptMap {
     pub authority_rank: i32,
 }
 
+/// One row in `concept_map_groups`: a `ConceptMap.group`, without its
+/// elements. Groups that share source and target system are one row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedMapGroup {
+    /// `group.source` without a `|version`.
+    pub source_system: String,
+    /// `group.target` without a `|version`.
+    pub target_system: String,
+    /// The version `group.source` names (R4 `sourceVersion`), if any.
+    pub source_version: Option<String>,
+    /// The version `group.target` names (R4 `targetVersion`), if any.
+    pub target_version: Option<String>,
+    /// `group.unmapped` as JSON text in the form
+    /// [`crate::translate_engine::Unmapped`] reads: `mode` (`fixed`,
+    /// `use-source-code`, `other-map`), `code`, `display`, `relationship`,
+    /// `valueSet`, `otherMap`. R4's `provided` and `url` are stored under the
+    /// R5 names.
+    pub unmapped: Option<String>,
+}
+
 /// One row in `concept_map_elements`.
 #[derive(Debug)]
 pub struct ParsedMapElement {
     pub source_system: String,
+    /// Empty when the element names a value set instead of a code
+    /// (`extra.sourceValueSet`).
     pub source_code: String,
     pub target_system: String,
+    /// Empty when the element states that the code has no mapping
+    /// (`extra.noMap`) or the target names a value set
+    /// (`extra.targetValueSet`).
     pub target_code: String,
+    /// The target's `relationship` (R5) or `equivalence` (R4), as written.
     pub equivalence: String,
+    /// What else `$translate` reports or needs, as JSON text in the form
+    /// [`crate::translate_engine::ElementExtra`] reads; `None` for a plain
+    /// code to code mapping.
+    pub extra: Option<String>,
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -317,6 +393,16 @@ pub fn parse_bundle_from_package(
             continue;
         }
         let rid = resource["id"].as_str().unwrap_or("<no-id>");
+        if let Some(rt @ ("CodeSystem" | "ValueSet" | "ConceptMap")) =
+            resource["resourceType"].as_str()
+            && let Some(key) = first_invalid_element_name(resource)
+        {
+            let shown: String = key.chars().take(MAX_REPORTED_KEY_CHARS).collect();
+            bundle.parse_errors.push(format!(
+                "{rt} '{rid}' skipped: key {shown:?} is not a valid FHIR element name"
+            ));
+            continue;
+        }
         match resource["resourceType"].as_str() {
             Some("CodeSystem") => match parse_code_system(resource) {
                 Some(mut cs) => {
@@ -358,6 +444,27 @@ pub fn parse_bundle_from_package(
     Ok(bundle)
 }
 
+/// How many characters of an offending key an error message quotes.
+const MAX_REPORTED_KEY_CHARS: usize = 64;
+
+/// The first object key anywhere inside `value` that cannot be a FHIR element
+/// name, by the rule the XML rendering applies
+/// ([`crate::operations::format::is_xml_element_name`]). A resource that
+/// passes has the same elements in its JSON and XML forms.
+pub(crate) fn first_invalid_element_name(value: &Value) -> Option<&str> {
+    match value {
+        Value::Object(map) => map.iter().find_map(|(key, child)| {
+            if crate::operations::format::is_xml_element_name(key) {
+                first_invalid_element_name(child)
+            } else {
+                Some(key.as_str())
+            }
+        }),
+        Value::Array(items) => items.iter().find_map(first_invalid_element_name),
+        _ => None,
+    }
+}
+
 // ── CodeSystem parsing ────────────────────────────────────────────────────────
 
 /// Parse a single CodeSystem JSON value (e.g. from a CRUD handler).
@@ -386,10 +493,12 @@ fn parse_code_system(cs: &Value) -> Option<ParsedCodeSystem> {
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let mut concepts: Vec<ParsedConcept> = Vec::new();
+    let hierarchy_properties = HierarchyProperties::of(cs);
 
     if let Some(top_level) = cs["concept"].as_array() {
-        flatten_concepts(top_level, None, &mut concepts);
+        flatten_concepts(top_level, None, &hierarchy_properties, &mut concepts);
     }
+    respell_edge_codes(&mut concepts, cs["caseSensitive"].as_bool());
 
     Some(ParsedCodeSystem {
         id,
@@ -400,6 +509,7 @@ fn parse_code_system(cs: &Value) -> Option<ParsedCodeSystem> {
         status: cs["status"].as_str().unwrap_or("active").to_owned(),
         content: cs["content"].as_str().unwrap_or("complete").to_owned(),
         concepts,
+        hierarchy_properties,
         resource_json: cs.clone(),
         authority_rank: AUTHORITY_UNKNOWN,
     })
@@ -407,12 +517,12 @@ fn parse_code_system(cs: &Value) -> Option<ParsedCodeSystem> {
 
 /// Recursively flatten a nested concept tree into a flat `Vec<ParsedConcept>`.
 ///
-/// `parent_code` is propagated to each child via the nesting relationship.
-/// A `"parent"` property on a concept also generates a hierarchy edge to the
-/// property's `valueCode` (in addition to or instead of the nesting edge).
+/// `parent_code` is the concept a concept is nested in. The properties that
+/// state a hierarchy edge are marked as such (see [`ParsedConcept::edges`]).
 fn flatten_concepts(
     concepts: &[Value],
     nesting_parent: Option<&str>,
+    hierarchy_properties: &HierarchyProperties,
     out: &mut Vec<ParsedConcept>,
 ) {
     for concept_val in concepts {
@@ -424,18 +534,11 @@ fn flatten_concepts(
         let display = concept_val["display"].as_str().map(str::to_owned);
         let definition = concept_val["definition"].as_str().map(str::to_owned);
 
-        // Parse properties; collect any additional parent-edge codes.
         let mut properties: Vec<ParsedProperty> = Vec::new();
-        let mut property_parent: Option<String> = None;
 
         if let Some(props) = concept_val["property"].as_array() {
             for prop in props {
-                if let Some(p) = parse_property(prop) {
-                    if p.is_parent_edge {
-                        if let Some(ref pv) = p.parent_code_value {
-                            property_parent = Some(pv.clone());
-                        }
-                    }
+                if let Some(p) = parse_property(prop, hierarchy_properties) {
                     properties.push(p);
                 }
             }
@@ -451,9 +554,7 @@ fn flatten_concepts(
             }
         }
 
-        // Determine effective parent code: nesting takes precedence; property
-        // parent is used when there is no nesting parent.
-        let parent_code = nesting_parent.map(str::to_owned).or(property_parent);
+        let parent_code = nesting_parent.map(str::to_owned);
 
         out.push(ParsedConcept {
             code: code.clone(),
@@ -466,32 +567,67 @@ fn flatten_concepts(
 
         // Recurse into nested children.
         if let Some(children) = concept_val["concept"].as_array() {
-            flatten_concepts(children, Some(&code), out);
+            flatten_concepts(children, Some(&code), hierarchy_properties, out);
         }
     }
 }
 
-fn parse_property(prop: &Value) -> Option<ParsedProperty> {
+fn parse_property(
+    prop: &Value,
+    hierarchy_properties: &HierarchyProperties,
+) -> Option<ParsedProperty> {
     let code = prop["code"].as_str()?.to_owned();
     let (value_type, value) = extract_property_value(prop);
     if value.is_empty() {
         return None;
     }
 
-    let is_parent_edge = code == "parent" && value_type == "code";
-    let parent_code_value = if is_parent_edge {
-        Some(value.clone())
-    } else {
-        None
-    };
+    let edge = hierarchy_properties.kind(&code, &value_type);
 
     Some(ParsedProperty {
         code,
         value_type,
         value,
-        is_parent_edge,
-        parent_code_value,
+        edge,
+        edge_code: None,
     })
+}
+
+/// Point each hierarchy property at the stored spelling of the code its
+/// value names, in a code system that is not case sensitive (see
+/// [`CodeSpellings`]). A value that is a code of the resource as written, or
+/// that names none of its codes, is left alone: its concept may be stored
+/// already, or arrive with a later part of a chunked load.
+fn respell_edge_codes(concepts: &mut [ParsedConcept], case_sensitive: Option<bool>) {
+    if case_sensitive == Some(true)
+        || !concepts
+            .iter()
+            .any(|c| c.properties.iter().any(|p| p.edge.is_some()))
+    {
+        return;
+    }
+    let respelled: Vec<(usize, usize, String)> = {
+        let spellings =
+            CodeSpellings::new(concepts.iter().map(|c| c.code.as_str()), case_sensitive);
+        concepts
+            .iter()
+            .enumerate()
+            .flat_map(|(c, concept)| {
+                let spellings = &spellings;
+                concept
+                    .properties
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, property)| property.edge.is_some())
+                    .filter_map(move |(p, property)| {
+                        Some((c, p, spellings.respelled(&property.value)?.to_owned()))
+                    })
+            })
+            .collect()
+    };
+    for (c, p, code) in respelled {
+        concepts[c].properties[p].edge_code = Some(code);
+    }
 }
 
 fn parse_designation(desig: &Value) -> Option<ParsedDesignation> {
@@ -565,6 +701,124 @@ fn parse_value_set(vs: &Value) -> Option<ParsedValueSet> {
 
 // ── ConceptMap parsing ────────────────────────────────────────────────────────
 
+/// The R6 element that R5 maps carry as an extension: a comment on the source
+/// concept of an element.
+const ELEMENT_COMMENT_EXTENSION: &str =
+    "http://hl7.org/fhir/6.0/StructureDefinition/extension-ConceptMap.group.element.comment";
+
+/// Splits `system|version` into its parts.
+fn split_canonical(canonical: &str) -> (String, Option<String>) {
+    match canonical.split_once('|') {
+        Some((url, version)) if !version.is_empty() => (url.to_owned(), Some(version.to_owned())),
+        Some((url, _)) => (url.to_owned(), None),
+        None => (canonical.to_owned(), None),
+    }
+}
+
+/// The first of `keys` that `value` has as a non-empty string.
+fn first_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value[*key].as_str())
+        .filter(|text| !text.is_empty())
+}
+
+/// `group.unmapped` in the stored form: R5 names whatever the map is written
+/// in. `None` when the group has none or its mode is missing.
+fn normalise_unmapped(unmapped: &Value) -> Option<String> {
+    let mode = match unmapped["mode"].as_str()? {
+        // R4 calls it `provided`.
+        "provided" | "use-source-code" => "use-source-code",
+        other => other,
+    };
+    let mut stored = serde_json::Map::new();
+    stored.insert("mode".into(), Value::String(mode.to_owned()));
+    for (key, sources) in [
+        ("code", &["code"][..]),
+        ("display", &["display"][..]),
+        ("relationship", &["relationship", "equivalence"][..]),
+        ("valueSet", &["valueSet"][..]),
+        ("otherMap", &["otherMap", "url"][..]),
+    ] {
+        if let Some(text) = first_str(unmapped, sources) {
+            stored.insert(key.into(), Value::String(text.to_owned()));
+        }
+    }
+    Some(Value::Object(stored).to_string())
+}
+
+/// The comment on the source concept of an element: `comment` (R6), or the
+/// extension R5 maps carry it in.
+fn element_comment(element: &Value) -> Option<&str> {
+    first_str(element, &["comment"]).or_else(|| {
+        element["extension"].as_array()?.iter().find_map(|ext| {
+            (ext["url"].as_str() == Some(ELEMENT_COMMENT_EXTENSION))
+                .then(|| ext["valueString"].as_str())
+                .flatten()
+        })
+    })
+}
+
+/// `target.dependsOn` / `target.product` in the stored form: each entry an
+/// object with `attribute` (a URI where the map gives one) and the value
+/// under its `value[x]` name.
+///
+/// R5 writes `attribute` (a code `ConceptMap.additionalAttribute` defines,
+/// with its URI) and `value[x]`; R4 writes `property`, `system`, `value` and
+/// `display`, where a value with a system is a Coding and one without a
+/// string.
+fn normalise_attributes(list: &Value, cm: &Value) -> Vec<Value> {
+    let Some(entries) = list.as_array() else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let mut stored = serde_json::Map::new();
+            if let Some(code) = entry["attribute"].as_str() {
+                let uri = cm["additionalAttribute"]
+                    .as_array()
+                    .and_then(|defined| {
+                        defined
+                            .iter()
+                            .find(|attribute| attribute["code"].as_str() == Some(code))
+                    })
+                    .and_then(|attribute| attribute["uri"].as_str());
+                stored.insert(
+                    "attribute".into(),
+                    Value::String(uri.unwrap_or(code).into()),
+                );
+            } else if let Some(property) = entry["property"].as_str() {
+                stored.insert("attribute".into(), Value::String(property.into()));
+            }
+            let typed = entry.as_object()?.iter().find(|(key, _)| {
+                key.strip_prefix("value")
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(char::is_uppercase)
+                    && key.as_str() != "valueSet"
+            });
+            if let Some((key, value)) = typed {
+                stored.insert(key.clone(), value.clone());
+            } else if let Some(value) = entry["value"].as_str() {
+                match entry["system"].as_str() {
+                    Some(system) => {
+                        let mut coding = serde_json::Map::new();
+                        coding.insert("system".into(), Value::String(system.into()));
+                        coding.insert("code".into(), Value::String(value.into()));
+                        if let Some(display) = entry["display"].as_str() {
+                            coding.insert("display".into(), Value::String(display.into()));
+                        }
+                        stored.insert("valueCoding".into(), Value::Object(coding));
+                    }
+                    None => {
+                        stored.insert("valueString".into(), Value::String(value.into()));
+                    }
+                }
+            }
+            (!stored.is_empty()).then_some(Value::Object(stored))
+        })
+        .collect()
+}
+
 fn parse_concept_map(cm: &Value) -> Option<ParsedConceptMap> {
     let url = cm["url"].as_str()?;
 
@@ -573,61 +827,169 @@ fn parse_concept_map(cm: &Value) -> Option<ParsedConceptMap> {
         .map(str::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let source_uri = cm["sourceUri"]
-        .as_str()
-        .or_else(|| cm["sourceScope"].as_str())
-        .map(str::to_owned);
+    // The value set the map is about on each side: `sourceScope[x]` in R5,
+    // `source[x]` in R4.
+    let source_uri = first_str(
+        cm,
+        &[
+            "sourceScopeUri",
+            "sourceScopeCanonical",
+            "sourceUri",
+            "sourceCanonical",
+            "sourceScope",
+        ],
+    )
+    .map(str::to_owned);
 
-    let target_uri = cm["targetUri"]
-        .as_str()
-        .or_else(|| cm["targetScope"].as_str())
-        .map(str::to_owned);
+    let target_uri = first_str(
+        cm,
+        &[
+            "targetScopeUri",
+            "targetScopeCanonical",
+            "targetUri",
+            "targetCanonical",
+            "targetScope",
+        ],
+    )
+    .map(str::to_owned);
 
+    let mut parsed_groups: Vec<ParsedMapGroup> = Vec::new();
     let mut elements: Vec<ParsedMapElement> = Vec::new();
     let empty = vec![];
     let groups = cm["group"].as_array().unwrap_or(&empty);
 
+    // Two groups are one only when they agree in both systems and both
+    // versions: a map may hold a group per version of a code system (#4262).
+
     for group in groups {
-        let source_system = group["source"].as_str().unwrap_or("").to_owned();
-        let target_system = group["target"].as_str().unwrap_or("").to_owned();
+        let (source_system, source_in_canonical) =
+            split_canonical(group["source"].as_str().unwrap_or(""));
+        let (target_system, target_in_canonical) =
+            split_canonical(group["target"].as_str().unwrap_or(""));
+        let source_version =
+            source_in_canonical.or_else(|| first_str(group, &["sourceVersion"]).map(str::to_owned));
+        let target_version =
+            target_in_canonical.or_else(|| first_str(group, &["targetVersion"]).map(str::to_owned));
+        let unmapped = normalise_unmapped(&group["unmapped"]);
+        match parsed_groups.iter_mut().find(|g| {
+            g.source_system == source_system
+                && g.target_system == target_system
+                && g.source_version == source_version
+                && g.target_version == target_version
+        }) {
+            Some(known) => {
+                if known.unmapped.is_none() {
+                    known.unmapped = unmapped;
+                }
+            }
+            None => parsed_groups.push(ParsedMapGroup {
+                source_system: source_system.clone(),
+                target_system: target_system.clone(),
+                source_version: source_version.clone(),
+                target_version: target_version.clone(),
+                unmapped,
+            }),
+        }
         let group_elements = group["element"].as_array().unwrap_or(&empty);
 
         for element in group_elements {
             let raw_source_code = element["code"].as_str().unwrap_or("").to_owned();
+            let source_value_set = if raw_source_code.is_empty() {
+                first_str(element, &["valueSet"])
+            } else {
+                None
+            };
+            if raw_source_code.is_empty() && source_value_set.is_none() {
+                continue;
+            }
             let targets = element["target"].as_array().unwrap_or(&empty);
 
             // HL7 terminology package sometimes encodes multiple source codes as a
             // comma-separated string (e.g. "unconfirmed, provisional"). Split them
             // so each code gets its own row in concept_map_elements.
-            let source_codes: Vec<String> = raw_source_code
+            let mut source_codes: Vec<String> = raw_source_code
                 .split(',')
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
+            if source_value_set.is_some() {
+                source_codes = vec![String::new()];
+            }
+
+            let mut base = serde_json::Map::new();
+            if let Some(comment) = element_comment(element) {
+                base.insert("sourceComment".into(), Value::String(comment.to_owned()));
+            }
+            if let Some(value_set) = source_value_set {
+                base.insert("sourceValueSet".into(), Value::String(value_set.to_owned()));
+            }
+            if let Some(version) = &source_version {
+                base.insert("sourceVersion".into(), Value::String(version.clone()));
+            }
+            if let Some(version) = &target_version {
+                base.insert("targetVersion".into(), Value::String(version.clone()));
+            }
+
+            let mut push =
+                |target_code: &str, equivalence: &str, extra: serde_json::Map<String, Value>| {
+                    let extra = (!extra.is_empty()).then(|| Value::Object(extra).to_string());
+                    for source_code in &source_codes {
+                        elements.push(ParsedMapElement {
+                            source_system: source_system.clone(),
+                            source_code: source_code.clone(),
+                            target_system: target_system.clone(),
+                            target_code: target_code.to_owned(),
+                            equivalence: equivalence.to_owned(),
+                            extra: extra.clone(),
+                        });
+                    }
+                };
+
+            // "This code has no mapping" is R5's `noMap` on the element, and
+            // in R4 a target whose equivalence is `unmatched`.
+            let mut no_map = element["noMap"].as_bool() == Some(true);
 
             for target in targets {
-                let target_code = target["code"].as_str().unwrap_or("").to_owned();
+                let target_code = target["code"].as_str().unwrap_or("");
                 // R4 uses `equivalence`; R5 uses `relationship`. Accept either so
                 // ConceptMap fixtures from either FHIR version import correctly.
                 let equivalence = target["equivalence"]
                     .as_str()
                     .or_else(|| target["relationship"].as_str())
-                    .unwrap_or("equivalent")
-                    .to_owned();
-
-                if raw_source_code.is_empty() || target_code.is_empty() {
+                    .unwrap_or("equivalent");
+                if equivalence == "unmatched" {
+                    no_map = true;
+                    continue;
+                }
+                let target_value_set = if target_code.is_empty() {
+                    first_str(target, &["valueSet"])
+                } else {
+                    None
+                };
+                if target_code.is_empty() && target_value_set.is_none() {
                     continue;
                 }
 
-                for source_code in &source_codes {
-                    elements.push(ParsedMapElement {
-                        source_system: source_system.clone(),
-                        source_code: source_code.clone(),
-                        target_system: target_system.clone(),
-                        target_code: target_code.clone(),
-                        equivalence: equivalence.clone(),
-                    });
+                let mut extra = base.clone();
+                if let Some(value_set) = target_value_set {
+                    extra.insert("targetValueSet".into(), Value::String(value_set.to_owned()));
                 }
+                if let Some(comment) = first_str(target, &["comment"]) {
+                    extra.insert("targetComment".into(), Value::String(comment.to_owned()));
+                }
+                for key in ["dependsOn", "product"] {
+                    let attributes = normalise_attributes(&target[key], cm);
+                    if !attributes.is_empty() {
+                        extra.insert(key.into(), Value::Array(attributes));
+                    }
+                }
+                push(target_code, equivalence, extra);
+            }
+
+            if no_map {
+                let mut extra = base.clone();
+                extra.insert("noMap".into(), Value::Bool(true));
+                push("", "unmatched", extra);
             }
         }
     }
@@ -641,6 +1003,7 @@ fn parse_concept_map(cm: &Value) -> Option<ParsedConceptMap> {
         source_uri,
         target_uri,
         status: cm["status"].as_str().unwrap_or("active").to_owned(),
+        groups: parsed_groups,
         elements,
         resource_json: cm.clone(),
         authority_rank: AUTHORITY_UNKNOWN,
@@ -652,6 +1015,85 @@ fn parse_concept_map(cm: &Value) -> Option<ParsedConceptMap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_invalid_element_name_finds_nested_keys() {
+        let valid = serde_json::json!({
+            "resourceType": "CodeSystem",
+            "_status": {"extension": [{"url": "http://example.org/e", "valueString": "x"}]},
+            "concept": [{"code": "a", "property": [{"code": "p", "valueCode": "v"}]}]
+        });
+        assert_eq!(first_invalid_element_name(&valid), None);
+
+        let top = serde_json::json!({"resourceType": "CodeSystem", "not a name": "x"});
+        assert_eq!(first_invalid_element_name(&top), Some("not a name"));
+
+        let nested = serde_json::json!({
+            "resourceType": "CodeSystem",
+            "concept": [{"code": "a"}, {"code": "b", "designation": [{"a/><b": 1}]}]
+        });
+        assert_eq!(first_invalid_element_name(&nested), Some("a/><b"));
+
+        let empty = serde_json::json!({"resourceType": "ValueSet", "compose": {"": true}});
+        assert_eq!(first_invalid_element_name(&empty), Some(""));
+    }
+
+    #[test]
+    fn parse_bundle_skips_a_resource_with_a_key_that_is_not_an_element_name() {
+        let data = serde_json::to_vec(&serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [
+                {"resource": {
+                    "resourceType": "CodeSystem",
+                    "id": "bad",
+                    "url": "http://example.org/bad",
+                    "a/><injected": {"c": 1}
+                }},
+                {"resource": {
+                    "resourceType": "ValueSet",
+                    "id": "bad-vs",
+                    "url": "http://example.org/bad-vs",
+                    "compose": {"include": [{"system": "http://example.org/bad", "1st": true}]}
+                }},
+                {"resource": {
+                    "resourceType": "CodeSystem",
+                    "id": "good",
+                    "url": "http://example.org/good"
+                }},
+                {"resource": {"resourceType": "Patient", "id": "p", "not a name": 1}}
+            ]
+        }))
+        .unwrap();
+        let parsed = parse_bundle(&data).unwrap();
+        assert_eq!(parsed.code_systems.len(), 1);
+        assert_eq!(parsed.code_systems[0].id, "good");
+        assert!(parsed.value_sets.is_empty());
+        assert_eq!(parsed.parse_errors.len(), 2, "{:?}", parsed.parse_errors);
+        assert!(parsed.parse_errors[0].contains("CodeSystem 'bad' skipped"));
+        assert!(parsed.parse_errors[0].contains("a/><injected"));
+        assert!(parsed.parse_errors[1].contains("ValueSet 'bad-vs' skipped"));
+        assert!(parsed.parse_errors[1].contains("\"1st\""));
+    }
+
+    #[test]
+    fn an_overlong_invalid_key_is_quoted_truncated() {
+        let key = "x ".repeat(500);
+        let mut resource = serde_json::json!({
+            "resourceType": "CodeSystem",
+            "id": "long",
+            "url": "http://example.org/long"
+        });
+        resource[key.as_str()] = Value::Bool(true);
+        let data = serde_json::to_vec(&serde_json::json!({
+            "resourceType": "Bundle",
+            "entry": [{"resource": resource}]
+        }))
+        .unwrap();
+        let parsed = parse_bundle(&data).unwrap();
+        assert_eq!(parsed.parse_errors.len(), 1);
+        assert!(parsed.parse_errors[0].len() < 200);
+    }
 
     fn minimal_bundle() -> &'static [u8] {
         br#"{
@@ -838,13 +1280,110 @@ mod tests {
         let parsed = parse_bundle(data).unwrap();
         let cs = &parsed.code_systems[0];
         let child = cs.concepts.iter().find(|c| c.code == "CHILD").unwrap();
-        assert_eq!(child.parent_code.as_deref(), Some("ROOT"));
+        assert_eq!(child.parent_code, None);
+        assert_eq!(child.edges().collect::<Vec<_>>(), [("ROOT", "CHILD")]);
         let parent_prop = child
             .properties
             .iter()
             .find(|p| p.code == "parent")
             .unwrap();
-        assert!(parent_prop.is_parent_edge);
+        assert_eq!(parent_prop.edge, Some(EdgeKind::Parent));
+    }
+
+    /// The edges of every concept of a code system, sorted.
+    fn edges_of(code_system: Value) -> Vec<(String, String)> {
+        let parsed = parse_code_system_value(&code_system).unwrap();
+        let mut edges: Vec<(String, String)> = parsed
+            .concepts
+            .iter()
+            .flat_map(|c| c.edges())
+            .map(|(parent, child)| (parent.to_owned(), child.to_owned()))
+            .collect();
+        edges.sort();
+        edges.dedup();
+        edges
+    }
+
+    fn pairs(edges: &[(&str, &str)]) -> Vec<(String, String)> {
+        edges
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.to_string()))
+            .collect()
+    }
+
+    /// A property declared with the standard `parent` uri states the
+    /// hierarchy under any code, once per value: a concept has as many
+    /// parents as it states.
+    #[test]
+    fn a_property_declared_as_the_parent_property_states_edges() {
+        let edges = edges_of(serde_json::json!({
+            "resourceType": "CodeSystem", "url": "http://example.org/cs",
+            "property": [{
+                "code": "subsumedBy", "type": "code",
+                "uri": "http://hl7.org/fhir/concept-properties#parent"
+            }],
+            "concept": [
+                {"code": "A"}, {"code": "B"},
+                {"code": "C", "property": [
+                    {"code": "subsumedBy", "valueCode": "A"},
+                    {"code": "subsumedBy", "valueCode": "B"},
+                    {"code": "other", "valueCode": "A"}
+                ]}
+            ]
+        }));
+        assert_eq!(edges, pairs(&[("A", "C"), ("B", "C")]));
+    }
+
+    /// `child` properties, nesting and `parent` properties add up.
+    #[test]
+    fn nesting_and_both_properties_are_one_hierarchy() {
+        let edges = edges_of(serde_json::json!({
+            "resourceType": "CodeSystem", "url": "http://example.org/cs",
+            "concept": [
+                {"code": "A", "property": [{"code": "child", "valueCode": "D"}],
+                 "concept": [{"code": "B"}]},
+                {"code": "C", "property": [{"code": "parent", "valueCode": "A"}]},
+                {"code": "D", "property": [
+                    {"code": "parent", "valueCode": "A"},
+                    {"code": "parent", "valueCode": "D"}
+                ]}
+            ]
+        }));
+        assert_eq!(edges, pairs(&[("A", "B"), ("A", "C"), ("A", "D")]));
+    }
+
+    /// In a code system that is not case sensitive a property value names
+    /// the concept whatever case it is written in; the edge carries the
+    /// stored spelling and the property keeps its value.
+    #[test]
+    fn an_edge_carries_the_stored_spelling_of_its_code() {
+        let code_system = |case_sensitive: Value| {
+            let mut cs = serde_json::json!({
+                "resourceType": "CodeSystem", "url": "http://example.org/cs",
+                "concept": [
+                    {"code": "Top", "property": [{"code": "child", "valueCode": "LEAF"}]},
+                    {"code": "Kid", "property": [{"code": "parent", "valueCode": "TOP"}]},
+                    {"code": "Leaf"}
+                ]
+            });
+            if !case_sensitive.is_null() {
+                cs["caseSensitive"] = case_sensitive;
+            }
+            cs
+        };
+        for case_sensitive in [Value::Null, Value::Bool(false)] {
+            assert_eq!(
+                edges_of(code_system(case_sensitive)),
+                pairs(&[("Top", "Kid"), ("Top", "Leaf")])
+            );
+        }
+        assert_eq!(
+            edges_of(code_system(Value::Bool(true))),
+            pairs(&[("TOP", "Kid"), ("Top", "LEAF")])
+        );
+        let parsed = parse_code_system_value(&code_system(Value::Bool(false))).unwrap();
+        let kid = parsed.concepts.iter().find(|c| c.code == "Kid").unwrap();
+        assert_eq!(kid.properties[0].value, "TOP");
     }
 
     #[test]
@@ -908,16 +1447,17 @@ mod tests {
             "userSelected": true,
             "extension": [{"url": "http://example.org/note", "valueString": "detail"}]
         });
-        let property = parse_property(&serde_json::json!({
-            "code": "maps-to", "valueCoding": coding
-        }))
+        let property = parse_property(
+            &serde_json::json!({"code": "maps-to", "valueCoding": coding}),
+            &HierarchyProperties::default(),
+        )
         .unwrap();
         assert_eq!(property.value_type, "Coding");
         assert_eq!(
             serde_json::from_str::<Value>(&property.value).unwrap(),
             coding
         );
-        assert!(!property.is_parent_edge);
+        assert_eq!(property.edge, None);
     }
 
     #[test]
@@ -930,11 +1470,129 @@ mod tests {
             serde_json::json!([]),
         ] {
             assert!(
-                parse_property(&serde_json::json!({
-                    "code": "maps-to", "valueCoding": value
-                }))
+                parse_property(
+                    &serde_json::json!({"code": "maps-to", "valueCoding": value}),
+                    &HierarchyProperties::default(),
+                )
                 .is_none()
             );
         }
+    }
+
+    // ── ConceptMap groups, `unmapped`, noMap and value sets (#4129) ───────────
+
+    fn map_extra(element: &ParsedMapElement) -> Value {
+        element
+            .extra
+            .as_deref()
+            .map(|text| serde_json::from_str(text).unwrap())
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn concept_map_groups_keep_their_versions_and_unmapped() {
+        let cm = parse_concept_map_value(&serde_json::json!({
+            "resourceType": "ConceptMap",
+            "url": "http://example.org/cm",
+            "sourceScopeUri": "http://example.org/vs/source",
+            "targetScopeCanonical": "http://example.org/vs/target|2",
+            "group": [
+                {"source": "http://example.org/a|1.0", "target": "http://example.org/b",
+                 "element": [{"code": "a1", "target": [{"code": "b1", "relationship": "equivalent"}]}],
+                 "unmapped": {"mode": "fixed", "code": "b9", "display": "Nine",
+                              "relationship": "related-to"}},
+                {"source": "http://example.org/c", "sourceVersion": "3",
+                 "target": "http://example.org/b", "targetVersion": "4",
+                 "element": [{"code": "c1", "target": [{"code": "b1", "equivalence": "wider"}]}],
+                 "unmapped": {"mode": "provided"}},
+                {"source": "http://example.org/d", "target": "http://example.org/b",
+                 "unmapped": {"mode": "other-map", "url": "http://example.org/other"}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            cm.source_uri.as_deref(),
+            Some("http://example.org/vs/source")
+        );
+        assert_eq!(
+            cm.target_uri.as_deref(),
+            Some("http://example.org/vs/target|2")
+        );
+        assert_eq!(cm.groups.len(), 3);
+
+        let unmapped = |group: &ParsedMapGroup| -> Value {
+            serde_json::from_str(group.unmapped.as_deref().unwrap()).unwrap()
+        };
+        assert_eq!(cm.groups[0].source_system, "http://example.org/a");
+        assert_eq!(cm.groups[0].source_version.as_deref(), Some("1.0"));
+        assert_eq!(
+            unmapped(&cm.groups[0]),
+            serde_json::json!({"mode": "fixed", "code": "b9", "display": "Nine",
+                               "relationship": "related-to"})
+        );
+        // R4 names: `sourceVersion`, and `provided` for `use-source-code`.
+        assert_eq!(cm.groups[1].source_version.as_deref(), Some("3"));
+        assert_eq!(cm.groups[1].target_version.as_deref(), Some("4"));
+        assert_eq!(
+            unmapped(&cm.groups[1]),
+            serde_json::json!({"mode": "use-source-code"})
+        );
+        // R4 names the other map `url`. A group without elements is kept.
+        assert_eq!(
+            unmapped(&cm.groups[2]),
+            serde_json::json!({"mode": "other-map", "otherMap": "http://example.org/other"})
+        );
+        // The code system URLs of the element rows carry no version.
+        assert_eq!(cm.elements[0].source_system, "http://example.org/a");
+    }
+
+    #[test]
+    fn concept_map_elements_keep_no_map_comments_and_value_sets() {
+        let cm = parse_concept_map_value(&serde_json::json!({
+            "resourceType": "ConceptMap",
+            "url": "http://example.org/cm",
+            "group": [{
+                "source": "http://example.org/a", "target": "http://example.org/b",
+                "element": [
+                    {"code": "none", "noMap": true, "comment": "nothing fits"},
+                    {"code": "old-none", "target": [{"equivalence": "unmatched"}]},
+                    {"code": "set", "target": [
+                        {"valueSet": "http://example.org/vs/b", "relationship": "equivalent",
+                         "comment": "any of them"}]},
+                    {"valueSet": "http://example.org/vs/a",
+                     "target": [{"code": "b1", "relationship": "equivalent"}]}
+                ]
+            }]
+        }))
+        .unwrap();
+        let row = |source: &str| {
+            cm.elements
+                .iter()
+                .find(|element| element.source_code == source)
+                .unwrap_or_else(|| panic!("no row for {source}"))
+        };
+
+        assert_eq!(row("none").target_code, "");
+        assert_eq!(map_extra(row("none"))["noMap"], true);
+        assert_eq!(map_extra(row("none"))["sourceComment"], "nothing fits");
+        // R4 states "no mapping" as a target with `unmatched`.
+        assert_eq!(row("old-none").target_code, "");
+        assert_eq!(map_extra(row("old-none"))["noMap"], true);
+
+        assert_eq!(row("set").target_code, "");
+        assert_eq!(
+            map_extra(row("set"))["targetValueSet"],
+            "http://example.org/vs/b"
+        );
+        assert_eq!(map_extra(row("set"))["targetComment"], "any of them");
+
+        let by_set = row("");
+        assert_eq!(by_set.target_code, "b1");
+        assert_eq!(
+            map_extra(by_set)["sourceValueSet"],
+            "http://example.org/vs/a"
+        );
+        // A plain mapping needs no `extra`.
+        assert_eq!(cm.elements.len(), 4);
     }
 }

@@ -9,8 +9,25 @@ use crate::schema::FhirSchema;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Drop a FHIR `|version` suffix (`url|4.0.1` → `url`).
+///
+/// The IG Publisher's `pin-canonicals` parameter rewrites a canonical to
+/// `url|version` when an IG is published with `pin-all` (the tools IG
+/// recommends it; the default is `pin-none`). The registry indexes the core
+/// packs under the unversioned canonical, so lookup accepts both. An exact
+/// key still wins. A `#fragment` with no `|` is left intact; a fragment after
+/// the version is dropped with it, because the registry keys schemas rather
+/// than elements.
+pub fn strip_canonical_version(reference: &str) -> &str {
+    match reference.split_once('|') {
+        Some((url, _)) => url,
+        None => reference,
+    }
+}
+
 /// Resolves a schema reference — a bare name (`"Patient"`) or a canonical URL
-/// (`"http://hl7.org/fhir/StructureDefinition/Patient"`) — to a schema.
+/// (`"http://hl7.org/fhir/StructureDefinition/Patient"`, with or without a
+/// `|version` suffix) — to a schema.
 pub trait SchemaResolver: Send + Sync {
     /// Returns the schema, or `None` if the reference is unknown.
     fn resolve(&self, reference: &str) -> Option<Arc<FhirSchema>>;
@@ -63,6 +80,17 @@ impl SchemaRegistry {
         self.map.is_empty()
     }
 
+    /// Remove the schema `reference` resolves to, under every key it is
+    /// registered with (its aliases included). Returns `false` when
+    /// `reference` resolves to nothing.
+    pub fn remove(&mut self, reference: &str) -> bool {
+        let Some(schema) = self.map.get(reference).cloned() else {
+            return false;
+        };
+        self.map.retain(|_, held| !Arc::ptr_eq(held, &schema));
+        true
+    }
+
     /// Insert a schema under an explicit key, plus its `url`/`name` aliases.
     ///
     /// The explicit key wins on collision (later inserts overwrite earlier
@@ -100,6 +128,21 @@ impl SchemaRegistry {
         }
     }
 
+    /// Insert a schema under its canonical `url` only.
+    ///
+    /// Unlike [`Self::insert`], the schema's `name` is not indexed, so the
+    /// schema is never returned for a bare type or resource name. Returns
+    /// `false` (and stores nothing) if the schema carries no `url`.
+    pub fn insert_by_url(&mut self, schema: FhirSchema) -> bool {
+        match schema.url.clone() {
+            Some(url) => {
+                self.map.insert(url, Arc::new(schema));
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Build a registry from `(key, schema)` pairs.
     pub fn from_named(iter: impl IntoIterator<Item = (String, FhirSchema)>) -> Self {
         let mut reg = Self::new();
@@ -112,7 +155,15 @@ impl SchemaRegistry {
 
 impl SchemaResolver for SchemaRegistry {
     fn resolve(&self, reference: &str) -> Option<Arc<FhirSchema>> {
-        self.map.get(reference).cloned()
+        if let Some(schema) = self.map.get(reference) {
+            return Some(Arc::clone(schema));
+        }
+        let bare = strip_canonical_version(reference);
+        if bare != reference {
+            self.map.get(bare).cloned()
+        } else {
+            None
+        }
     }
 }
 
@@ -162,6 +213,68 @@ mod tests {
         assert!(Arc::ptr_eq(&by_key, &by_url));
         assert!(Arc::ptr_eq(&by_key, &by_name));
         assert!(reg.resolve("nope").is_none());
+    }
+
+    #[test]
+    fn resolves_versioned_canonical_to_unversioned_url() {
+        let mut reg = SchemaRegistry::new();
+        reg.insert(named("Patient"));
+        let bare = reg
+            .resolve("http://example.org/Patient")
+            .expect("unversioned");
+        let versioned = reg
+            .resolve("http://example.org/Patient|4.0.1")
+            .expect("versioned canonical");
+        assert!(Arc::ptr_eq(&bare, &versioned));
+        // `url|version#fragment` names an element of the pinned definition.
+        // The registry keys schemas, so the fragment is dropped with the version.
+        assert!(
+            reg.resolve("http://example.org/Patient|4.0.1#Patient.id")
+                .is_some()
+        );
+        assert!(reg.resolve("http://example.org/missing|4.0.1").is_none());
+        // A fragment with no version is a different key, not a version suffix.
+        assert!(
+            reg.resolve("http://example.org/Patient#Patient.id")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_exact_versioned_key_wins_over_the_unversioned_fallback() {
+        let mut reg = SchemaRegistry::new();
+        reg.insert(named("Patient"));
+        assert!(reg.insert_by_url(FhirSchema {
+            name: Some("Patient401".to_string()),
+            url: Some("http://example.org/Patient|4.0.1".to_string()),
+            ..Default::default()
+        }));
+        assert_eq!(
+            reg.resolve("http://example.org/Patient|4.0.1")
+                .and_then(|s| s.name.clone())
+                .as_deref(),
+            Some("Patient401")
+        );
+        let bare = reg.resolve("http://example.org/Patient").unwrap();
+        let other = reg.resolve("http://example.org/Patient|4.0.2").unwrap();
+        assert!(Arc::ptr_eq(&bare, &other));
+    }
+
+    #[test]
+    fn insert_by_url_does_not_index_the_name() {
+        let mut reg = SchemaRegistry::new();
+        assert!(reg.insert_by_url(named("Patient")));
+        assert!(reg.resolve("http://example.org/Patient").is_some());
+        assert!(reg.resolve("Patient").is_none());
+        assert_eq!(reg.len(), 1);
+
+        let nameless_url = FhirSchema {
+            name: Some("Patient".to_string()),
+            ..Default::default()
+        };
+        assert!(!reg.insert_by_url(nameless_url));
+        assert!(reg.resolve("Patient").is_none());
+        assert_eq!(reg.len(), 1);
     }
 
     #[test]
@@ -244,5 +357,64 @@ mod extension_catalogue_tests {
                 .is_empty(),
             "element-scoped contexts populated"
         );
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    fn schema(name: &str) -> FhirSchema {
+        FhirSchema {
+            name: Some(name.to_string()),
+            url: Some(format!("http://example.org/{name}")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn remove_drops_every_alias_of_the_schema() {
+        let mut reg = SchemaRegistry::new();
+        assert!(reg.insert(schema("Gold")));
+        assert!(reg.insert(schema("Silver")));
+
+        assert!(reg.remove("http://example.org/Gold"));
+
+        assert!(reg.resolve("http://example.org/Gold").is_none());
+        assert!(reg.resolve("Gold").is_none());
+        assert!(reg.resolve("http://example.org/Silver").is_some());
+        assert!(reg.resolve("Silver").is_some());
+    }
+
+    #[test]
+    fn remove_leaves_a_key_another_schema_took_over() {
+        let mut reg = SchemaRegistry::new();
+        assert!(reg.insert(schema("Gold")));
+        reg.insert_named(
+            "Gold",
+            FhirSchema {
+                url: Some("http://example.org/Other".to_string()),
+                ..Default::default()
+            },
+        );
+
+        assert!(reg.remove("http://example.org/Gold"));
+
+        assert!(reg.resolve("http://example.org/Gold").is_none());
+        assert_eq!(
+            reg.resolve("Gold").and_then(|s| s.url.clone()).as_deref(),
+            Some("http://example.org/Other")
+        );
+    }
+
+    #[test]
+    fn remove_of_an_unknown_reference_changes_nothing() {
+        let mut reg = SchemaRegistry::new();
+        assert!(reg.insert(schema("Gold")));
+        let before = reg.len();
+
+        assert!(!reg.remove("http://example.org/Nope"));
+
+        assert_eq!(reg.len(), before);
     }
 }

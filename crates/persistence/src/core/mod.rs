@@ -8,8 +8,6 @@
 //! - [`InstanceHistoryProvider`], [`TypeHistoryProvider`], [`SystemHistoryProvider`] - History access
 //! - [`SearchProvider`], [`MultiTypeSearchProvider`] - Search capability
 //! - [`Transaction`] - ACID transaction support
-//! - [`CapabilityProvider`] - Summary of a storage's capabilities (not the
-//!   source of `GET /metadata`; see below)
 //!
 //! # Trait Hierarchy
 //!
@@ -61,9 +59,6 @@
 //! }
 //! ```
 //!
-//! [`CapabilityProvider`] is a separate summary type. The REST layer does not
-//! read it, so it does not change what `/metadata` says.
-//!
 //! # Example: Implementing a Storage Backend
 //!
 //! ```ignore
@@ -109,6 +104,7 @@ pub(crate) mod bulk_submit_legacy;
 pub mod bulk_submit_output;
 pub mod bulk_submit_publication;
 pub(crate) mod bulk_submit_receipts;
+pub mod bulk_submit_secrets;
 pub mod bulk_submit_stream;
 pub mod bulk_submit_worker;
 pub mod bundle_conditionals;
@@ -123,6 +119,7 @@ pub mod search;
 pub mod sof_runner;
 pub mod sof_terminology;
 pub mod storage;
+pub mod subscription_authority;
 pub mod tenant_discovery;
 pub mod transaction;
 pub mod user_settings;
@@ -149,8 +146,8 @@ pub use bulk_export_worker::{
 pub use bulk_provider::{BulkProviderStore, StoredProviderSubmission};
 pub use bulk_submit::{
     BatchCommitObserver, BatchCommitted, BatchObserverHandle, BulkEntryOutcome, BulkEntryResult,
-    BulkProcessingOptions, BulkSubmitProvider, BulkSubmitRollbackProvider, ChangeType,
-    EntryCountSummary, EntryResultContinuation, EntryResultCursor, EntryResultPage,
+    BulkProcessingOptions, BulkSubmitProvider, BulkSubmitReceiptMode, BulkSubmitRollbackProvider,
+    ChangeType, EntryCountSummary, EntryResultContinuation, EntryResultCursor, EntryResultPage,
     IMPORT_MODE_PARAMETER_URL, ImportMode, ManifestPhase, ManifestStatus, NdjsonEntry,
     PagedEntryResult, ReceiptListingCursor, StreamProcessingResult, StreamingBulkSubmitProvider,
     SubmissionChange, SubmissionId, SubmissionManifest, SubmissionStatus, SubmissionSummary,
@@ -179,21 +176,24 @@ pub use bundle_conditionals::{
     resolve_conditional_targets, unsupported_conditional_entry,
 };
 pub use capabilities::{
-    CapabilityProvider, GlobalSearchCapabilities, Interaction, ResourceCapabilities,
-    ResourceSearchCapabilities, SearchCapabilityProvider, SearchParamCapability,
-    StorageCapabilities, SystemInteraction, UnsupportedFeatureType, UnsupportedSearchFeature,
+    GlobalSearchCapabilities, ResourceSearchCapabilities, SearchCapabilityProvider,
+    UnsupportedFeatureType, UnsupportedSearchFeature,
 };
 pub use empty_elements::drop_empty_elements;
 pub use history::{
     DifferentialHistoryProvider, HistoryEntry, HistoryMethod, HistoryPage, HistoryParams,
     InstanceHistoryProvider, SystemHistoryProvider, TypeHistoryProvider,
 };
-pub use patch::{PatchError, apply_patch, apply_patch_for_version, decode_bundle_patch_resource};
+pub use patch::{
+    PatchError, StoredContentUse, apply_patch, apply_patch_for_version,
+    decode_bundle_patch_resource, patch_stored_content_use,
+};
 pub use preconditions::{
     EntityTag, EntityTagPrecondition, MalformedPrecondition, bundle_if_match_gate,
     bundle_if_none_exist_gate, bundle_read_result, conditional_if_match_gate,
     delete_under_precondition, if_match_field_satisfied, multiple_matches_entry,
-    not_supported_entry, precondition_failed_entry,
+    not_supported_entry, precondition_failed_entry, update_create_refusal,
+    update_create_refused_diagnostics, update_create_refused_entry,
 };
 pub use search::{
     FullSearchProvider, INCLUDE_TRUNCATION_OUTCOME_ID, IncludeProvider, MAX_ITERATE_INCLUDED,
@@ -203,8 +203,8 @@ pub use search::{
     resolve_includes_iterative,
 };
 pub use sof_runner::{
-    BatchStream, NativeRelation, NativeRelationSource, NativeSqlQuery, RowStream, SofError,
-    SofRunner, ViewFilters, ViewRow,
+    BatchStream, NativeRelation, NativeRelationSource, NativeSqlQuery, PageBound, PeekOrder,
+    ResolveGrant, RowStream, SofError, SofRunner, ViewFilters, ViewRow, ViewSlice,
 };
 pub use storage::{
     ActivityCell, ConditionalCreateResult, ConditionalDeleteResult, ConditionalInteraction,
@@ -212,6 +212,7 @@ pub use storage::{
     ConditionalUpdateResult, DailyResourceCount, PatchFormat, PurgableStorage, ResourceCountDelta,
     ResourceStorage, TenantRecord, WriteMarker, bucket_floor, restore_cas_miss,
 };
+pub use subscription_authority::{SubscriptionAuthority, SubscriptionAuthorityStore};
 pub use tenant_discovery::{
     CountBasis, DiscoveredTenant, DiscoveryCoverage, DiscoveryCursor, DiscoveryRequest,
     PresenceBasis, TenantDataEvidence, TenantDiscovery,

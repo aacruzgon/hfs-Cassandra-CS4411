@@ -95,6 +95,26 @@ page issues an off-origin request.
 back as a cheap `304` while a rebuilt one is always re-fetched rather than served
 stale.
 
+Pages and htmx fragments are served with `Cache-Control: no-store` unless the
+handler sets its own policy, so the browser never redisplays one from its cache
+(for example on Back after sign-out) without asking the server.
+
+Every response of the UI router, assets included, carries
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin` unless the
+handler sets its own value. The browser sends the full `Referer` to `/ui`
+itself, which the version and tenant switchers read to return to the submitting
+page, and none to another origin.
+
+The reads a script makes with `fetch` (FHIR reads, `/_user/settings`, UI
+fragments) pass `cache: "no-store"` (#3765). FHIR responses are served with
+`Cache-Control: no-cache`, and the browser stores them under the URL alone: the
+tenant goes in the `X-Tenant-ID` request header and is not part of the cache
+key, nor is the session. On Back the browser could otherwise answer such a read
+from its cache with rows that are stale or belong to another tenant. A new
+`fetch` without a write method must carry the option;
+`script_reads_skip_the_http_cache` in `tests/router_http.rs` fails if one does
+not.
+
 To update htmx, replace `assets/htmx.min.js` with the new pinned release and
 note the version bump in the commit.
 
@@ -550,7 +570,19 @@ link (`?vd=`/`?lib=`, the artifact's own `name`); nothing answering to the
 reference is `NotFound` (`.tag--failed` "Not found"); a `sql-query` Library
 or any other resource type is `NotATable` (`.tag--failed` "Not a table") —
 distinct messages, since the first is a bad reference and the second names
-something the server itself would refuse to read from. Resolution runs once
+something the server itself would refuse to read from. A canonical storage
+does not hold is looked up on the terminology server
+(`HFS_TERMINOLOGY_SERVER`) with the server's own credentials, so the caller's
+scopes decide what is asked (`terminology_access::TerminologyAccess`, the
+rule `$sql-run` applies): a kind — `ValueSet`, `ConceptMap` — is requested
+and shown only with an unrestricted Search grant on it, no request is made
+for a caller with neither, and a dependency left unanswered for that reason
+is `Withheld` ("Not looked up"), never "Not found". A session the gate
+marked `login::Unverified` — its token was not accepted, or its tenant claim
+is one the FHIR API refuses — is treated as holding neither grant, whatever
+its scopes (#3677). With authentication on
+and no interactive login, no caller can be identified and nothing is looked
+up. Resolution runs once
 per render, is memoized per request by `dep.resource` (a repeated dependency
 never triggers a second lookup), and only ever runs again — on `/run` — when
 the posted `tables_sig` no longer matches; #842/04 extends that signature
@@ -1022,7 +1054,7 @@ cargo run -p helios-hfs   # then open http://127.0.0.1:8080/ui
 | `/ui/editor` | GET | Standalone schema-driven resource editor |
 | `/ui/editor/render` | POST | Applies every structural mutation and re-renders; the document rides with the request. `pane=form` (#843) renders only the guided-form panel — hidden state plus the card, no JSON view — for a host that keeps its own JSON editor (the View Definitions and SQL Query/SQL View Details pages' CodeMirror panes). `hidden` (#840) is a comma-separated list of first-level element names the host neither shows nor lets this endpoint mutate (`content`, for a Library edited as SQL Query/SQL View Details, whose SQL attachment lives in its own card); `legend` (#840) overrides which of the guided-form card's explanatory legends renders (`resource`/`view-definition`/`sql-library`) independently of the document's own `resourceType` — see `editor::Legend` |
 | `/ui/json-view/render` | POST | Renders raw `application/json` as a highlighted, foldable HTML fragment; applies no FHIR semantics and retains no payload |
-| `/ui/editor/expand` | GET | ValueSet expansion, proxied to `HFS_TERMINOLOGY_SERVER` |
+| `/ui/editor/expand` | GET | ValueSet expansion, proxied to `HFS_TERMINOLOGY_SERVER` with the server's own credentials. Made only for a caller who may search `ValueSet` (`terminology_access::TerminologyAccess`, the rule the SQL Library lookup applies): every caller with authentication off, no caller with authentication on and no interactive login, and a signed-in session whose token carries an unrestricted Search grant on `ValueSet`. Any other caller gets `204`, the answer given when no terminology server is configured, and no request is sent (#3773) |
 | `/ui/resources/params` | GET | Per-type search-parameter catalog backing the builder's parameter typeahead (and datalists) |
 | `/ui/search` | GET | Natural-language search — **registered only when NL search is enabled** |
 | `/ui/search-parameters` | GET | SearchParameter viewer (#238): rail, facets, paginated table, detail panel, plus the write half |
@@ -1058,6 +1090,17 @@ falls through to the normal REST surface.
   the loopback address — storage is the source of truth, seeded per provisioned
   tenant. `ConformanceSource` is the seam; `StaticConformanceSource` stands in
   for it in tests.
+- **The two registries are cached per tenant and FHIR version, and only for
+  the tenant the answer was produced for** (#2801). The FHIR API answers a
+  self-call for the tenant in the token's claim and ignores a differing
+  `X-Tenant-ID` unless `HFS_TENANT_STRICT_VALIDATION` is on. So a read is
+  cached under the selected tenant only when that tenant is the one the
+  session's verified token is bound to and the request sent no
+  `Authorization` header of its own (the self-call would forward it). Any
+  other read is fetched for that request and not kept, and its `?refresh=1`
+  drops nothing. With authentication off every read is cached. Handlers pass
+  `RequestTenant::catalog()` to `SpCatalog` and `CompartmentCatalog`,
+  never the bare tenant id.
 - **Dashboard counts and the chart** come from the storage backend through
   `helios_observability::dashboard`, a provider the server registers at startup.
   That keeps this crate free of any persistence dependency for the read path;
@@ -1101,7 +1144,10 @@ falls through to the normal REST surface.
   still applies it
   without JavaScript. With no settings
   store configured, there
-  is nothing to render and every rail opens on its page default instead. The
+  is nothing to render and every rail opens on its page default instead. A
+  page opened by a request from another site shows the selection its URL names
+  and records nothing, neither the rail's `last`/`recent` nor the Home chart
+  selection (#3663). The
   async export workspaces' job lists live there too —
   `byTenant.<tenant>.bulkExport.jobs` and `byTenant.<tenant>.sqlExport.jobs` —
   one member per job, keyed by a locally-generated id, written with the same

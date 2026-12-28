@@ -18,8 +18,9 @@
 //!   returned; unknown resource types or parameters fail closed.
 //!
 //! A per-key sliding-window rate limiter plus a daily ceiling and an input
-//! length cap protect the operator's LLM credentials; limits are
-//! `HFS_NL_SEARCH_*`-configurable.
+//! length cap protect the operator's LLM credentials; a server-wide daily
+//! ceiling on provider calls bounds the total whatever the number of keys.
+//! Limits are `HFS_NL_SEARCH_*`-configurable.
 
 use axum::{
     Json,
@@ -30,14 +31,16 @@ use helios_persistence::core::bulk_submit_input::redact_urls_in;
 use helios_persistence::core::{ResourceStorage, SearchProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::net::IpAddr;
 use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::error::{RestError, RestResult};
-use crate::extractors::{PeerIp, SearchParams, TenantExtractor, UserKey, unknown_search_params};
+use crate::extractors::{
+    PeerIp, RateLimitPeer, SearchParams, TenantExtractor, UserKey, unknown_search_params,
+};
 use crate::fhir_types::get_resource_type_names_for_version;
-use crate::rate_limit::{LimitKind, RateLimiter};
+use crate::rate_limit::{LimitKind, RateKey, RateKeys, RateLimiter};
+use crate::response_body::{ReadError, read_limited, read_prefix};
 use crate::state::AppState;
 
 /// The reviewable system prompt. The live prompt appends the server's real
@@ -133,7 +136,7 @@ where
         });
     }
 
-    let peer = peer.map(|ip| crate::extractors::rate_limit_peer(ip, config.rate_limit_ipv6_prefix));
+    let peer = peer.map(|ip| crate::extractors::rate_limit_peer(ip, config));
     check_rate_limit(
         &rate_limit_key(tenant.tenant_id(), &user, peer),
         config.nl_search_rate_limit,
@@ -158,6 +161,10 @@ where
     // user sees an error. Two calls, hard maximum.
     let mut attempt = 0;
     let response = loop {
+        charge_global_llm_call(
+            &NL_SEARCH_GLOBAL_LIMITER,
+            config.nl_search_global_daily_limit,
+        )?;
         let raw = call_llm(
             &config.nl_search_base_url,
             &api_key,
@@ -289,6 +296,17 @@ fn tool_definition() -> Value {
     })
 }
 
+/// `max_tokens` of the translation request.
+const LLM_MAX_TOKENS: u32 = 1024;
+
+/// Largest 2xx LLM response read, in bytes. An answer of [`LLM_MAX_TOKENS`]
+/// tokens is a few kilobytes of JSON.
+const MAX_LLM_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How much of a non-2xx LLM response is read, in bytes. The rest is not
+/// read.
+const MAX_LLM_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 async fn call_llm(
     base_url: &str,
     api_key: &str,
@@ -298,7 +316,7 @@ async fn call_llm(
 ) -> RestResult<Value> {
     let body = json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": LLM_MAX_TOKENS,
         // Byte-stable system prompt + cache_control: the vocabulary block is
         // large and identical across requests, so provider-side prompt
         // caching applies. The volatile user text stays in messages.
@@ -312,7 +330,10 @@ async fn call_llm(
         "tool_choice": {"type": "tool", "name": "emit_fhir_search"}
     });
 
+    // The request carries the provider key in `x-api-key`, so it goes to the
+    // configured host only.
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| RestError::InternalError {
@@ -331,6 +352,12 @@ async fn call_llm(
         })?;
 
     let status = response.status();
+    if status.is_redirection() {
+        warn!(status = %status, "nl-search LLM answered with a redirect, which is not followed");
+        return Err(RestError::InternalError {
+            message: format!("LLM returned {status}: redirects are not followed"),
+        });
+    }
     // Pass the provider's own back-off through when it gave one; inventing a
     // number here would just be a guess about someone else's limiter.
     let upstream_retry_after = response
@@ -338,16 +365,6 @@ async fn call_llm(
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|e| RestError::InternalError {
-            message: format!(
-                "LLM response was not JSON: {}",
-                redact_urls_in(&e.to_string())
-            ),
-        })?;
-
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(RestError::TooManyRequests {
             message: "The translation service is rate-limited; try again shortly".to_string(),
@@ -356,6 +373,9 @@ async fn call_llm(
     }
     if !status.is_success() {
         warn!(status = %status, "nl-search LLM error");
+        // A body cut short at the read limit is not JSON and names no error.
+        let body = read_prefix(response, MAX_LLM_ERROR_BODY_BYTES).await;
+        let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         return Err(RestError::InternalError {
             message: format!(
                 "LLM returned {status}: {}",
@@ -363,7 +383,22 @@ async fn call_llm(
             ),
         });
     }
-    Ok(payload)
+    let body = read_limited(response, MAX_LLM_RESPONSE_BYTES)
+        .await
+        .map_err(|e| RestError::InternalError {
+            message: match e {
+                ReadError::TooLarge { limit } => {
+                    format!("LLM response is larger than the {limit}-byte limit")
+                }
+                ReadError::Transfer(e) => format!(
+                    "LLM response could not be read: {}",
+                    redact_urls_in(&e.to_string())
+                ),
+            },
+        })?;
+    serde_json::from_slice(&body).map_err(|e| RestError::InternalError {
+        message: format!("LLM response was not JSON: {e}"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -486,13 +521,13 @@ pub fn validate_output(
 /// out a fresh budget per invented tenant. A deployment with neither auth nor
 /// a recorded peer shares one bucket — deliberately the most restrictive
 /// reading, since the operator's LLM credentials are what is being spent.
-fn rate_limit_key(tenant: &str, user: &UserKey, peer: Option<IpAddr>) -> String {
+fn rate_limit_key(tenant: &str, user: &UserKey, peer: Option<RateLimitPeer>) -> RateKeys {
     if !user.is_local() {
-        return format!("{tenant}|{}", user.as_str());
+        return RateKeys::single(format!("{tenant}|{}", user.as_str()));
     }
     match peer {
-        Some(ip) => format!("ip:{ip}"),
-        None => user.as_str().to_string(),
+        Some(peer) => peer.rate_keys(""),
+        None => RateKeys::single(user.as_str().to_string()),
     }
 }
 
@@ -500,7 +535,12 @@ fn rate_limit_key(tenant: &str, user: &UserKey, peer: Option<IpAddr>) -> String 
 /// with any other rate-limited endpoint.
 static NL_SEARCH_LIMITER: RateLimiter = RateLimiter::new();
 
-fn check_rate_limit(key: &str, limit: u32, window: Duration, daily_limit: u32) -> RestResult<()> {
+fn check_rate_limit(
+    key: &(impl RateKey + ?Sized),
+    limit: u32,
+    window: Duration,
+    daily_limit: u32,
+) -> RestResult<()> {
     NL_SEARCH_LIMITER
         .check(key, limit, window, daily_limit)
         .map_err(|limited| RestError::TooManyRequests {
@@ -510,6 +550,27 @@ fn check_rate_limit(key: &str, limit: u32, window: Duration, daily_limit: u32) -
                     "Too many natural-language searches; slow down and retry".to_string()
                 }
             },
+            retry_after_secs: Some(limited.retry_after_secs),
+        })
+}
+
+/// One bucket for the whole server: every LLM call this surface makes is
+/// counted here, whichever key the request was admitted under.
+static NL_SEARCH_GLOBAL_LIMITER: RateLimiter = RateLimiter::new();
+
+const GLOBAL_LIMIT_KEY: &str = "global";
+
+/// Counts one LLM call against the server-wide daily ceiling, refusing it
+/// once `daily_limit` calls have been made this UTC day. `0` disables the
+/// ceiling and counts nothing.
+fn charge_global_llm_call(limiter: &RateLimiter, daily_limit: u32) -> RestResult<()> {
+    if daily_limit == 0 {
+        return Ok(());
+    }
+    limiter
+        .check(GLOBAL_LIMIT_KEY, u32::MAX, Duration::ZERO, daily_limit)
+        .map_err(|limited| RestError::TooManyRequests {
+            message: "Server-wide daily natural-language search limit reached".to_string(),
             retry_after_secs: Some(limited.retry_after_secs),
         })
 }
@@ -689,7 +750,10 @@ mod tests {
         use helios_auth::Principal;
         use helios_auth::scope::ScopeSet;
 
-        let addr: IpAddr = "203.0.113.7".parse().unwrap();
+        let addr = crate::extractors::rate_limit_peer(
+            "203.0.113.7".parse().unwrap(),
+            &crate::config::ServerConfig::for_testing(),
+        );
         let authenticated = UserKey::from_principal(&Principal {
             subject: "user-123".to_string(),
             issuer: "https://idp.example.com".to_string(),
@@ -704,12 +768,12 @@ mod tests {
 
         assert_eq!(
             rate_limit_key("acme", &authenticated, Some(addr)),
-            "acme|u2:23:https://idp.example.com:user-123",
+            RateKeys::single("acme|u2:23:https://idp.example.com:user-123".to_string()),
             "an authenticated principal outranks the peer address"
         );
         assert_eq!(
             rate_limit_key("acme", &anonymous, Some(addr)),
-            "ip:203.0.113.7",
+            RateKeys::single("ip:203.0.113.7".to_string()),
             "without auth, callers are separated by peer address"
         );
         // Two authenticated tenants never share a bucket: the tenant is the
@@ -745,6 +809,32 @@ mod tests {
         }
         let err = check_rate_limit(key2, 100, Duration::from_secs(60), 2).unwrap_err();
         assert!(matches!(err, RestError::TooManyRequests { .. }));
+    }
+
+    #[test]
+    fn global_ceiling_refuses_the_call_after_the_last_one_allowed() {
+        let limiter = RateLimiter::new();
+        for _ in 0..3 {
+            charge_global_llm_call(&limiter, 3).unwrap();
+        }
+        match charge_global_llm_call(&limiter, 3).unwrap_err() {
+            RestError::TooManyRequests {
+                retry_after_secs: Some(secs),
+                ..
+            } => assert!((1..=86_400).contains(&secs), "retry after {secs}"),
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
+        assert!(charge_global_llm_call(&limiter, 3).is_err());
+    }
+
+    #[test]
+    fn global_ceiling_of_zero_is_disabled_and_counts_nothing() {
+        let limiter = RateLimiter::new();
+        for _ in 0..50 {
+            charge_global_llm_call(&limiter, 0).unwrap();
+        }
+        charge_global_llm_call(&limiter, 1).unwrap();
+        assert!(charge_global_llm_call(&limiter, 1).is_err());
     }
 
     /// The checked-in prompt carries the abuse-prevention instructions and
@@ -797,5 +887,166 @@ mod tests {
         assert!(!message.contains("SECRET"), "secret leaked: {message}");
         // reqwest names the URL; it is still there, redacted.
         assert!(message.contains("127.0.0.1:1"), "{message}");
+    }
+
+    async fn llm_error(base_url: &str) -> RestError {
+        call_llm(base_url, "sk-API-KEY-SECRET", "model", "system", "text")
+            .await
+            .expect_err("the call fails")
+    }
+
+    const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    #[tokio::test]
+    async fn llm_response_declared_above_the_limit_fails_the_call() {
+        use crate::response_body::test_support::padded;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let limit = MAX_LLM_RESPONSE_BYTES as usize;
+        let answer = json!({"content": [], "stop_reason": "end_turn"});
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&answer, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+
+            if accepted {
+                let payload = call_llm(&server.uri(), "sk-key", "model", "system", "text")
+                    .await
+                    .expect("a response at the limit is read");
+                assert_eq!(payload, answer);
+            } else {
+                let RestError::InternalError { message } = llm_error(&server.uri()).await else {
+                    panic!("expected InternalError");
+                };
+                assert!(
+                    message.contains(&format!("larger than the {limit}-byte limit")),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_llm_response_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let RestError::InternalError { message } = llm_error(&uri).await else {
+            panic!("expected InternalError");
+        };
+
+        assert!(
+            message.contains(&format!(
+                "larger than the {MAX_LLM_RESPONSE_BYTES}-byte limit"
+            )),
+            "{message}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_an_llm_error_body_is_read() {
+        use crate::response_body::test_support::chunked_body_server;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (uri, served) =
+            chunked_body_server("500 Internal Server Error", STREAMED_BODY_BYTES).await;
+        let RestError::InternalError { message } = llm_error(&uri).await else {
+            panic!("expected InternalError");
+        };
+        assert_eq!(message, "LLM returned 500 Internal Server Error: unknown");
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+
+        // An error body within the read limit still names the provider's error.
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+                "error": {"type": "overloaded_error", "message": "Overloaded"},
+                "padding": "x".repeat(MAX_LLM_ERROR_BODY_BYTES / 2)
+            })))
+            .mount(&server)
+            .await;
+        let RestError::InternalError { message } = llm_error(&server.uri()).await else {
+            panic!("expected InternalError");
+        };
+        assert!(message.ends_with(": Overloaded"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn llm_rate_limit_is_passed_on_without_reading_the_body() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "7")
+                    .set_body_string("<html>slow down</html>"),
+            )
+            .mount(&server)
+            .await;
+
+        match llm_error(&server.uri()).await {
+            RestError::TooManyRequests {
+                retry_after_secs, ..
+            } => assert_eq!(retry_after_secs, Some(7)),
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_redirect_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [302u16, 307, 308] {
+            let other = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"content": []})))
+                .mount(&other)
+                .await;
+            // Same origin and another origin alike: no hop is followed.
+            let server = MockServer::start().await;
+            for location in [
+                format!("{}/v1/messages", other.uri()),
+                format!("{}/v2/messages", server.uri()),
+            ] {
+                server.reset().await;
+                Mock::given(wiremock::matchers::any())
+                    .respond_with(
+                        ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+                    )
+                    .mount(&server)
+                    .await;
+
+                let err = call_llm(
+                    &server.uri(),
+                    "sk-API-KEY-SECRET",
+                    "model",
+                    "system",
+                    "text",
+                )
+                .await
+                .expect_err("the redirect is not followed");
+
+                let RestError::InternalError { message } = err else {
+                    panic!("expected InternalError, got {err:?}");
+                };
+                assert!(message.contains(&status.to_string()), "{message}");
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            }
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+        }
     }
 }

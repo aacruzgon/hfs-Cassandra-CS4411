@@ -94,6 +94,7 @@ async fn server() -> TestServer {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = helios_rest::create_app_with_auth(
         backend,
@@ -187,7 +188,13 @@ async fn a_conditional_patch_needs_a_search_grant() {
 
     let patched = patch(WRITE_SEARCH).await;
     assert_eq!(patched.status_code(), StatusCode::OK, "{}", patched.text());
-    assert_eq!(patched.json::<Value>()["active"], true);
+    assert!(patched.text().is_empty(), "{}", patched.text());
+    let stored = server
+        .get("/Patient/p1")
+        .add_header(AUTHORIZATION, bearer(SYSTEM))
+        .await;
+    assert_eq!(stored.status_code(), StatusCode::OK, "{}", stored.text());
+    assert_eq!(stored.json::<Value>()["active"], true);
 }
 
 #[tokio::test]

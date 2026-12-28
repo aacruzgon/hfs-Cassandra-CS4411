@@ -108,6 +108,10 @@ struct MockState {
     list_count: u64,
     /// Every LIST call received, in order.
     recorded_lists: Vec<RecordedList>,
+    /// `(prefix, start_after, continuation_token)` for every
+    /// `list_common_prefixes_page_resuming` call so tests can verify
+    /// `start_after` and `continuation_token` are never combined.
+    recorded_delimited_cursors: Vec<(String, Option<String>, Option<String>)>,
     /// LIST calls on exactly these prefixes fail with the given error, simulating
     /// a permission or transport failure on one listing.
     failing_list_prefixes: HashMap<String, S3ClientError>,
@@ -224,6 +228,14 @@ impl MockS3Client {
     /// Every LIST call received so far, in order.
     fn recorded_lists(&self) -> Vec<RecordedList> {
         self.state.lock().unwrap().recorded_lists.clone()
+    }
+
+    fn recorded_delimited_cursors(&self) -> Vec<(String, Option<String>, Option<String>)> {
+        self.state
+            .lock()
+            .unwrap()
+            .recorded_delimited_cursors
+            .clone()
     }
 
     /// Makes every subsequent LIST call on exactly `prefix` fail with `error`.
@@ -644,26 +656,111 @@ impl S3Api for MockS3Client {
         start_after: Option<&str>,
         max_keys: Option<i32>,
     ) -> Result<DelimitedListPage, S3ClientError> {
+        self.list_common_prefixes_page_resuming(
+            bucket,
+            prefix,
+            delimiter,
+            start_after.map(super::client::DelimitedListCursor::StartAfter),
+            max_keys,
+        )
+        .await
+    }
+
+    async fn list_common_prefixes_page_resuming(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: &str,
+        cursor: Option<super::client::DelimitedListCursor<'_>>,
+        max_keys: Option<i32>,
+    ) -> Result<DelimitedListPage, S3ClientError> {
+        use super::client::DelimitedListCursor;
+
+        let (start_after_arg, token_arg) = match cursor {
+            None => (None, None),
+            Some(DelimitedListCursor::StartAfter(sa)) => (Some(sa), None),
+            Some(DelimitedListCursor::ContinuationToken(tok)) => (None, Some(tok)),
+        };
+
         let mut state = self.state.lock().unwrap();
+        state.recorded_delimited_cursors.push((
+            prefix.to_string(),
+            start_after_arg.map(str::to_string),
+            token_arg.map(str::to_string),
+        ));
         Self::record_list(
             &mut state,
             RecordedList {
                 prefix: prefix.to_string(),
                 delimiter: Some(delimiter.to_string()),
-                start_after: start_after.map(str::to_string),
+                start_after: start_after_arg.map(str::to_string),
                 max_keys,
             },
         )?;
         if !state.buckets.contains(bucket) {
             return Err(S3ClientError::BucketNotFound(bucket.to_string()));
         }
+
+        // Emulate leading empty-but-truncated pages (as S3 can return over a
+        // run of delete markers on a versioned bucket) before serving real
+        // entries.
+        let empty_pages = state
+            .empty_truncated_pages
+            .get(prefix)
+            .copied()
+            .unwrap_or(0);
+        let effective_start_after: Option<String> = match (start_after_arg, token_arg) {
+            (sa, None) => {
+                if empty_pages > 0 {
+                    return Ok(DelimitedListPage {
+                        common_prefixes: Vec::new(),
+                        items: Vec::new(),
+                        is_truncated: true,
+                        next_continuation_token: Some(format!("empty-1|{}", sa.unwrap_or(""))),
+                    });
+                }
+                sa.map(str::to_string)
+            }
+            (None, Some(tok)) => {
+                if let Some(rest) = tok.strip_prefix("empty-") {
+                    let (n_str, orig_sa) = rest.split_once('|').expect("mock empty token");
+                    let served: usize = n_str.parse().expect("mock empty page count");
+                    if served < empty_pages {
+                        return Ok(DelimitedListPage {
+                            common_prefixes: Vec::new(),
+                            items: Vec::new(),
+                            is_truncated: true,
+                            next_continuation_token: Some(format!(
+                                "empty-{}|{orig_sa}",
+                                served + 1
+                            )),
+                        });
+                    }
+                    (!orig_sa.is_empty()).then(|| orig_sa.to_string())
+                } else if let Some(after) = tok.strip_prefix("after|") {
+                    Some(after.to_string())
+                } else {
+                    return Err(S3ClientError::Internal(format!(
+                        "unexpected mock continuation token: {tok}"
+                    )));
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err(S3ClientError::Internal(
+                    "start_after and continuation_token must never be combined".to_string(),
+                ));
+            }
+        };
+
         let mut keys: Vec<(&String, &MockObject)> = state
             .objects
             .iter()
             .filter(|((b, key), _)| {
                 b == bucket
                     && key.starts_with(prefix)
-                    && start_after.is_none_or(|after| key.as_str() > after)
+                    && effective_start_after
+                        .as_deref()
+                        .is_none_or(|after| key.as_str() > after)
             })
             .map(|((_, key), object)| (key, object))
             .collect();
@@ -694,6 +791,20 @@ impl S3Api for MockS3Client {
                     last_modified: Some(object.last_modified),
                     size: object.body.len() as i64,
                 }),
+            }
+        }
+        if page.is_truncated {
+            let last_entry = page
+                .common_prefixes
+                .last()
+                .map(String::as_str)
+                .max(page.items.last().map(|i| i.key.as_str()));
+            if let Some(last) = last_entry {
+                let resume = match last.strip_suffix('/') {
+                    Some(group) => format!("{group}0"),
+                    None => last.to_string(),
+                };
+                page.next_continuation_token = Some(format!("after|{resume}"));
             }
         }
         Ok(page)
@@ -7655,6 +7766,30 @@ mod bulk_submit_worker {
         ));
     }
 
+    // S3 settles a synchronous ingest inside the call, so the contract's
+    // unleased-processing half does not apply here.
+    #[allow(dead_code)]
+    mod claim_contract {
+        use crate as persistence;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/bulk_submit/claim_contract.rs"
+        ));
+    }
+
+    /// See `claim_contract::a_tenant_with_work_in_flight_waits_behind_the_others`
+    /// (#2760, #2770).
+    #[tokio::test]
+    async fn a_tenant_with_work_in_flight_waits_behind_the_others() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        claim_contract::a_tenant_with_work_in_flight_waits_behind_the_others(
+            &backend,
+            &tenant("claim-fairness-busy"),
+            &tenant("claim-fairness-other"),
+        )
+        .await;
+    }
+
     /// See `release_contract::release_requeues_and_fences_out_a_zombie` (#1531).
     #[tokio::test]
     async fn release_requeues_and_fences_out_a_zombie() {
@@ -7703,6 +7838,18 @@ mod bulk_submit_worker {
         (id, manifest.manifest_id)
     }
 
+    /// Has a worker claim and finish the one pending manifest: a submission
+    /// with a `pending` / `processing` manifest is live work, which the expiry
+    /// sweep never lists or purges.
+    async fn finish_pending_manifest(backend: &S3Backend) {
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("seed-worker"), lease_duration())
+            .await
+            .expect("claim")
+            .expect("the seeded manifest is claimable");
+        backend.finish_manifest(&lease).await.expect("finish");
+    }
+
     /// A synchronous `process_entries` call holds its manifest in `processing`
     /// with no lease until it settles the terminal status on its way out. No
     /// worker may claim it in that window (#1530). The SQL and MongoDB suites
@@ -7740,6 +7887,265 @@ mod bulk_submit_worker {
                 .is_none(),
             "a processing manifest with no lease must not be claimable"
         );
+    }
+
+    /// [`seed`], far enough from the previous one that arrival order is
+    /// unambiguous.
+    async fn seed_next(backend: &S3Backend, tenant_ctx: &TenantContext) -> (SubmissionId, String) {
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        seed(backend, tenant_ctx).await
+    }
+
+    async fn claim(
+        backend: &S3Backend,
+        worker: &str,
+        lease: Duration,
+    ) -> Option<crate::core::bulk_submit_worker::ManifestLease> {
+        backend
+            .claim_next_manifest(&WorkerId::new(worker), lease)
+            .await
+            .expect("claim")
+    }
+
+    /// Keys of the worker-index objects under `namespace`.
+    fn index_keys(mock: &MockS3Client, namespace: &str) -> Vec<String> {
+        let fragment = format!("_system.bulk-submit/{namespace}/");
+        mock.keys("test-bucket")
+            .into_iter()
+            .filter(|key| key.contains(&fragment))
+            .collect()
+    }
+
+    /// Workers polling at the same instant all read "nobody is busy". The one
+    /// that loses the swap must take that tenant for busy rather than move on
+    /// to the tenant's next manifest (#2770).
+    #[tokio::test]
+    async fn losing_the_claim_swap_marks_the_tenant_busy() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (first_id, first_manifest) = seed(&backend, &a).await;
+        seed_next(&backend, &a).await;
+        let (other_id, _) = seed_next(&backend, &b).await;
+
+        let location = backend.tenant_location(&a).expect("location");
+        let (mut state, _) = backend
+            .load_manifest_for_cas(&location, &first_id, &first_manifest)
+            .await
+            .expect("load")
+            .expect("manifest exists");
+        state.manifest.status = ManifestStatus::Processing;
+        state.worker_id = Some("worker-2".to_string());
+        state.lease_expiry = Some(Utc::now() + chrono::Duration::seconds(60));
+        state.fencing_token += 1;
+        let key = location.keyspace.submit_manifest_key(
+            &first_id.submitter,
+            &first_id.submission_id,
+            &first_manifest,
+        );
+        mock.steal_once(
+            "test-bucket",
+            &key,
+            serde_json::to_vec(&state).expect("serialize"),
+        );
+
+        let lease = claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("the other tenant's manifest is claimable");
+        assert_eq!(lease.submission_id, other_id);
+    }
+
+    /// A tenant is busy through any of its manifests, not only the oldest one
+    /// queued, and stops being busy when the lease is given up (#2770).
+    #[tokio::test]
+    async fn a_lease_on_a_later_manifest_holds_its_tenant_back() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (older, _) = seed(&backend, &a).await;
+        let (newer, _) = seed_next(&backend, &a).await;
+
+        let first = claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(first.submission_id, older);
+        let second = claim(&backend, "worker-2", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(second.submission_id, newer);
+        assert_eq!(index_keys(&mock, "leases").len(), 2);
+        assert!(
+            SubmitClaimStrategy::release(&backend, first)
+                .await
+                .expect("release")
+        );
+
+        let (other, _) = seed_next(&backend, &b).await;
+        let third = claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(
+            third.submission_id, other,
+            "the released manifest is older, but its tenant still holds a lease"
+        );
+
+        backend.finish_manifest(&second).await.expect("finish");
+        backend
+            .fail_manifest(&third, "origin unreachable")
+            .await
+            .expect("fail");
+        assert!(
+            index_keys(&mock, "leases").is_empty(),
+            "a settled or released lease leaves no marker"
+        );
+    }
+
+    /// A lease whose marker was never written still holds its tenant back once
+    /// the claim reads the leased manifest (#2770).
+    #[tokio::test]
+    async fn a_lease_without_a_marker_holds_its_tenant_back() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        seed(&backend, &a).await;
+        seed_next(&backend, &a).await;
+        let (other, _) = seed_next(&backend, &b).await;
+
+        claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        for key in index_keys(&mock, "leases") {
+            mock.delete_object("test-bucket", &key)
+                .await
+                .expect("delete marker");
+        }
+        let lease = claim(&backend, "worker-2", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(lease.submission_id, other);
+    }
+
+    /// A crashed worker's lapsed lease does not hold its tenant back, and its
+    /// marker goes once the manifest is claimed again (#2770).
+    #[tokio::test]
+    async fn a_lapsed_lease_does_not_hold_its_tenant_back() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let (older, _) = seed(&backend, &tenant("tenant-a")).await;
+        let (other, _) = seed_next(&backend, &tenant("tenant-b")).await;
+
+        let lapsed = claim(&backend, "worker-1", Duration::from_millis(1))
+            .await
+            .expect("claimable");
+        assert_eq!(lapsed.submission_id, older);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let reclaimed = claim(&backend, "worker-2", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(reclaimed.submission_id, older);
+        let last = claim(&backend, "worker-2", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(last.submission_id, other);
+        assert_eq!(
+            index_keys(&mock, "leases").len(),
+            2,
+            "one marker per live lease; the lapsed one's is gone"
+        );
+    }
+
+    /// An abort settles a leased manifest without its worker, so its marker
+    /// goes with the next claim, or with the purge of the submission (#2770).
+    #[tokio::test]
+    async fn an_aborted_lease_leaves_no_marker_behind() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let t = tenant("tenant-a");
+
+        let (swept, _) = seed(&backend, &t).await;
+        claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        backend
+            .abort_submission(&t, &swept, "provider cancelled")
+            .await
+            .expect("abort");
+        let (purged, _) = seed_next(&backend, &t).await;
+        claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(index_keys(&mock, "leases").len(), 1);
+
+        backend
+            .abort_submission(&t, &purged, "provider cancelled")
+            .await
+            .expect("abort");
+        let later = Utc::now() + chrono::Duration::seconds(1);
+        for id in [&swept, &purged] {
+            assert!(
+                backend
+                    .purge_submission(&t, id, later)
+                    .await
+                    .expect("purge")
+            );
+        }
+        assert!(
+            leftover_objects(&mock).is_empty(),
+            "{:?}",
+            leftover_objects(&mock)
+        );
+    }
+
+    /// Queue entries written before the queue was keyed by tenant sit directly
+    /// under `queue/`. They are still claimed, ordered by tenant, and removed
+    /// (#2770).
+    #[tokio::test]
+    async fn queue_entries_without_a_tenant_segment_are_claimed_and_removed() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (older, _) = seed(&backend, &a).await;
+        seed_next(&backend, &a).await;
+        let (other, _) = seed_next(&backend, &b).await;
+        let keys = index_keys(&mock, "queue");
+        assert_eq!(keys.len(), 3);
+        for key in keys {
+            let body = mock
+                .object_body("test-bucket", &key)
+                .expect("queue entry body");
+            let (parent, name) = key.rsplit_once('/').expect("queue key");
+            let (queue, _) = parent.rsplit_once('/').expect("tenant segment");
+            mock.put_object(
+                "test-bucket",
+                &format!("{queue}/{name}"),
+                body,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("re-key");
+            mock.delete_object("test-bucket", &key)
+                .await
+                .expect("drop the tenant-keyed entry");
+        }
+
+        let mut leases = Vec::new();
+        while let Some(lease) = claim(&backend, "worker-1", lease_duration()).await {
+            leases.push(lease);
+        }
+        assert_eq!(leases.len(), 3);
+        assert_eq!(leases[0].submission_id, older);
+        assert_eq!(leases[1].submission_id, other);
+        for lease in leases {
+            backend.finish_manifest(&lease).await.expect("finish");
+        }
+        assert!(index_keys(&mock, "queue").is_empty());
     }
 
     #[tokio::test]
@@ -8090,6 +8496,99 @@ mod bulk_submit_worker {
         assert_eq!(view.import_directives, import);
         assert_eq!(view.metadata, metadata);
         assert_eq!(view.fhir_version, FhirVersion::R4);
+        assert_eq!(view.fetch_secrets_error, None);
+
+        // GHSA-g93p-8hm6-4f25: the state object holds the two credentials
+        // sealed, never in the clear...
+        let location = backend.tenant_location(&t).expect("location");
+        let stored = |backend: &S3Backend| {
+            let backend = backend.clone();
+            let location = location.clone();
+            let (id, manifest_id) = (id.clone(), manifest_id.clone());
+            async move {
+                backend
+                    .load_manifest_for_cas(&location, &id, &manifest_id)
+                    .await
+                    .expect("load state")
+                    .expect("state exists")
+                    .0
+            }
+        };
+        let state = stored(&backend).await;
+        assert!(state.file_request_headers.is_empty() && state.file_encryption_key.is_none());
+        for sealed in [
+            state.sealed_file_request_headers.as_deref(),
+            state.sealed_file_encryption_key.as_deref(),
+        ] {
+            let sealed = sealed.expect("sealed value stored");
+            assert!(crate::core::bulk_submit_secrets::is_sealed(sealed));
+        }
+        let object = serde_json::to_string(&state).expect("serialize state");
+        assert!(!object.contains("Bearer x") && !object.contains("\"abc\""));
+
+        // ...and loses them when the manifest settles.
+        backend.finish_manifest(&lease).await.expect("finish");
+        let state = stored(&backend).await;
+        assert_eq!(state.manifest.status, ManifestStatus::Completed);
+        assert!(
+            state.sealed_file_request_headers.is_none()
+                && state.sealed_file_encryption_key.is_none()
+                && state.file_request_headers.is_empty()
+                && state.file_encryption_key.is_none()
+        );
+    }
+
+    /// GHSA-g93p-8hm6-4f25: a state object written before sealing carries the
+    /// credentials in the clear. The worker still reads them, so a manifest in
+    /// flight across the upgrade finishes, and they go when it settles.
+    #[tokio::test]
+    async fn plaintext_fetch_params_from_an_earlier_build_are_read_then_dropped() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        let t = tenant("tenant-a");
+        let (id, manifest_id) = seed(&backend, &t).await;
+        let location = backend.tenant_location(&t).expect("location");
+        let headers = vec![("Authorization".to_string(), "Bearer old".to_string())];
+        let key = json!({"alg": "dir", "value": "old"});
+
+        let (mut state, etag) = backend
+            .load_manifest_for_cas(&location, &id, &manifest_id)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        state.file_request_headers = headers.clone();
+        state.file_encryption_key = Some(key.clone());
+        assert!(
+            backend
+                .save_manifest_if_unchanged(&location, &id, &state, etag.as_deref())
+                .await
+                .expect("save state")
+        );
+
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .expect("claim")
+            .expect("claimable");
+        let view = backend
+            .get_manifest_for_worker(&lease)
+            .await
+            .expect("worker view");
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(view.file_request_headers, headers);
+        assert_eq!(view.file_encryption_key, Some(key));
+
+        backend
+            .fail_manifest(&lease, "gave up")
+            .await
+            .expect("fail");
+        let state = backend
+            .load_manifest_for_cas(&location, &id, &manifest_id)
+            .await
+            .expect("load state")
+            .expect("state exists")
+            .0;
+        assert_eq!(state.manifest.status, ManifestStatus::Failed);
+        assert!(state.file_request_headers.is_empty() && state.file_encryption_key.is_none());
     }
 
     /// A file the worker walked to its end is recorded on the manifest state
@@ -8156,6 +8655,42 @@ mod bulk_submit_worker {
                 .completed_output_files,
             expected
         );
+    }
+
+    /// A file walked to its end clears the manifest's attempt count, so the
+    /// claims spent before it stop counting toward the cap. Recording a file
+    /// that was already recorded is not progress and clears nothing (#3083).
+    #[tokio::test]
+    async fn a_finished_file_clears_the_attempt_count() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        let t = tenant("tenant-a");
+        let (_id, _manifest_id) = seed(&backend, &t).await;
+        let lapsed_claim = || async {
+            let lease = backend
+                .claim_next_manifest(&WorkerId::new("worker-1"), Duration::from_millis(1))
+                .await
+                .expect("claim")
+                .expect("a manifest whose lease lapsed is claimable");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            lease
+        };
+
+        assert_eq!(lapsed_claim().await.attempt, 1);
+        let second = lapsed_claim().await;
+        assert_eq!(second.attempt, 2);
+        backend
+            .record_output_file_done(&second, "https://provider.example/a.ndjson")
+            .await
+            .expect("record a completed file");
+
+        let third = lapsed_claim().await;
+        assert_eq!(third.attempt, 1);
+        backend
+            .record_output_file_done(&third, "https://provider.example/a.ndjson")
+            .await
+            .expect("recording a file twice is not an error");
+
+        assert_eq!(lapsed_claim().await.attempt, 2);
     }
 
     #[tokio::test]
@@ -8341,8 +8876,48 @@ mod bulk_submit_worker {
                 .count_active_submissions(&t)
                 .await
                 .expect("count active"),
+            1,
+            "a completed submission keeps its slot while its manifest is still queued"
+        );
+        // Closed to further manifests, but the one it has is still pending:
+        // live work, however old.
+        let expired = backend
+            .list_expired_submissions(Utc::now(), Duration::from_secs(0), 10)
+            .await
+            .expect("expiry scan");
+        assert!(!expired.iter().any(|e| e.id == id));
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .expect("claim")
+            .expect("the seeded manifest is claimable");
+        assert_eq!(
+            backend
+                .count_active_submissions(&t)
+                .await
+                .expect("count active"),
+            1,
+            "and while that manifest is being processed"
+        );
+        let expired = backend
+            .list_expired_submissions(Utc::now(), Duration::from_secs(0), 10)
+            .await
+            .expect("expiry scan");
+        assert!(
+            !expired.iter().any(|e| e.id == id),
+            "a manifest being processed keeps its submission out of the sweep"
+        );
+        backend
+            .fail_manifest(&lease, "worker gave up")
+            .await
+            .expect("fail manifest");
+        assert_eq!(
+            backend
+                .count_active_submissions(&t)
+                .await
+                .expect("count active"),
             0,
-            "a completed submission must free its slot"
+            "a completed submission with no manifest left to run must free its slot"
         );
 
         let expired = backend
@@ -8355,6 +8930,68 @@ mod bulk_submit_worker {
             .await
             .expect("expiry scan");
         assert!(!fresh.iter().any(|e| e.id == id));
+    }
+
+    #[tokio::test]
+    async fn the_all_tenant_active_count_spans_tenants() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (id_a, _) = seed(&backend, &a).await;
+        seed(&backend, &b).await;
+        seed(&backend, &b).await;
+
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
+            3
+        );
+        assert_eq!(
+            backend
+                .count_active_submissions(&b)
+                .await
+                .expect("count active"),
+            2
+        );
+
+        backend
+            .complete_submission(&a, &id_a)
+            .await
+            .expect("complete submission");
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
+            3,
+            "a completed submission keeps its place while its manifest is still queued"
+        );
+        // Claim until the completed submission's manifest comes up; the
+        // others stay claimed, which still counts.
+        loop {
+            let lease = backend
+                .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+                .await
+                .expect("claim")
+                .expect("the completed submission's manifest is claimable");
+            if lease.submission_id == id_a {
+                backend
+                    .fail_manifest(&lease, "worker gave up")
+                    .await
+                    .expect("fail manifest");
+                break;
+            }
+        }
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
+            2,
+            "a completed submission with no manifest left to run must free its place"
+        );
     }
 
     /// Counts the objects that are not part of any submission, i.e. what a
@@ -8374,6 +9011,7 @@ mod bulk_submit_worker {
         let mut ids = Vec::new();
         for _ in 0..250 {
             let (id, _) = seed(&backend, &t).await;
+            finish_pending_manifest(&backend).await;
             backend
                 .complete_submission(&t, &id)
                 .await
@@ -8440,6 +9078,22 @@ mod bulk_submit_worker {
         assert!(
             !backend.purge_submission(&t, &id, now).await.expect("purge"),
             "an in-progress submission is not purgeable"
+        );
+
+        // `complete` only closes the submission to further manifests: the one
+        // still queued keeps it alive.
+        backend
+            .complete_submission(&t, &id)
+            .await
+            .expect("complete");
+        let listed = backend
+            .list_expired_submissions(now, Duration::from_secs(0), 10)
+            .await
+            .expect("expiry scan");
+        assert!(!listed.iter().any(|e| e.id == id));
+        assert!(
+            !backend.purge_submission(&t, &id, now).await.expect("purge"),
+            "a complete submission with a pending manifest is not purgeable"
         );
     }
 
@@ -8857,6 +9511,7 @@ mod bulk_submit_worker {
             async fn fetch_manifest(
                 &self,
                 _tenant: &crate::tenant::TenantId,
+                _owner: Option<&str>,
                 _url: &str,
                 _headers: &[(String, String)],
                 _oauth: &[String],
@@ -8868,6 +9523,7 @@ mod bulk_submit_worker {
             async fn open_file_stream(
                 &self,
                 _tenant: &crate::tenant::TenantId,
+                _owner: Option<&str>,
                 url: &str,
                 _headers: &[(String, String)],
                 _requires_access_token: bool,
@@ -10256,6 +10912,18 @@ mod scan_read_limit {
                 .list_common_prefixes_page(bucket, prefix, delimiter, start_after, max_keys)
                 .await
         }
+        async fn list_common_prefixes_page_resuming(
+            &self,
+            bucket: &str,
+            prefix: &str,
+            delimiter: &str,
+            cursor: Option<crate::backends::s3::client::DelimitedListCursor<'_>>,
+            max_keys: Option<i32>,
+        ) -> Result<DelimitedListPage, S3ClientError> {
+            self.inner
+                .list_common_prefixes_page_resuming(bucket, prefix, delimiter, cursor, max_keys)
+                .await
+        }
         async fn presign_get(
             &self,
             bucket: &str,
@@ -10710,5 +11378,411 @@ mod sof_terminology {
                 .all(|p| p.if_match.is_some() || p.if_none_match.as_deref() == Some("*")),
             "every registry write is conditional"
         );
+    }
+}
+
+/// No-container unit tests for S3 peek-by-slice primitives (`page_bound` and
+/// `scan_range`) on both V1 and V2 keyspaces using [`MockS3Client`].
+#[cfg(feature = "R4")]
+mod sof_peek_slices {
+    use super::*;
+    use crate::backends::s3::keyspace::KeyspaceLayout;
+    use crate::core::sof_runner::{PageBound, SofError, ViewFilters, ViewSlice};
+    use crate::sof::in_process::ResourceScan;
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    fn make_backend_for_layout(mock: Arc<MockS3Client>, layout: KeyspaceLayout) -> S3Backend {
+        let config = S3BackendConfig {
+            tenancy_mode: S3TenancyMode::PrefixPerTenant {
+                bucket: "test-bucket".to_string(),
+            },
+            prefix: Some("hfs".to_string()),
+            validate_buckets_on_startup: false,
+            default_keyspace_layout: layout,
+            ..Default::default()
+        };
+        S3Backend::with_client(config, mock).expect("create S3 backend")
+    }
+
+    #[tokio::test]
+    async fn page_bound_and_scan_range_handle_tricky_ids_deep_history_and_tombstones_v1_and_v2() {
+        for layout in [KeyspaceLayout::V1, KeyspaceLayout::V2] {
+            let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+            let backend = make_backend_for_layout(mock.clone(), layout);
+            let tenant = tenant("peek-tenant");
+
+            // Seed tricky IDs + a tombstone + a distractor tenant.
+            let live_ids = ["A", "a", "a-b", "a.b", "a0", "p-001", "p-002"];
+            for id in live_ids {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": id, "gender": "female"}),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Create deep `_history/` (20 updates on Patient/a) to verify
+            // delimited listing collapses `_history/` into one resource dir.
+            let mut current = backend
+                .read(&tenant, "Patient", "a")
+                .await
+                .unwrap()
+                .unwrap();
+            for rev in 1..=20 {
+                current = backend
+                    .update(
+                        &tenant,
+                        &current,
+                        json!({
+                            "resourceType": "Patient",
+                            "id": "a",
+                            "gender": if rev == 20 { "male" } else { "other" },
+                            "name": [{"family": format!("Rev{rev}")}]
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Seed and delete two tombstones.
+            for del_id in ["0-del", "a-del"] {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": del_id}),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .unwrap();
+                backend.delete(&tenant, "Patient", del_id).await.unwrap();
+            }
+
+            // Distractor tenant must not leak into bounds or rows.
+            let other = super::tenant("other-tenant");
+            backend
+                .create(
+                    &other,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": "other-pat"}),
+                    FhirVersion::R4,
+                )
+                .await
+                .unwrap();
+
+            assert!(backend.supports_slices());
+            let total_dirs = live_ids.len() + 2; // tombstones have directories
+
+            // Walk with tiny page sizes (1, 2, 3) and exact boundary.
+            for page_size in [1, 2, 3, total_dirs] {
+                let lists_before = mock.recorded_lists().len();
+                let mut cursor = String::new();
+                let mut seen_dirs = 0usize;
+                let mut seen_ids = Vec::new();
+                loop {
+                    let bound = backend
+                        .page_bound(&tenant, "Patient", &cursor, page_size, None)
+                        .await
+                        .unwrap();
+                    let Some(through) = bound.through.clone() else {
+                        assert_eq!(bound.count, 0);
+                        assert!(!bound.has_more);
+                        break;
+                    };
+                    if !cursor.is_empty() {
+                        assert!(
+                            through > cursor,
+                            "{layout:?} page_size={page_size}: cursor did not advance: {cursor} -> {through}"
+                        );
+                    }
+                    seen_dirs += bound.count;
+                    let mut stream = backend
+                        .scan_range(
+                            &tenant,
+                            "Patient",
+                            Some(FhirVersion::R4),
+                            &cursor,
+                            &through,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    while let Some(item) = stream.next().await {
+                        let res = item.unwrap();
+                        seen_ids.push(res["id"].as_str().unwrap().to_string());
+                        if res["id"] == "a" {
+                            assert_eq!(res["gender"], "male");
+                            assert_eq!(res["name"][0]["family"], "Rev20");
+                        }
+                    }
+                    if !bound.has_more {
+                        break;
+                    }
+                    cursor = through;
+                }
+                assert_eq!(seen_dirs, total_dirs, "{layout:?} page_size={page_size}");
+
+                // Every LIST issued during page_bound + scan_range MUST be a
+                // delimited listing (`delimiter == "/"`), so `_history/` keys
+                // never consume LIST entries.
+                let all_lists = mock.recorded_lists();
+                let lists = &all_lists[lists_before..];
+                assert!(!lists.is_empty());
+                assert!(
+                    lists.iter().all(|l| l.delimiter.as_deref() == Some("/")),
+                    "{layout:?}: expected only delimited listings, got {lists:?}"
+                );
+
+                // Every live ID appears exactly once, no tombstones, no foreign tenant.
+                let mut sorted_seen = seen_ids.clone();
+                sorted_seen.sort();
+                let mut expected: Vec<String> = live_ids.iter().map(|s| (*s).to_string()).collect();
+                expected.sort();
+                assert_eq!(sorted_seen, expected, "{layout:?} page_size={page_size}");
+            }
+
+            // Determinism: two scans of the full range return the exact same order.
+            let full_bound = backend
+                .page_bound(&tenant, "Patient", "", total_dirs, None)
+                .await
+                .unwrap();
+            assert_eq!(full_bound.count, total_dirs);
+            assert!(!full_bound.has_more);
+            let through = full_bound.through.unwrap();
+            let run1: Vec<Value> = backend
+                .scan_range(&tenant, "Patient", None, "", &through, None)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            let run2: Vec<Value> = backend
+                .scan_range(&tenant, "Patient", None, "", &through, None)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(
+                run1, run2,
+                "{layout:?}: ordered buffered scan must be deterministic"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn page_bound_handles_empty_type_max_zero_and_expired_budget() {
+        for layout in [KeyspaceLayout::V1, KeyspaceLayout::V2] {
+            let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+            let backend = make_backend_for_layout(mock.clone(), layout);
+            let tenant = tenant("empty-tenant");
+
+            let empty = backend
+                .page_bound(&tenant, "Patient", "", 256, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                empty,
+                PageBound {
+                    count: 0,
+                    through: None,
+                    has_more: false,
+                }
+            );
+
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": "p1"}),
+                    FhirVersion::R4,
+                )
+                .await
+                .unwrap();
+            let zero = backend
+                .page_bound(&tenant, "Patient", "", 0, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                zero,
+                PageBound {
+                    count: 0,
+                    through: None,
+                    has_more: true,
+                }
+            );
+
+            let err = backend
+                .page_bound(&tenant, "Patient", "", 10, Some(Duration::ZERO))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SofError::Timeout(_)),
+                "{layout:?}: expected SofError::Timeout, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_sof_runner_g1_flatness_standin_v1_and_v2() {
+        for layout in [KeyspaceLayout::V1, KeyspaceLayout::V2] {
+            let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+            let backend = make_backend_for_layout(mock.clone(), layout);
+            let tenant = tenant("g1-tenant");
+
+            for i in 0..2_048 {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({
+                            "resourceType": "Patient",
+                            "id": format!("g1-{i:05}"),
+                            "gender": if i % 2 == 0 { "female" } else { "male" }
+                        }),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let runner = backend.sof_runner().expect("S3 SOF runner");
+            assert!(runner.supports_slices());
+
+            let bound = runner
+                .peek_page_bound(&tenant, "Patient", "", 256)
+                .await
+                .unwrap();
+            assert_eq!(bound.count, 256);
+            assert!(bound.has_more);
+            let through = bound.through.unwrap();
+
+            let view = json!({
+                "resourceType": "ViewDefinition",
+                "resource": "Patient",
+                "status": "active",
+                "select": [{"column": [{"name": "id", "path": "id"}]}]
+            });
+            let rows: Vec<Value> = runner
+                .run_view(
+                    &tenant,
+                    view,
+                    ViewFilters {
+                        limit: Some(101),
+                        slice: Some(ViewSlice::Range {
+                            after: String::new(),
+                            through,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(rows.len(), 101, "{layout:?}: page 1 must satisfy limit+1");
+        }
+    }
+
+    /// F2: an empty-but-truncated delimited page (e.g. a run of delete markers
+    /// on a versioned bucket) must advance via `next_continuation_token`
+    /// without ever treating the page as exhaustion or combining `start_after`
+    /// with `continuation_token` — across `page_bound`, `scan_range`, and V2
+    /// shard discovery.
+    #[tokio::test]
+    async fn empty_truncated_delimited_pages_resume_with_continuation_token_v1_and_v2() {
+        use crate::backends::s3::keyspace::shard_segment;
+
+        for layout in [KeyspaceLayout::V1, KeyspaceLayout::V2] {
+            let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+            let backend = make_backend_for_layout(mock.clone(), layout);
+            let tenant = tenant("empty-page-tenant");
+
+            let ids = ["p-1", "p-2", "p-3", "p-4", "p-5"];
+            for id in ids {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": id, "gender": "female"}),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let type_prefix = "hfs/empty-page-tenant/resources/Patient/";
+            // Inject empty-but-truncated pages at the type prefix (covers V1
+            // resource dir listing AND V2 shard discovery), and for V2 also on
+            // the first patient's shard prefix.
+            mock.empty_truncated_pages_at(type_prefix, 2);
+            if layout == KeyspaceLayout::V2 {
+                let shard = shard_segment("p-1");
+                mock.empty_truncated_pages_at(&format!("{type_prefix}{shard}/"), 2);
+            }
+
+            let cursors_before = mock.recorded_delimited_cursors().len();
+
+            // Walk all pages with page_size = 2 via page_bound + scan_range.
+            let mut cursor = String::new();
+            let mut seen = Vec::new();
+            let mut total_counted = 0usize;
+            loop {
+                let bound = backend
+                    .page_bound(&tenant, "Patient", &cursor, 2, None)
+                    .await
+                    .unwrap();
+                let Some(through) = bound.through.clone() else {
+                    assert_eq!(bound.count, 0);
+                    assert!(!bound.has_more);
+                    break;
+                };
+                total_counted += bound.count;
+                let mut stream = backend
+                    .scan_range(&tenant, "Patient", None, &cursor, &through, None)
+                    .await
+                    .unwrap();
+                while let Some(item) = stream.next().await {
+                    let res = item.unwrap();
+                    seen.push(res["id"].as_str().unwrap().to_string());
+                }
+                if !bound.has_more {
+                    break;
+                }
+                cursor = through;
+            }
+
+            assert_eq!(total_counted, ids.len(), "{layout:?}");
+            seen.sort();
+            let expected: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(seen, expected, "{layout:?}");
+
+            // Verify continuation tokens were actually exercised and never
+            // combined with `start_after`.
+            let cursors = mock.recorded_delimited_cursors();
+            let slice_cursors = &cursors[cursors_before..];
+            assert!(
+                slice_cursors.iter().any(|(_, _, tok)| tok.is_some()),
+                "{layout:?}: expected continuation-token resume after empty truncated pages"
+            );
+            assert!(
+                slice_cursors
+                    .iter()
+                    .all(|(_, sa, tok)| !(sa.is_some() && tok.is_some())),
+                "{layout:?}: start_after and continuation_token must never be sent together: {slice_cursors:?}"
+            );
+        }
     }
 }

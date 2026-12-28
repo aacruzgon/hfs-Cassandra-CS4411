@@ -25,6 +25,7 @@ use crate::core::bulk_submit::{
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
 };
+use crate::core::bulk_submit_secrets::{self, FetchSecretScope};
 use crate::core::bulk_submit_worker::split_file_progress;
 use crate::core::bulk_submit_worker::{
     ManifestFetchParams, ManifestLease, ManifestWorkerView, PendingReindex, PollTokenTarget,
@@ -36,6 +37,7 @@ use crate::error::{
 use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
 use super::SqliteBackend;
+use super::backend::OnDrop;
 use super::storage::PreparedIndex;
 
 /// One ingested entry: its receipt, the rollback record its write warrants,
@@ -85,6 +87,21 @@ fn file_progress_rows(
         .map_err(|e| internal_error(format!("read file progress: {e}")))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| internal_error(format!("read file progress: {e}")))
+}
+
+/// The scope a manifest's fetch credentials are sealed for
+/// (GHSA-g93p-8hm6-4f25).
+fn fetch_secret_scope<'a>(
+    tenant: &'a TenantContext,
+    id: &'a SubmissionId,
+    manifest_id: &'a str,
+) -> FetchSecretScope<'a> {
+    FetchSecretScope {
+        tenant: tenant.tenant_id().as_str(),
+        submitter: &id.submitter,
+        submission_id: &id.submission_id,
+        manifest_id,
+    }
 }
 
 fn lease_lost(lease: &ManifestLease) -> LeaseError {
@@ -208,16 +225,17 @@ async fn retry_bookkeeping_on_busy<T>(
 /// heartbeat landed only after its lease had expired and a sibling worker had
 /// reclaimed the manifest, and the whole corpus was walked a second time.
 ///
-/// Here each attempt goes through [`SqliteBackend::run_blocking`], so the
-/// future stays pending while the statement waits, the caller's timeout works,
-/// and the runtime thread keeps serving the other tasks. The retry policy is
+/// Here each attempt goes through
+/// [`SqliteBackend::run_blocking_to_completion`], so the future stays pending
+/// while the statement waits, the caller's timeout works, and the runtime
+/// thread keeps serving the other tasks. The retry policy is
 /// the synchronous helper's: an elapsed-time budget, only busy/locked retried,
 /// the first attempt always issued. `attempt` builds a fresh `'static` closure
 /// for each try.
 ///
 /// Dropping the returned future does not cancel an attempt already running on
-/// its blocking thread (see `run_blocking`); it completes or fails busy on its
-/// own. Every write routed here is fenced by the lease, and each issued
+/// its blocking thread (see `run_blocking_to_completion`); it completes or
+/// fails busy on its own. Every write routed here is fenced by the lease, and each issued
 /// statement applies at most once, so a straggler cannot corrupt a manifest
 /// another worker now owns.
 ///
@@ -226,6 +244,35 @@ async fn retry_bookkeeping_on_busy<T>(
 /// at once with `SQLITE_LOCKED`, which `busy_timeout` never retries.
 pub(super) async fn retry_bookkeeping_on_busy_async<T, F>(
     backend: &SqliteBackend,
+    what: &str,
+    budget: StdDuration,
+    attempt: impl FnMut() -> F,
+) -> StorageResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+{
+    retry_on_busy_async(backend, OnDrop::Finish, what, budget, attempt).await
+}
+
+/// [`retry_bookkeeping_on_busy_async`] for attempts that only read: dropping
+/// the returned future interrupts the attempt in progress.
+pub(super) async fn retry_bookkeeping_read_on_busy_async<T, F>(
+    backend: &SqliteBackend,
+    what: &str,
+    budget: StdDuration,
+    attempt: impl FnMut() -> F,
+) -> StorageResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+{
+    retry_on_busy_async(backend, OnDrop::Interrupt, what, budget, attempt).await
+}
+
+async fn retry_on_busy_async<T, F>(
+    backend: &SqliteBackend,
+    on_drop: OnDrop,
     what: &str,
     budget: StdDuration,
     mut attempt: impl FnMut() -> F,
@@ -238,7 +285,7 @@ where
     let mut backoff = StdDuration::from_millis(50);
     let mut attempt_no = 1u32;
     loop {
-        match backend.run_blocking(attempt()).await {
+        match backend.run_blocking_with(on_drop, attempt()).await {
             Err(StorageError::Backend(BackendError::Unavailable { message, .. }))
                 if started.elapsed() + backoff < budget =>
             {
@@ -911,7 +958,8 @@ impl BulkSubmitProvider for SqliteBackend {
 
         // Update pending manifests to failed
         conn.execute(
-            "UPDATE bulk_manifests SET status = 'failed'
+            "UPDATE bulk_manifests SET status = 'failed',
+                 file_request_headers = NULL, file_encryption_key = NULL
              WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
              AND status IN ('pending', 'processing')",
             params![tenant_id, &id.submitter, &id.submission_id],
@@ -1376,7 +1424,7 @@ impl BulkSubmitProvider for SqliteBackend {
                             "issue": [{
                                 "severity": "error",
                                 "code": "exception",
-                                "diagnostics": e.to_string()
+                                "diagnostics": e.client_text()
                             }]
                         }),
                     );
@@ -1456,6 +1504,7 @@ impl BulkSubmitProvider for SqliteBackend {
                     )?,
                     None => EntryTally::beyond(&results, None),
                 };
+                let watermark_moved = options.file_url.is_some() && add.total > 0;
                 conn.prepare_cached(
                     "UPDATE bulk_manifests SET
                         total_entries = total_entries + ?1,
@@ -1464,7 +1513,8 @@ impl BulkSubmitProvider for SqliteBackend {
                         last_processed_line = last_processed_line + ?1,
                         bytes_processed = MAX(bytes_processed, ?8),
                         bytes_total = MAX(bytes_total, ?9),
-                        skipped_entries = skipped_entries + ?10
+                        skipped_entries = skipped_entries + ?10,
+                        attempts = CASE WHEN ?11 THEN 0 ELSE attempts END
                      WHERE tenant_id = ?4 AND submitter = ?5 AND submission_id = ?6 AND manifest_id = ?7",
                 )
                 .map_err(|e| internal_error(format!("prepare manifest counts update: {e}")))?
@@ -1478,7 +1528,8 @@ impl BulkSubmitProvider for SqliteBackend {
                     manifest_id,
                     consumed,
                     bytes_total,
-                    add.skipped
+                    add.skipped,
+                    watermark_moved
                 ])
                 .map_err(|e| internal_error(format!("Failed to update manifest counts: {}", e)))?;
 
@@ -2183,15 +2234,14 @@ impl BulkSubmitRollbackProvider for SqliteBackend {
     }
 }
 
-#[async_trait]
-impl SubmitClaimStrategy for SqliteBackend {
-    async fn claim_next_manifest(
-        &self,
+impl SqliteBackend {
+    /// The claim of [`SubmitClaimStrategy::claim_next_manifest`] on one
+    /// connection.
+    fn claim_next_manifest_on(
+        conn: &rusqlite::Connection,
         worker_id: &WorkerId,
         lease_duration: StdDuration,
     ) -> StorageResult<Option<ManifestLease>> {
-        let _guard = SUBMIT_CLAIM_LOCK.lock().await;
-        let conn = self.get_connection()?;
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let lease_expiry = now
@@ -2317,6 +2367,25 @@ impl SubmitClaimStrategy for SqliteBackend {
             fencing_token: new_token as u64,
             attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
         }))
+    }
+}
+
+#[async_trait]
+impl SubmitClaimStrategy for SqliteBackend {
+    async fn claim_next_manifest(
+        &self,
+        worker_id: &WorkerId,
+        lease_duration: StdDuration,
+    ) -> StorageResult<Option<ManifestLease>> {
+        let _guard = SUBMIT_CLAIM_LOCK.lock().await;
+        let worker_id = worker_id.clone();
+        // The worker loop polls again, so a busy pool is an empty poll (#3775).
+        let claimed = self
+            .run_background(OnDrop::Finish, move |conn: &rusqlite::Connection| {
+                SqliteBackend::claim_next_manifest_on(conn, &worker_id, lease_duration)
+            })
+            .await?;
+        Ok(claimed.flatten())
     }
 
     async fn heartbeat(&self, lease: &ManifestLease) -> Result<DateTime<Utc>, LeaseError> {
@@ -2517,12 +2586,17 @@ impl SubmitWorkerStorage for SqliteBackend {
             i64,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let row: Row = conn
             .query_row(
                 "SELECT manifest_url, fhir_base_url, output_format, file_request_headers,
                         oauth_metadata_urls, file_encryption_key, last_processed_line,
-                        import_directives, submission_metadata
+                        import_directives, submission_metadata,
+                        (SELECT s.owner_subject FROM bulk_submissions s
+                         WHERE s.tenant_id = bulk_manifests.tenant_id
+                           AND s.submitter = bulk_manifests.submitter
+                           AND s.submission_id = bulk_manifests.submission_id)
                  FROM bulk_manifests
                  WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
                    AND manifest_id = ?4 AND status = 'processing'
@@ -2546,6 +2620,7 @@ impl SubmitWorkerStorage for SqliteBackend {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
@@ -2570,6 +2645,7 @@ impl SubmitWorkerStorage for SqliteBackend {
             last_processed_line,
             import_json,
             metadata_json,
+            owner_subject,
         ) = row;
 
         let decode_json = |field: &str, json: Option<&str>| -> StorageResult<Value> {
@@ -2579,24 +2655,18 @@ impl SubmitWorkerStorage for SqliteBackend {
                 None => Ok(Value::Array(Vec::new())),
             }
         };
-        let file_request_headers: Vec<(String, String)> = serde_json::from_value(decode_json(
-            "file_request_headers",
+        // Sealed at rest (GHSA-g93p-8hm6-4f25); a value that does not open
+        // fails the manifest rather than fetching without it.
+        let secrets = bulk_submit_secrets::open_fetch_secrets(
+            &fetch_secret_scope(&lease.tenant, &lease.submission_id, &lease.manifest_id),
             headers_json.as_deref(),
-        )?)
-        .map_err(|error| {
-            internal_error(format!("invalid manifest file_request_headers: {error}"))
-        })?;
+            encryption_json.as_deref(),
+        );
         let oauth_metadata_urls: Vec<String> =
             serde_json::from_value(decode_json("oauth_metadata_urls", oauth_json.as_deref())?)
                 .map_err(|error| {
                     internal_error(format!("invalid manifest oauth_metadata_urls: {error}"))
                 })?;
-        let file_encryption_key: Option<Value> = match encryption_json.as_deref() {
-            Some(text) => Some(serde_json::from_str(text).map_err(|error| {
-                internal_error(format!("decode manifest file_encryption_key: {error}"))
-            })?),
-            None => None,
-        };
         let import_directives: Vec<(String, String)> =
             serde_json::from_value(decode_json("import_directives", import_json.as_deref())?)
                 .map_err(|error| {
@@ -2618,9 +2688,9 @@ impl SubmitWorkerStorage for SqliteBackend {
             manifest_url,
             fhir_base_url,
             output_format,
-            file_request_headers,
+            file_request_headers: secrets.file_request_headers,
             oauth_metadata_urls,
-            file_encryption_key,
+            file_encryption_key: secrets.file_encryption_key,
             import_directives,
             metadata,
             last_processed_line: u64::try_from(last_processed_line).map_err(|_| {
@@ -2629,6 +2699,8 @@ impl SubmitWorkerStorage for SqliteBackend {
             file_resume_lines,
             completed_output_files,
             fhir_version,
+            owner_subject,
+            fetch_secrets_error: secrets.error,
         })
     }
 
@@ -2833,30 +2905,53 @@ impl SubmitWorkerStorage for SqliteBackend {
                 let lease = lease.clone();
                 let file_url = file_url.to_string();
                 move |conn: &rusqlite::Connection| {
-                    conn.execute(
-                        "INSERT INTO bulk_manifest_file_progress
-                            (tenant_id, submitter, submission_id, manifest_id, file_url,
-                             completed, updated_at)
-                         SELECT ?1, ?2, ?3, ?4, ?5, 1, ?6
-                         FROM bulk_manifests
-                         WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
-                           AND manifest_id = ?4 AND worker_id = ?7 AND fencing_token = ?8
-                         ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url)
-                         DO UPDATE SET completed = 1, updated_at = excluded.updated_at",
-                        params![
-                            lease.tenant.tenant_id().as_str(),
-                            lease.submission_id.submitter,
-                            lease.submission_id.submission_id,
-                            lease.manifest_id,
-                            file_url,
-                            Utc::now().to_rfc3339(),
-                            lease.worker_id.as_str(),
-                            lease.fencing_token as i64
-                        ],
-                    )
-                    .map_err(|e| {
-                        StorageError::Backend(classify_sqlite_error("record completed file", e))
-                    })
+                    let recorded = conn
+                        .execute(
+                            "INSERT INTO bulk_manifest_file_progress
+                                (tenant_id, submitter, submission_id, manifest_id, file_url,
+                                 completed, updated_at)
+                             SELECT ?1, ?2, ?3, ?4, ?5, 1, ?6
+                             FROM bulk_manifests
+                             WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
+                               AND manifest_id = ?4 AND worker_id = ?7 AND fencing_token = ?8
+                             ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url)
+                             DO UPDATE SET completed = 1, updated_at = excluded.updated_at",
+                            params![
+                                lease.tenant.tenant_id().as_str(),
+                                lease.submission_id.submitter,
+                                lease.submission_id.submission_id,
+                                lease.manifest_id,
+                                file_url,
+                                Utc::now().to_rfc3339(),
+                                lease.worker_id.as_str(),
+                                lease.fencing_token as i64
+                            ],
+                        )
+                        .map_err(|e| {
+                            StorageError::Backend(classify_sqlite_error("record completed file", e))
+                        })?;
+                    if recorded > 0 {
+                        conn.execute(
+                            "UPDATE bulk_manifests SET attempts = 0
+                             WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
+                               AND manifest_id = ?4 AND worker_id = ?5 AND fencing_token = ?6",
+                            params![
+                                lease.tenant.tenant_id().as_str(),
+                                lease.submission_id.submitter,
+                                lease.submission_id.submission_id,
+                                lease.manifest_id,
+                                lease.worker_id.as_str(),
+                                lease.fencing_token as i64
+                            ],
+                        )
+                        .map_err(|e| {
+                            StorageError::Backend(classify_sqlite_error(
+                                "refund manifest attempts",
+                                e,
+                            ))
+                        })?;
+                    }
+                    Ok::<usize, StorageError>(recorded)
                 }
             },
         )
@@ -2998,9 +3093,11 @@ impl SubmitWorkerStorage for SqliteBackend {
         if self.is_memory() {
             return;
         }
+        let truncate_owed = self.purge_truncate_owed().clone();
         let outcome = self
-            .run_blocking(|conn| {
-                checkpoint_wal(conn).map_err(|e| internal_error(format!("WAL checkpoint: {e}")))
+            .run_blocking_to_completion(move |conn| {
+                super::wal::settling_purges(&truncate_owed, || checkpoint_wal(conn))
+                    .map_err(|e| internal_error(format!("WAL checkpoint: {e}")))
             })
             .await;
         match outcome {
@@ -3045,11 +3142,16 @@ impl SubmitWorkerStorage for SqliteBackend {
         fetch: ManifestFetchParams<'_>,
     ) -> StorageResult<()> {
         let conn = self.get_connection()?;
-        let headers_json = serde_json::to_string(fetch.file_request_headers).ok();
+        // Never stored in the clear (GHSA-g93p-8hm6-4f25).
+        let sealed = bulk_submit_secrets::seal_fetch_secrets(
+            &fetch_secret_scope(tenant, id, manifest_id),
+            fetch.file_request_headers,
+            fetch.file_encryption_key,
+        )
+        .map_err(|e| internal_error(format!("seal manifest fetch credentials: {e}")))?;
+        let headers_json = sealed.file_request_headers;
         let oauth_json = serde_json::to_string(fetch.oauth_metadata_urls).ok();
-        let encryption_json = fetch
-            .file_encryption_key
-            .and_then(|v| serde_json::to_string(v).ok());
+        let encryption_json = sealed.file_encryption_key;
         let import_json = serde_json::to_string(fetch.import_directives).ok();
         let metadata_json = serde_json::to_string(fetch.metadata).ok();
         conn.execute(
@@ -3101,7 +3203,8 @@ impl SubmitWorkerStorage for SqliteBackend {
             .filter_map(|r| r.ok())
             .collect();
         conn.execute(
-            "UPDATE bulk_manifests SET status = 'replaced'
+            "UPDATE bulk_manifests SET status = 'replaced',
+                 file_request_headers = NULL, file_encryption_key = NULL
              WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3 AND manifest_url = ?4",
             params![tenant_id, id.submitter, id.submission_id, manifest_url],
         )
@@ -3167,9 +3270,11 @@ impl SubmitWorkerStorage for SqliteBackend {
         let cutoff = (now
             - chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(86400)))
         .to_rfc3339();
-        // Terminal submissions, or in-progress ones with no unfinished manifest
-        // (abandoned). The worker heartbeat does not move `updated_at`, so an
-        // in-progress submission with pending/processing work is never listed.
+        // Aborted submissions, plus complete or in-progress ones with no
+        // unfinished manifest. The worker heartbeat does not move `updated_at`,
+        // so a submission with pending/processing work is never listed --
+        // `complete` included: it only means no further manifests will come,
+        // and the ones already registered can ingest for longer than the TTL.
         // Unknown statuses are excluded in SQL: one corrupt row would otherwise
         // fail the parse below and with it every sweep pass.
         let mut stmt = conn
@@ -3177,8 +3282,8 @@ impl SubmitWorkerStorage for SqliteBackend {
                 "SELECT s.tenant_id, s.submitter, s.submission_id, s.status
                  FROM bulk_submissions s
                  WHERE s.updated_at < ?1
-                   AND (s.status IN ('complete', 'aborted')
-                        OR (s.status IN ('in-progress', 'in_progress')
+                   AND (s.status = 'aborted'
+                        OR (s.status IN ('complete', 'in-progress', 'in_progress')
                             AND NOT EXISTS (
                                 SELECT 1 FROM bulk_manifests m
                                 WHERE m.tenant_id = s.tenant_id
@@ -3229,12 +3334,19 @@ impl SubmitWorkerStorage for SqliteBackend {
             .map_err(|e| StorageError::Backend(classify_sqlite_error("begin purge", e)))?;
         let tenant_id = tenant.tenant_id().as_str();
         let cutoff = cutoff.to_rfc3339();
-        // Re-check under the write lock: still terminal and still old enough.
+        // Re-check under the write lock: still terminal, still old enough, and
+        // no manifest of a complete submission still being ingested.
         let eligible: bool = tx
             .query_row(
                 "SELECT 1 FROM bulk_submissions
                  WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
-                   AND status IN ('complete', 'aborted') AND updated_at < ?4",
+                   AND status IN ('complete', 'aborted') AND updated_at < ?4
+                   AND NOT (status = 'complete' AND EXISTS (
+                       SELECT 1 FROM bulk_manifests m
+                       WHERE m.tenant_id = bulk_submissions.tenant_id
+                         AND m.submitter = bulk_submissions.submitter
+                         AND m.submission_id = bulk_submissions.submission_id
+                         AND m.status IN ('pending', 'processing')))",
                 params![tenant_id, id.submitter, id.submission_id, cutoff],
                 |_| Ok(()),
             )
@@ -3418,21 +3530,75 @@ impl SubmitWorkerStorage for SqliteBackend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
+        // Two terms. The first is the open submissions that hold a place:
+        // no manifests yet, or one still pending or processing. The second is
+        // the `complete` submissions with a manifest still pending or
+        // processing; it starts from those manifests, not from the
+        // submissions, so that completed submissions kept until the TTL sweep
+        // are not each looked up on every kick-off.
+        //
+        // The dashboard's background loop reads this too, so the wait for a
+        // pooled connection is on a blocking thread (#3775).
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        self.run_read(move |conn: &rusqlite::Connection| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT
+                  (SELECT COUNT(*) FROM bulk_submissions s
+                   WHERE s.tenant_id = ?1 AND s.status = 'in-progress'
+                     AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                      WHERE m.tenant_id = s.tenant_id
+                                        AND m.submitter = s.submitter
+                                        AND m.submission_id = s.submission_id)
+                          OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                     WHERE m.tenant_id = s.tenant_id
+                                       AND m.submitter = s.submitter
+                                       AND m.submission_id = s.submission_id
+                                       AND m.status IN ('pending', 'processing'))))
+                  + (SELECT COUNT(*) FROM (
+                       SELECT DISTINCT m.tenant_id, m.submitter, m.submission_id
+                       FROM bulk_manifests m
+                       CROSS JOIN bulk_submissions s
+                       WHERE m.tenant_id = ?1 AND m.status IN ('pending', 'processing')
+                         AND s.tenant_id = m.tenant_id
+                         AND s.submitter = m.submitter
+                         AND s.submission_id = m.submission_id
+                         AND s.status = 'complete') AS queued_on_complete)",
+                    params![tenant_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+            Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
         let conn = self.get_connection()?;
         let count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM bulk_submissions s
-                 WHERE s.tenant_id = ?1 AND s.status = 'in-progress'
-                   AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
-                                    WHERE m.tenant_id = s.tenant_id
-                                      AND m.submitter = s.submitter
-                                      AND m.submission_id = s.submission_id)
-                        OR EXISTS (SELECT 1 FROM bulk_manifests m
-                                   WHERE m.tenant_id = s.tenant_id
-                                     AND m.submitter = s.submitter
-                                     AND m.submission_id = s.submission_id
-                                     AND m.status IN ('pending', 'processing')))",
-                params![tenant.tenant_id().as_str()],
+                "SELECT
+                  (SELECT COUNT(*) FROM bulk_submissions s
+                   WHERE s.status = 'in-progress'
+                     AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                      WHERE m.tenant_id = s.tenant_id
+                                        AND m.submitter = s.submitter
+                                        AND m.submission_id = s.submission_id)
+                          OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                     WHERE m.tenant_id = s.tenant_id
+                                       AND m.submitter = s.submitter
+                                       AND m.submission_id = s.submission_id
+                                       AND m.status IN ('pending', 'processing'))))
+                  + (SELECT COUNT(*) FROM (
+                       SELECT DISTINCT m.tenant_id, m.submitter, m.submission_id
+                       FROM bulk_manifests m
+                       CROSS JOIN bulk_submissions s
+                       WHERE m.status IN ('pending', 'processing')
+                         AND s.tenant_id = m.tenant_id
+                         AND s.submitter = m.submitter
+                         AND s.submission_id = m.submission_id
+                         AND s.status = 'complete') AS queued_on_complete)",
+                [],
                 |r| r.get(0),
             )
             .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
@@ -3938,7 +4104,8 @@ fn publish_manifest_artifacts_in_tx(
             "UPDATE bulk_manifests
              SET status = ?5, published_token = ?6, publication_status = ?7,
                  publication_error_message = ?8, publication_worker_id = ?9,
-                 worker_id = NULL, lease_expiry = NULL
+                 worker_id = NULL, lease_expiry = NULL,
+                 file_request_headers = NULL, file_encryption_key = NULL
              WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
                AND manifest_id = ?4 AND status = 'processing'
                AND worker_id = ?10 AND fencing_token = ?11",
@@ -6377,6 +6544,227 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    const SECRET_HEADER_VALUE: &str = "Bearer provider-s3cret-token";
+    const SECRET_CEK: &str = "c2VjcmV0LWNlay1ieXRlcw";
+
+    /// Stores a kick-off's fetch credentials on the seeded manifest.
+    async fn set_secret_fetch_params(
+        backend: &SqliteBackend,
+        tenant: &TenantContext,
+        sub_id: &SubmissionId,
+    ) -> String {
+        let manifest_id = backend.list_manifests(tenant, sub_id).await.unwrap()[0]
+            .manifest_id
+            .clone();
+        let headers = vec![("Authorization".to_string(), SECRET_HEADER_VALUE.to_string())];
+        let key = json!({"kty": "oct", "k": SECRET_CEK});
+        backend
+            .set_manifest_fetch_params(
+                tenant,
+                sub_id,
+                &manifest_id,
+                ManifestFetchParams {
+                    file_request_headers: &headers,
+                    file_encryption_key: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        manifest_id
+    }
+
+    /// The two credential columns exactly as the database holds them.
+    fn stored_fetch_secrets(
+        backend: &SqliteBackend,
+        sub_id: &SubmissionId,
+    ) -> (Option<String>, Option<String>) {
+        backend
+            .get_connection()
+            .unwrap()
+            .query_row(
+                "SELECT file_request_headers, file_encryption_key FROM bulk_manifests
+                 WHERE submission_id = ?1",
+                params![sub_id.submission_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// GHSA-g93p-8hm6-4f25: the kick-off's `fileRequestHeader` values and
+    /// `fileEncryptionKey` are not readable from the table, and the worker
+    /// still gets them back.
+    #[tokio::test]
+    async fn fetch_credentials_are_sealed_at_rest_and_round_trip() {
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let sub_id = seed_claimable(&backend, &tenant).await;
+        set_secret_fetch_params(&backend, &tenant, &sub_id).await;
+
+        let (headers, key) = stored_fetch_secrets(&backend, &sub_id);
+        let (headers, key) = (headers.unwrap(), key.unwrap());
+        for stored in [&headers, &key] {
+            assert!(bulk_submit_secrets::is_sealed(stored), "{stored}");
+            assert!(!stored.contains("s3cret"));
+            assert!(!stored.contains("Authorization"));
+            assert!(!stored.contains(SECRET_CEK));
+        }
+
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(
+            view.file_request_headers,
+            vec![("Authorization".to_string(), SECRET_HEADER_VALUE.to_string())]
+        );
+        assert_eq!(
+            view.file_encryption_key,
+            Some(json!({"kty": "oct", "k": SECRET_CEK}))
+        );
+    }
+
+    /// GHSA-g93p-8hm6-4f25: a value sealed for one manifest does not open on
+    /// another row, and the view says so instead of returning it or nothing.
+    #[tokio::test]
+    async fn fetch_credentials_copied_from_another_manifest_do_not_open() {
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let donor = seed_claimable(&backend, &tenant).await;
+        set_secret_fetch_params(&backend, &tenant, &donor).await;
+        let (donor_headers, _) = stored_fetch_secrets(&backend, &donor);
+        backend
+            .abort_submission(&tenant, &donor, "done")
+            .await
+            .unwrap();
+
+        let sub_id = seed_claimable(&backend, &tenant).await;
+        backend
+            .get_connection()
+            .unwrap()
+            .execute(
+                "UPDATE bulk_manifests SET file_request_headers = ?1 WHERE submission_id = ?2",
+                params![donor_headers, sub_id.submission_id],
+            )
+            .unwrap();
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(
+            view.fetch_secrets_error.as_deref(),
+            Some(bulk_submit_secrets::FETCH_SECRETS_UNREADABLE)
+        );
+        assert!(view.file_request_headers.is_empty());
+    }
+
+    /// GHSA-g93p-8hm6-4f25: every way a manifest settles drops its fetch
+    /// credentials, since nothing fetches for it again.
+    #[tokio::test]
+    async fn fetch_credentials_are_cleared_when_a_manifest_settles() {
+        for how in ["finish", "fail", "abort", "replace"] {
+            let backend = create_test_backend();
+            let tenant = create_test_tenant();
+            let sub_id = seed_claimable(&backend, &tenant).await;
+            set_secret_fetch_params(&backend, &tenant, &sub_id).await;
+            assert!(stored_fetch_secrets(&backend, &sub_id).0.is_some());
+
+            match how {
+                "finish" | "fail" => {
+                    let lease = backend
+                        .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    backend.mark_manifest_processing(&lease).await.unwrap();
+                    // Still needed while the manifest is being fetched.
+                    assert!(stored_fetch_secrets(&backend, &sub_id).0.is_some());
+                    if how == "finish" {
+                        backend.finish_manifest(&lease).await.unwrap();
+                    } else {
+                        backend.fail_manifest(&lease, "gave up").await.unwrap();
+                    }
+                }
+                "abort" => {
+                    backend
+                        .abort_submission(&tenant, &sub_id, "cancelled")
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    backend
+                        .replace_manifest_by_url(
+                            &tenant,
+                            &sub_id,
+                            "http://example.com/manifest.json",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                stored_fetch_secrets(&backend, &sub_id),
+                (None, None),
+                "{how}"
+            );
+        }
+    }
+
+    /// GHSA-g93p-8hm6-4f25: startup removes the plain-JSON credentials an
+    /// earlier build left on finished manifests, and leaves an unfinished
+    /// manifest's alone so it can still be fetched.
+    #[tokio::test]
+    async fn startup_scrubs_plaintext_credentials_of_finished_manifests_only() {
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let finished = seed_claimable(&backend, &tenant).await;
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        backend.finish_manifest(&lease).await.unwrap();
+        let in_flight = seed_claimable(&backend, &tenant).await;
+        // As a build before the fix wrote them.
+        backend
+            .get_connection()
+            .unwrap()
+            .execute(
+                "UPDATE bulk_manifests
+                 SET file_request_headers = '[[\"Authorization\",\"Bearer old\"]]',
+                     file_encryption_key = '{\"kty\":\"oct\",\"k\":\"b2xk\"}'",
+                [],
+            )
+            .unwrap();
+
+        backend.init_schema().unwrap();
+
+        assert_eq!(stored_fetch_secrets(&backend, &finished), (None, None));
+        assert!(stored_fetch_secrets(&backend, &in_flight).0.is_some());
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(
+            view.file_request_headers,
+            vec![("Authorization".to_string(), "Bearer old".to_string())]
+        );
+        assert_eq!(
+            view.file_encryption_key,
+            Some(json!({"kty": "oct", "k": "b2xk"}))
+        );
+        backend.finish_manifest(&lease).await.unwrap();
+        assert_eq!(stored_fetch_secrets(&backend, &in_flight), (None, None));
     }
 
     /// Both writers into a manifest's progress columns add rather than assign,

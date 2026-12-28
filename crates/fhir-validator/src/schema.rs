@@ -117,6 +117,17 @@ pub struct FhirSchema {
     /// equal; extra data keys permitted).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<Value>,
+    /// Most characters a string value may have (`ElementDefinition.maxLength`).
+    /// A Helios keyword: FHIR Schema defines none for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<u64>,
+    /// Inclusive lower bound (`ElementDefinition.minValue[x]`), in the JSON
+    /// form of the element's type. A Helios keyword, like `max_length`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_value: Option<Value>,
+    /// Inclusive upper bound (`ElementDefinition.maxValue[x]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_value: Option<Value>,
     /// Terminology binding. Only `required`-strength bindings are enforced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<Binding>,
@@ -171,6 +182,12 @@ pub struct FhirSchema {
     /// Schema; absent from the upstream conformance fixtures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regex: Option<String>,
+    /// On a primitive element: the schema of its `_name` sidecar, which
+    /// carries the primitive's Element part (`id`, `extension`). A profile
+    /// that expands a primitive (`Patient.birthDate.extension:x`) constrains
+    /// the sidecar, not the primitive value. Not part of upstream FHIR Schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element_part: Option<Arc<FhirSchema>>,
 }
 
 impl FhirSchema {
@@ -267,11 +284,18 @@ pub struct Slice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Match {
-    /// `pattern` | `binding` | `profile` | `type` (the reference validator
-    /// only implements `pattern`; we start there too).
+    /// `pattern` | `binding` | `profile` | `type` | `exists` | `extension` |
+    /// `all`. `exists` carries `[{path, exists}]`; `extension` is a
+    /// `{url, pattern | extension}` chain. `all` ANDs nested match objects.
+    /// `resolve-ref` follows a Reference against the instance graph plus any
+    /// `ValidationOptions::resolution_resources` the caller supplied.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
-    /// The pattern / binding / profile / type payload.
+    /// The pattern / binding / profile / type / exists / extension payload. A
+    /// `type`, `profile` or `binding` leaf is a string, or an array of strings
+    /// that match when any one does. A `type`, `profile`, or `binding` path
+    /// may use the key `extension('url')` to step into the extensions with
+    /// that url.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
     /// Match against the resolved reference target instead of the reference

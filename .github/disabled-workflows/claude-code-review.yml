@@ -11,13 +11,21 @@ on:
 
 jobs:
   claude-review:
-    # Optional: Filter by PR author
-    # if: |
-    #   github.event.pull_request.user.login == 'external-contributor' ||
-    #   github.event.pull_request.user.login == 'new-developer' ||
-    #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
+    # Skip pull requests opened by bots (Dependabot and the like):
+    # claude-code-action refuses a run whose actor is a bot unless it is in
+    # `allowed_bots`, and a Dependabot-triggered run does not get
+    # CLAUDE_CODE_OAUTH_TOKEN anyway (it sees only Dependabot secrets), so
+    # allowing the bot would just move the failure to authentication.
+    # A manual run (workflow_dispatch) can still review a bot's PR.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.type != 'Bot'
 
-    runs-on: [self-hosted, Linux]
+    # GitHub-hosted, unlike most workflows here: this job holds
+    # CLAUDE_CODE_OAUTH_TOKEN, and claude-code-action writes credentials and
+    # session state to the runner's home directory and git config. A hosted
+    # runner is discarded after the job; the self-hosted Linux runners keep
+    # their home directory and checkout and also build pull-request code. The
+    # job builds nothing, so it needs no self-hosted cache.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
@@ -32,26 +40,15 @@ jobs:
 
       - name: Run Claude Code Review
         id: claude-review
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
-          plugins: 'code-review@claude-code-plugins'
+          # The marketplace is a directory of this repository, and its one
+          # entry names the plugin's commit. To take a newer plugin, change
+          # `sha` in .github/claude-review-marketplace/.claude-plugin/marketplace.json
+          # to a commit of anthropics/claude-plugins-official (#3835).
+          plugin_marketplaces: './.github/claude-review-marketplace'
+          plugins: 'code-review@hfs-ci'
           prompt: '/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number || github.event.inputs.pr_number }}'
           # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
           # or https://code.claude.com/docs/en/cli-reference for available options
-
-      # claude-code-action points `origin` at a URL carrying this job's token
-      # and leaves it there. This job runs in the runner's shared checkout, so
-      # the next job's actions/checkout sees a remote URL that isn't
-      # github.com/<repo>, deletes the whole working tree and clones it again.
-      # Every file then has a new mtime, and cargo rebuilds every workspace
-      # crate in that job (~9 extra minutes of test-rust, 2026-11-04). Put the
-      # URL back, which also keeps the token out of .git/config.
-      - name: Restore the checkout's remote URL
-        if: always()
-        # Guarded: an earlier step can fail before there is a checkout.
-        run: |
-          if git rev-parse --git-dir >/dev/null 2>&1; then
-            git remote set-url origin "${{ github.server_url }}/${{ github.repository }}"
-          fi

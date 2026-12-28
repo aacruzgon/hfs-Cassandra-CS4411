@@ -564,6 +564,12 @@ impl ResourceStorage for CompositeSubmitJobs {
         self.composite.sof_terminology_store()
     }
 
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>> {
+        self.composite.subscription_authority_store()
+    }
+
     async fn count_by_types(
         &self,
         tenant: &TenantContext,
@@ -1062,6 +1068,14 @@ impl SubmitWorkerStorage for CompositeSubmitJobs {
         self.primary.checkpoint_after_file().await;
     }
 
+    async fn begin_bulk_ingest(&self, estimated_resources: Option<u64>) -> StorageResult<bool> {
+        self.primary.begin_bulk_ingest(estimated_resources).await
+    }
+
+    async fn end_bulk_ingest(&self) -> StorageResult<()> {
+        self.primary.end_bulk_ingest().await
+    }
+
     async fn fail_manifest(
         &self,
         lease: &ManifestLease,
@@ -1172,6 +1186,10 @@ impl SubmitWorkerStorage for CompositeSubmitJobs {
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
         self.primary.count_active_submissions(tenant).await
+    }
+
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        self.primary.count_active_submissions_all_tenants().await
     }
 
     async fn list_expired_submissions(
@@ -1972,6 +1990,14 @@ mod tests {
         let diagnostics = oo["issue"][0]["diagnostics"].as_str().unwrap();
         assert!(diagnostics.contains("Patient/p-reject-1"));
         assert!(diagnostics.contains("$reindex"));
+        assert!(
+            diagnostics.contains(crate::error::INTERNAL_STORAGE_TEXT),
+            "{diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("secondary rejected"),
+            "the secondary's own error text stays in the log: {diagnostics}"
+        );
 
         let ok = results
             .iter()

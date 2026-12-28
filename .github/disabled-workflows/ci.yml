@@ -101,14 +101,32 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # A pull request from a fork never gets a self-hosted agent. Those agents
+    # keep their home directory, toolchain and checkout between jobs, and tag
+    # runs build the release on them, so code from outside the repository must
+    # not run there. A fork's run goes to a GitHub-hosted machine and fails in
+    # its first step: the check stays red, which says the tests did not run
+    # (a skipped job would report success). To test a fork's change, a
+    # maintainer pushes it to a branch of this repository.
+    #
+    # This guard is in the file the pull request can edit, so it does not
+    # stand alone: the repository setting "Require approval for all external
+    # contributors" holds a fork's run until a maintainer approves it. Do not
+    # approve a fork run whose diff touches .github/.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON(format('["self-hosted", "{0}"]', matrix.os)) }}
     # Bound the whole job so a genuine hang fails fast instead of parking a
     # runner for hours. Healthy runs on the slowest runner (the old Windows
     # agent) took ~105-115 min, so 120 cancelled good runs; 180 left headroom.
-    # 300 adds the wait for a Docker host slot (up to 120 min); the test step
-    # carries its own 150-minute bound.
+    # 300 adds the wait for a Docker host slot (up to 120 min); the two test
+    # steps carry their own bounds.
     timeout-minutes: 300
     steps:
+      - name: Refuse a fork pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::Test Rust does not run for pull requests from forks: the self-hosted agents are for this repository's own branches. A maintainer can push this change to a branch of the repository to test it."
+          exit 1
+
       - name: Verify DOCKER_HOST is set
         if: env.DOCKER_HOST == ''
         run: |
@@ -239,9 +257,8 @@ jobs:
           mode: preflight
           min-free-gb: ${{ runner.os == 'Linux' && '90' || '175' }}
 
-      # The build and the test run are separate steps so each gets its own
-      # timing, and the run splits `mongodb_tests` into its own lane. See
-      # .github/scripts/test-rust.sh.
+      # The build and the two test phases are separate steps so each gets its
+      # own timing. See .github/scripts/test-rust.sh.
       #
       # The build step reports its peak memory (process RAM and swap, from the
       # container's cgroup) in the job summary and uploads cargo's `--timings`
@@ -260,9 +277,30 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      # Everything that starts no container: unit tests, doc-tests and the
+      # ~370 of ~430 integration targets docker-free-tests.py lists. Before the
+      # slot, not inside it: the job used to hold one of the host's two slots
+      # for the whole test step, and the jobs behind it waited on their agents
+      # with nothing running (21 minutes on average, 2026-11-29..12-07). If
+      # this step fails the job stops here and takes no slot.
+      #
+      # `--all-features` enables R5, so this is the one job where the R5 FHIRPath
+      # conformance suite is live rather than compiled to its `#[cfg(not(R5))]`
+      # no-op twin. HFS_REQUIRE_R5 makes that a hard requirement here: if the
+      # feature ever stops being enabled, `r5_suite_must_not_be_a_noop` fails
+      # instead of the suite quietly verifying nothing (issue #307).
+      - name: Run tests that need no Docker
+        shell: bash
+        timeout-minutes: 120
+        env:
+          HFS_REQUIRE_R5: "1"
+          HFS_TEST_PLAN: ${{ runner.temp }}/test-plan.txt
+        run: bash .github/scripts/test-rust.sh run-local
+
       # Cap how many testcontainer suites share the Docker host; see
-      # .github/scripts/docker-host-slot.sh. Taken after the build, which
-      # needs no containers, so a waiting job has already done that work.
+      # .github/scripts/docker-host-slot.sh. Taken after the build and the
+      # tests above, which need no containers, so a waiting job has already
+      # done that work and holds the slot only for the tests that use the host.
       # `vars.DOCKER_HOST_TEST_SLOTS` overrides the default of 2 (0 = no cap).
       - name: Wait for a Docker host slot
         # Not when "Select tests" found no selected test that starts a
@@ -273,12 +311,11 @@ jobs:
           DOCKER_HOST_TEST_SLOTS: ${{ vars.DOCKER_HOST_TEST_SLOTS }}
         run: bash .github/scripts/docker-host-slot.sh acquire
 
-      # `--all-features` enables R5, so this is the one job where the R5 FHIRPath
-      # conformance suite is live rather than compiled to its `#[cfg(not(R5))]`
-      # no-op twin. HFS_REQUIRE_R5 makes that a hard requirement here: if the
-      # feature ever stops being enabled, `r5_suite_must_not_be_a_noop` fails
-      # instead of the suite quietly verifying nothing (issue #307).
-      - name: Run tests with all features
+      # The tests that start containers, with `mongodb_tests` in its own lane.
+      - name: Run tests that need Docker
+        # Not when "Select tests" found no selected test that starts a
+        # container, as for the slot above.
+        if: steps.plan.outputs.docker != 'false'
         shell: bash
         # The step's own bound, now that the job's has room for the slot wait.
         timeout-minutes: 150
@@ -312,7 +349,7 @@ jobs:
           # suite pass vacuously for its entire existence (#390).
           RUN_MINIO_S3_ES_TESTS: "1"
           HFS_TEST_PLAN: ${{ runner.temp }}/test-plan.txt
-        run: bash .github/scripts/test-rust.sh run
+        run: bash .github/scripts/test-rust.sh run-docker
 
       # The MinIO suite as a whole stays opt-in (RUN_MINIO_S3_TESTS) because the
       # full S3 resource-CRUD tests are slow. The per-user settings subset is not
@@ -366,6 +403,19 @@ jobs:
         shell: bash
         run: bash .github/scripts/docker-host-slot.sh release
 
+      # On a pull request this job is the only one that starts containers, so
+      # it reaps them itself instead of leaving that to `cleanup-test-containers`.
+      # That job took 12 seconds but had to wait for an agent first (19 minutes
+      # at the median, over five hours at the 90th percentile, 2026-11-29..12-07),
+      # and the run was not finished until it had.
+      - name: Reap this run's testcontainers
+        if: always() && github.event_name == 'pull_request'
+        uses: ./.github/actions/reap-test-containers
+
+      - name: GC the Docker host
+        if: always() && github.event_name == 'pull_request'
+        uses: ./.github/actions/docker-host-gc
+
       # Last step, and non-fatal by construction. `clean: false` above keeps the
       # target dir warm across runs, which is what makes this job fit in 120
       # minutes — but cargo never evicts the artifacts a bump or a toolchain
@@ -390,18 +440,14 @@ jobs:
     # leg's live Mongo container mid-suite); it now runs only on its own
     # schedule, under its own run_id.
     needs: [test-rust, coverage]
-    if: always()
-    env:
-      # Orphan sweep only. Must comfortably exceed the longest CI job runtime so
-      # a *concurrent* run's live containers on the shared docker host are never
-      # killed mid-test. The extended beta/nightly legs run ~90 minutes, so 90
-      # was not enough; 180 matches the docker-host-gc default.
-      MAX_CONTAINER_AGE_MIN: 180
+    # Not on a pull request: `test-rust` is the only job that starts containers
+    # there, and reaps them in its own last steps.
+    if: always() && github.event_name != 'pull_request'
     steps:
-      # Only the composite action is needed here, not the tree — a cone-mode
+      # Only the composite actions are needed here, not the tree — a cone-mode
       # sparse checkout keeps this job as cheap as it was before it had any
       # checkout at all.
-      - name: Check out the Docker host GC action
+      - name: Check out the cleanup actions
         uses: actions/checkout@v7
         with:
           # Into its own directory, never the shared runner checkout. A sparse
@@ -417,47 +463,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Reap this run's testcontainers
-        run: |
-          # testcontainers-rs removes a container only from `Drop for
-          # ContainerAsync`, and every suite parks its container in a `static
-          # OnceCell` — statics are never dropped, so even a fully green run
-          # leaks one container per test binary. The `watchdog` feature does not
-          # help: it fires on SIGTERM/SIGINT/SIGQUIT, not on normal exit or on
-          # the SIGKILL an OOM-kill delivers. Reaping here is the only cleanup.
-          #
-          # The test helpers stamp `github.run_id`, which is exactly what makes
-          # them reapable. No age guard: these are *this* run's containers, and
-          # by construction they are only minutes old.
-          #
-          # `-v` is load-bearing. The postgres/elasticsearch/mongo images all
-          # declare VOLUME in their Dockerfiles, so every testcontainer gets an
-          # anonymous volume — and plain `docker rm -f` leaves it behind
-          # forever. That is what filled the shared host's 200G ZFS quota until
-          # containerd could not even write meta.db and *every* container start
-          # failed with "disk quota exceeded". `-v` removes only anonymous
-          # volumes; named volumes are never touched.
-          docker ps -aq --filter "label=github.run_id=${{ github.run_id }}" \
-            | xargs -r docker rm -fv || true
-
-      - name: Sweep orphaned testcontainers from dead runs
-        run: |
-          # Backstop for containers the run_id filter cannot see: leaks from runs
-          # that died before reaching this job, and the few suites that don't
-          # stamp github.run_id. testcontainers-rs unconditionally applies
-          # `org.testcontainers.managed-by=testcontainers` to every container, so
-          # that label plus an age guard is a safe net.
-          now=$(date +%s)
-          reaped=0
-          for id in $(docker ps -q --filter "label=org.testcontainers.managed-by=testcontainers"); do
-            started=$(docker inspect -f '{{.State.StartedAt}}' "$id" 2>/dev/null) || continue
-            age_min=$(( (now - $(date -d "$started" +%s)) / 60 ))
-            if [ "$age_min" -ge "$MAX_CONTAINER_AGE_MIN" ]; then
-              echo "Reaping orphan $id (age ${age_min}m)"
-              docker rm -fv "$id" || true
-              reaped=$((reaped + 1))
-            fi
-          done
-          echo "Swept ${reaped} orphaned testcontainer(s)."
+        uses: ./.gc-actions/.github/actions/reap-test-containers
 
       # Last, so it runs after the reaps above have released this run's volumes.
       # `ci.yml` fires on every push and PR, which makes this the sweep that
@@ -482,8 +488,14 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
-    needs: [test-rust]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not take a
+    # self-hosted one from the test jobs. It compiles pysof from nothing there.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
+    # No `needs: [test-rust]`: this job builds pysof itself and uses nothing
+    # `test-rust` produces. Waiting for it only meant queueing for an agent a
+    # second time, after the ~50 minutes of `test-rust`, for a one-minute job
+    # (20 minutes at the median, over six hours at the 90th percentile,
+    # 2026-11-29..12-07). The tag-only `build` still needs both.
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -494,6 +506,7 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Install Rust toolchain
@@ -539,6 +552,14 @@ jobs:
           # The main-thread stack already defaults to 8 MB on macOS, matching
           # the Linux `-zstack-size=8388608`, so no override is needed.
 
+      # A hosted runner has neither uv nor, on some images, lld, which the
+      # linker config above names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          pipx install uv
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
+
       - name: Build pysof wheel
         working-directory: crates/pysof
         run: uv run maturin develop
@@ -559,7 +580,7 @@ jobs:
       # maturin compiles pysof into the same shared workspace target dir, so
       # this job accumulates like the Rust ones. See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   # Linting is split into five jobs that run in parallel: fmt (seconds, the
@@ -583,7 +604,12 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner. It compiles nothing
+    # (`cargo fmt --check` and a grep), so it gains nothing from the warm
+    # target directory on the self-hosted agents, and there it waited in the
+    # same queue as the 80-minute `test-rust` jobs: hours for a job that takes
+    # seconds, when many PRs are open. The macOS leg stays on the Mac agent.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -593,13 +619,19 @@ jobs:
       # With `clean: false` a reused workspace keeps files materialized under
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
+      # Only the self-hosted macOS leg reuses a workspace.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          # Named because a hosted runner starts without the self-hosted
+          # agents' existing toolchain, and this action installs the minimal
+          # profile, which has no rustfmt.
+          components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -618,7 +650,11 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not take a
+    # self-hosted one from the test jobs. It is slower there (about 25
+    # minutes, measured on #3871), which costs nothing while `Test Rust` is the
+    # longest job of the run.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
       # test jobs' parallel compiles and links from exhausting memory. Clippy
@@ -635,12 +671,29 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
 
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          rustup component add clippy
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
+
       - name: Run clippy
+        env:
+          # One job at a time on a hosted runner (16 GB). helios-fhir's
+          # all-versions lib and lib-test checks each need most of that, and at
+          # the default job count they overlap and the runner is shut down
+          # ("The runner has received a shutdown signal", no compiler output).
+          # With one job the lowest free memory measured on #3871 was 1.1 GB,
+          # so if this job starts dying that way, memory is the first suspect.
+          CARGO_BUILD_JOBS: ${{ runner.environment == 'github-hosted' && '1' || 'default' }}
         run: |
           cargo clippy --all-targets --all-features -- -D warnings -A clippy::items_after_test_module -A clippy::large_enum_variant -A clippy::question_mark -A clippy::collapsible_match -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::doc-overindented-list-items -A clippy::doc-lazy-continuation
 
@@ -663,7 +716,7 @@ jobs:
 
       # See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   lint-backends:
@@ -677,7 +730,10 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not wait for a
+    # self-hosted one behind the test jobs. Measured on #3871: this job stays
+    # well inside the hosted runner's 16 GB at the default job count.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
       # test jobs' parallel compiles and links from exhausting memory. Clippy
@@ -694,10 +750,19 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
+
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          rustup component add clippy
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
 
       # The `lint-clippy` run uses `--all-features`, and every workflow that
       # builds `hfs` on a PR enables most backends at once, so an item gated on
@@ -718,7 +783,7 @@ jobs:
 
       # See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   lint-fhir-versions:
@@ -732,7 +797,10 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not wait for a
+    # self-hosted one behind the test jobs. Measured on #3871: this job stays
+    # well inside the hosted runner's 16 GB at the default job count.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
       # test jobs' parallel compiles and links from exhausting memory. Clippy
@@ -749,10 +817,19 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
+
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          rustup component add clippy
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
 
       # FHIR version features are the other axis a default build never
       # exercises. `helios-audit`'s R5/R6 features deliberately enable
@@ -800,7 +877,7 @@ jobs:
 
       # See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   lint-pysof:
@@ -814,7 +891,9 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner: ruff and mypy build no
+    # Rust, so a self-hosted runner's warm target directory is no use to them.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -825,12 +904,17 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       # `uv run` would install pysof itself into the venv, which is a maturin
       # build of the Rust extension (once 12 minutes in this job). ruff and
       # mypy need only the dev tools: mypy reads `_pysof.pyi`, not the
       # compiled module. So sync without the project and run with --no-sync.
+      - name: Install uv on the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: pipx install uv
+
       - name: Install pysof dev tools
         working-directory: crates/pysof
         run: uv sync --frozen --no-install-project
@@ -852,65 +936,25 @@ jobs:
 
   security:
     name: Security Audit
-    runs-on: [self-hosted, Linux]
-    needs: [lint, lint-clippy, lint-backends, lint-fhir-versions, lint-pysof]
+    # On a GitHub-hosted runner, and with no `needs`. `cargo audit` reads
+    # Cargo.lock and the advisory database; it builds nothing from this
+    # workspace, so it has no use for the self-hosted agents' warm target
+    # directory. It used to wait for the five lint jobs and then for a free
+    # agent, behind every `test-rust` job queued by then: with many PRs open
+    # this one-minute job reported hours after the rest of its run. A PR's
+    # merge still needs every check green, so the lint jobs gate it as before.
+    runs-on: ubuntu-latest
     # `cargo audit` reads Cargo.lock and is OS-independent, so the nightly
     # pass skips it rather than repeat the push/PR result.
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.os == 'Linux')
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          clean: false
-
-      # With `clean: false` a reused workspace keeps files materialized under
-      # whatever line-ending rules held when they were first checked out, so
-      # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
-      - name: Renormalize the working tree
-        uses: ./.github/actions/renormalize-eol
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-
-      - name: Configure Rust to use LLD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p ~/.cargo
-          rm -f ~/.cargo/config.toml
-          echo '[target.x86_64-unknown-linux-gnu]' >> ~/.cargo/config.toml
-          echo 'linker = "clang"' >> ~/.cargo/config.toml
-          echo 'rustflags = ["-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=-Wl,-zstack-size=8388608"]' >> ~/.cargo/config.toml
-
-      - name: Configure Rust linker (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p ~/.cargo
-          rm -f ~/.cargo/config.toml
-          echo '[target.aarch64-apple-darwin]' >> ~/.cargo/config.toml
-          echo 'linker = "clang"' >> ~/.cargo/config.toml
-          # `-A linker_messages` is a rustc lint flag, not a linker flag. Current
-          # stable makes `linker_messages` warn-by-default, and ld64 prints
-          # "__eh_frame section too large (max 16MB) to encode dwarf unwind
-          # offsets in compact unwind table" for every large debug test binary
-          # (hfs, helios-rest/-persistence/-sof/-fhirpath tests). It is benign:
-          # unwinding falls back to the DWARF tables, which only matters for
-          # panic-heavy hot paths, and these are test builds.
-          echo 'rustflags = ["-A", "linker_messages"]' >> ~/.cargo/config.toml
-          # No custom linker flags on macOS. Two that were tried here both
-          # broke the build:
-          #   * `-undefined dynamic_lookup` is a loadable-bundle linker mode,
-          #     invalid for executables/test binaries. On Apple Silicon it
-          #     yields Mach-O binaries dyld cannot map against the shared cache
-          #     ("syscall to map cache into shared region failed" ->
-          #     SystemConfiguration.framework fails to load -> SIGABRT).
-          #   * `-stack_size` is rejected by ld64 on any non-main-executable
-          #     link ("-stack_size option can only be used when linking a main
-          #     executable"), and cargo applies rustflags to proc-macro/cdylib
-          #     links too (e.g. serde_derive), so it fails the build outright.
-          # The main-thread stack already defaults to 8 MB on macOS, matching
-          # the Linux `-zstack-size=8388608`, so no override is needed.
 
       - name: Install cargo-audit
         run: cargo install cargo-audit
@@ -1018,11 +1062,6 @@ jobs:
           --ignore RUSTSEC-2026-0346
           --ignore RUSTSEC-2026-0349
           --ignore RUSTSEC-2026-0387
-
-      # See the note in `test-rust`.
-      - name: Cap target dir size
-        if: always()
-        uses: ./.github/actions/cargo-target-gc
 
   coverage:
     name: Code Coverage
@@ -1215,9 +1254,12 @@ jobs:
 
       # Upload to Codecov
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          # The Codecov CLI this step downloads. Dependabot does not update
+          # it: take the tag from github.com/codecov/codecov-cli/releases (#3835).
+          version: v11.3.2
           files: lcov.info
           fail_ci_if_error: true
 
@@ -1233,8 +1275,13 @@ jobs:
     # Linux always. The HL7 FHIRPath validator
     # (HeliosSoftware/Hl7.Fhir.FhirPath.Validator) ships no macOS build, and
     # the FHIRPath crate's own tests run on Windows in windows-nightly.yml.
-    runs-on: [self-hosted, Linux]
-    needs: [test-rust]
+    # On a GitHub-hosted runner, so it does not take a self-hosted one from the
+    # test jobs. The validator and the test cases are downloaded on every run
+    # and the terminology server is a public address, so nothing here needs
+    # the self-hosted network or a warm target directory.
+    runs-on: ubuntu-latest
+    # No `needs: [test-rust]`, for the reason given on `test-python`: it builds
+    # `fhirpath-server` itself.
     # This job had no ceiling at all, so a hang held a scarce self-hosted
     # runner until GitHub's 6h default fired. Green runs are ~15-20 min (#287).
     timeout-minutes: 45
@@ -1647,7 +1694,22 @@ jobs:
             // Comments are stripped first: the corpus carries commented-out tests
             // (testMatchesUnicodeCharacters), and demanding a result for a test that is
             // not live would make this gate permanently and unfixably red.
-            const xml = fs.readFileSync(xmlPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+            //
+            // <hacker> is stripped too (#3480). Upstream wraps the tests written to
+            // break engines (ReDoS, exponential growth, deep nesting) in <hacker>, not
+            // in <tests> directly, "so that a runner that reads tests/group/test doesn't
+            // run it by mistake", and the validator is such a runner: it never produces
+            // a result for them. The count is printed so the exclusion stays visible.
+            let hackerTests = 0;
+            const xml = fs.readFileSync(xmlPath, 'utf8')
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .replace(/<hacker\b[^>]*>[\s\S]*?<\/hacker>/g, block => {
+                hackerTests += (block.match(/<test\s+name="/g) || []).length;
+                return '';
+              });
+            if (hackerTests) {
+              core.info(`Manifest: ${hackerTests} test(s) inside <hacker> are not part of this gate; the validator does not run that group.`);
+            }
             const expected = [];
             const re = /<group\s+name="([^"]+)"|<test\s+name="([^"]+)"([^>]*)>/g;
             let m, group = null;
@@ -1790,7 +1852,7 @@ jobs:
       # NEXT run died in "Set up job", before any step could run. Must come
       # after the cleanup above so a sweep can never race the running server.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   # Release-only conformance gate: run the HTS suites as reusable
@@ -1835,9 +1897,23 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    runs-on: [self-hosted, Linux]
+    # GitHub-hosted, and the upload tool comes from an action pinned by commit.
+    # This job holds PYPI_API_TOKEN. It used to run on a self-hosted agent and
+    # call whatever `twine` was in that agent's ~/.local/bin, a directory every
+    # earlier job on the agent could write to. A hosted machine is new for
+    # each job and discarded after it.
+    runs-on: ubuntu-latest
     needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    # The workflow-level DOCKER_HOST points at the self-hosted Docker host on
+    # the private network, which a hosted runner cannot reach. The publish
+    # action is a container action, so the runner's `docker run` read it and
+    # timed out ("dial tcp ...:2375: i/o timeout"), failing v0.2.14's upload.
+    # Docker treats an empty DOCKER_HOST as unset and uses the runner's own.
+    env:
+      DOCKER_HOST: ""
     steps:
       - name: Download all pysof artifacts
         uses: actions/download-artifact@v8
@@ -1851,13 +1927,16 @@ jobs:
           echo "Files to upload to PyPI:"
           ls -la pysof-dist/
 
+      # Attestations need PyPI trusted publishing, which is not set up for
+      # pysof yet. Once it is, drop `password` and `attestations`, give this
+      # job `id-token: write`, and delete the PYPI_API_TOKEN secret.
       - name: Upload to PyPI
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          export PATH="/home/github/.local/bin:$PATH"
-          twine upload --skip-existing pysof-dist/*
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: pysof-dist/
+          skip-existing: true
+          attestations: false
 
   publish-report:
     name: Publish book and SQL on FHIR test report to GitHub Pages
@@ -1882,6 +1961,12 @@ jobs:
       - name: Build book
         run: mdbook build
         working-directory: book
+
+      # Before the test report is copied in, so the sitemap lists book pages
+      # only. Submitted once in Google Search Console as
+      # https://heliossoftware.github.io/hfs/sitemap.xml.
+      - name: Write book sitemap
+        run: .github/scripts/book-sitemap.sh book/book https://heliossoftware.github.io/hfs/
 
       - name: Download all pysof artifacts
         uses: actions/download-artifact@v8
@@ -1991,7 +2076,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |
             releases/*
@@ -2078,20 +2163,25 @@ jobs:
           fi
 
       - name: Set up QEMU (for cross-arch builds)
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          # The image this step runs privileged. Dependabot does not update
+          # it: take the tag and its digest from
+          # hub.docker.com/r/tonistiigi/binfmt/tags (#3835).
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push (${{ matrix.arch }})
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: docker-context
           file: Dockerfile
@@ -2135,10 +2225,10 @@ jobs:
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

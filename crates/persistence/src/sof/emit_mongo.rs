@@ -31,10 +31,12 @@
 //! top-level field `__feN` that the emitter `$set`s to the unnest source and
 //! then `$unwind`s; `rec_N.node` → `__rec_N`, the unwound `repeat:` node.
 
+use helios_sof::{MAX_REPEAT_DEPTH, MAX_REPEAT_NODES};
 use mongodb::bson::{Bson, Document, doc};
 
 use crate::core::sof_runner::SofError;
 
+use super::emit::{REPEAT_LIMIT_MARKER, repeat_depth_message, repeat_nodes_message};
 use super::ir::{
     BinOp, BoundaryKind, BoundarySide, JsonPath, LitValue, PathStep, PlanNode, RowIndexScope,
     SqlExpr, UnaryOp, nearest_left_scope,
@@ -199,7 +201,7 @@ fn lower_source(
             // the element is absent.
             if let Some(idx) = flat_index {
                 let mut flattened = match source {
-                    SqlExpr::JsonPath { root, path } => lower_collection_agg(root, path, &ctx)?,
+                    SqlExpr::JsonPath { root, path, .. } => lower_collection_agg(root, path, &ctx)?,
                     _ => ensure_array(source_expr),
                 };
                 // `forEach: "x.where(crit)[N]"` / `.first()` indexes the
@@ -246,7 +248,7 @@ fn lower_source(
                 _ => 0,
             };
             let source_expr = match source {
-                SqlExpr::JsonPath { root, path } if field_steps > 1 => {
+                SqlExpr::JsonPath { root, path, .. } if field_steps > 1 => {
                     lower_collection_agg(root, path, &ctx)?
                 }
                 _ => source_expr,
@@ -346,7 +348,14 @@ fn lower_source(
             let traversed: Bson = doc! {
                 "$function": {
                     "body": REPEAT_TRAVERSE_JS,
-                    "args": [seed, doc! { "$literal": bson_paths(&paths) }],
+                    "args": [
+                        seed,
+                        doc! { "$literal": bson_paths(&paths) },
+                        Bson::Int32(MAX_REPEAT_DEPTH as i32),
+                        Bson::Int32(MAX_REPEAT_NODES as i32),
+                        doc! { "$literal": format!("{REPEAT_LIMIT_MARKER}{}", repeat_depth_message()) },
+                        doc! { "$literal": format!("{REPEAT_LIMIT_MARKER}{}", repeat_nodes_message()) },
+                    ],
                     "lang": "js",
                 }
             }
@@ -392,10 +401,15 @@ fn bson_paths(paths: &[Vec<String>]) -> Bson {
 /// Server-side JS for `repeat:` — recursive pre-order traversal of the step
 /// paths from `root`, returning every descendant object node (the root itself
 /// is excluded). Mirrors the reference `recursiveTraverse`.
+///
+/// Throws `tooDeep` when a node sits `maxDepth` levels below `root`, and
+/// `tooMany` before collecting more than `maxNodes` nodes, the limits the
+/// in-process engine applies to the same traversal.
 const REPEAT_TRAVERSE_JS: &str = r#"
-function(root, paths) {
+function(root, paths, maxDepth, maxNodes, tooDeep, tooMany) {
   var out = [];
-  function visit(node) {
+  function visit(node, depth) {
+    if (depth >= maxDepth) { throw new Error(tooDeep); }
     for (var i = 0; i < paths.length; i++) {
       var cur = [node];
       var fields = paths[i];
@@ -413,11 +427,15 @@ function(root, paths) {
       }
       for (var m = 0; m < cur.length; m++) {
         var child = cur[m];
-        if (child && typeof child === 'object') { out.push(child); visit(child); }
+        if (child && typeof child === 'object') {
+          if (out.length >= maxNodes) { throw new Error(tooMany); }
+          out.push(child);
+          visit(child, depth + 1);
+        }
       }
     }
   }
-  if (root && typeof root === 'object') { visit(root); }
+  if (root && typeof root === 'object') { visit(root, 0); }
   return out;
 }
 "#;
@@ -546,7 +564,7 @@ fn ensure_array(v: Bson) -> Bson {
 /// iterates the whole collection. `build_plan` splits multi-segment paths into
 /// one unnest per field, so each source carries a single `Field`.
 fn lower_unnest_source(source: &SqlExpr, ctx: &Ctx) -> Result<Bson, SofError> {
-    let SqlExpr::JsonPath { root, path } = source else {
+    let SqlExpr::JsonPath { root, path, .. } = source else {
         return Err(uncompilable("forEach source must be a JSON path"));
     };
     let mut acc = root_ref(root, ctx)?;
@@ -687,7 +705,7 @@ fn coerce_number(expr: Bson) -> Bson {
 fn lower_expr(expr: &SqlExpr, ctx: &Ctx) -> Result<Bson, SofError> {
     match expr {
         SqlExpr::Lit(v) => Ok(literal_expr(v)),
-        SqlExpr::JsonPath { root, path } => lower_json_path(root, path, ctx),
+        SqlExpr::JsonPath { root, path, .. } => lower_json_path(root, path, ctx),
         // `getResourceKey()` on the resource: the SQL `id` column is the
         // document's `id`.
         SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
@@ -774,6 +792,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &Ctx) -> Result<Bson, SofError> {
             iter_alias,
             predicate,
             negate,
+            ..
         } => lower_where_exists(focus, iter_alias, predicate, *negate, ctx),
         SqlExpr::WhereScalar {
             focus,
@@ -870,7 +889,7 @@ fn lower_where_filter(
     ctx: &Ctx,
 ) -> Result<Bson, SofError> {
     let arr = match focus {
-        SqlExpr::JsonPath { root, path }
+        SqlExpr::JsonPath { root, path, .. }
             if flatten
                 && path
                     .0
@@ -1659,6 +1678,7 @@ mod tests {
                     .map(|f| PathStep::Field(f.to_string()))
                     .collect(),
             ),
+            first_is_array: None,
         }
     }
 
@@ -1790,6 +1810,51 @@ mod tests {
         assert_eq!(seed_of(&out.pipeline, "__rec_1"), "$data");
     }
 
+    /// The traversal function is handed the limits of the in-process engine
+    /// and the errors a runner reads back as its refusals.
+    #[test]
+    fn repeat_traversal_is_given_the_depth_and_node_limits() {
+        use crate::sof::emit::repeat_limit_refusal;
+        use helios_sof::{MAX_REPEAT_DEPTH, MAX_REPEAT_NODES};
+
+        let plan = project(
+            recurse(scan(), "r.data", "rec_0"),
+            vec![col("a", path("rec_0.node", &["linkId"]))],
+        );
+        let out = emit_mongo(&plan, &[]).unwrap();
+        let set = out
+            .pipeline
+            .iter()
+            .find_map(|s| {
+                s.get_document("$set")
+                    .ok()
+                    .filter(|d| d.contains_key("__rec_0"))
+            })
+            .expect("the traversal stage");
+        let func = set
+            .get_document("__rec_0")
+            .unwrap()
+            .get_document("$function")
+            .unwrap();
+        let args = func.get_array("args").unwrap();
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[2], Bson::Int32(MAX_REPEAT_DEPTH as i32));
+        assert_eq!(args[3], Bson::Int32(MAX_REPEAT_NODES as i32));
+        for arg in &args[4..] {
+            let thrown = arg.as_document().unwrap().get_str("$literal").unwrap();
+            assert!(repeat_limit_refusal(thrown).is_some(), "{thrown}");
+        }
+        let body = func.get_str("body").unwrap();
+        assert!(
+            body.contains("if (depth >= maxDepth) { throw new Error(tooDeep); }"),
+            "{body}"
+        );
+        assert!(
+            body.contains("if (out.length >= maxNodes) { throw new Error(tooMany); }"),
+            "{body}"
+        );
+    }
+
     #[test]
     fn repeat_row_index_reads_its_own_unwind_index() {
         let plan = project(
@@ -1842,5 +1907,52 @@ mod tests {
             vec![col("v", SqlExpr::Lit(LitValue::Null))],
         );
         assert!(emit_mongo(&plan, &[]).is_err());
+    }
+
+    #[test]
+    fn root_id_path_matches_get_resource_key_in_mongo_pipeline() {
+        let view_id = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let view_key = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "getResourceKey()", "type": "id"}]}]
+        });
+        let (plan_id, _) = crate::sof::compile_view::build_plan(
+            &view_id,
+            &crate::sof::dialect::PgDialect,
+            crate::sof::compiler::CompileTarget::Mongo,
+            helios_fhir::FhirVersion::default_enabled(),
+        )
+        .unwrap();
+        let (plan_key, _) = crate::sof::compile_view::build_plan(
+            &view_key,
+            &crate::sof::dialect::PgDialect,
+            crate::sof::compiler::CompileTarget::Mongo,
+            helios_fhir::FhirVersion::default_enabled(),
+        )
+        .unwrap();
+        let pipe_id = emit_mongo(&plan_id, &[]).unwrap();
+        let pipe_key = emit_mongo(&plan_key, &[]).unwrap();
+        assert_eq!(pipe_id.pipeline, pipe_key.pipeline);
+        let proj = pipe_id
+            .pipeline
+            .last()
+            .unwrap()
+            .get_document("$project")
+            .unwrap();
+        let get_field = column_expr(proj, "id")
+            .as_document()
+            .unwrap()
+            .get_document("$getField")
+            .unwrap();
+        assert_eq!(get_field.get_str("field").unwrap(), "id");
+        let rendered = format!("{:?}", get_field);
+        assert!(rendered.contains("\"$data\""), "{rendered}");
     }
 }

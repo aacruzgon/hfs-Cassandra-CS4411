@@ -52,6 +52,14 @@ mod clear_interrupted;
 #[path = "common/sof_pr410_views.rs"]
 mod sof_pr410_views;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_peek.rs"]
+mod sof_peek;
+
+#[cfg(feature = "R4")]
+#[path = "common/sof_scalar_foreach.rs"]
+mod sof_scalar_foreach;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -458,10 +466,12 @@ mod shared_mongo {
         ]
         .into_iter()
         .chain(extra_flags.iter().copied());
+        let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
         let container = super::container_cleanup::with_cleanup_label(
             Mongo::default()
                 .with_tag("9.0.8")
                 .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
+                .with_label("github.run_id", &run_id)
                 .with_cmd(command)
                 .with_ulimit("nofile", 64000, Some(64000))
                 .with_startup_timeout(Duration::from_secs(120)),
@@ -651,6 +661,9 @@ mod tenant_existence_suite;
 
 #[path = "common/sof_terminology_suite.rs"]
 mod sof_terminology_suite;
+
+#[path = "common/subscription_authority_suite.rs"]
+mod subscription_authority_suite;
 
 /// Backend-agnostic `PUT/DELETE [type]?[criteria]` transaction scenarios
 /// (#859), shared with the SQLite and PostgreSQL suites.
@@ -1120,6 +1133,7 @@ async fn mongodb_repeated_type_composite_legacy_rows_require_reindex() {
         if_none_match: None,
         if_none_exist: Some(format!("code-value-concept={value}")),
         full_url: None,
+        update_only: false,
     };
     let error = backend
         .process_transaction(
@@ -2180,7 +2194,21 @@ mod seeding_retry;
 /// A short bounded retry absorbs a transient dropped handshake ("unexpected end
 /// of file") that can hit `createCollection`/`createIndexes` (not retryable
 /// writes) under load, without masking real bugs — those fail every attempt.
+///
+/// Turns the background `tuple_code` coverage check off (#3438): a composite
+/// search in any test or timing harness (the `composite_plan` harnesses, for
+/// one) must not start a background scan, or mark the tenant behind the
+/// test's back. The tests of the check opt in through
+/// [`build_backend_with_config_auto_check`].
 async fn build_backend(mut config: MongoBackendConfig) -> Option<MongoBackend> {
+    config.composite_tuple_auto_check = false;
+    build_backend_with_config_auto_check(config).await
+}
+
+/// [`build_backend`], keeping `config.composite_tuple_auto_check` as given.
+async fn build_backend_with_config_auto_check(
+    mut config: MongoBackendConfig,
+) -> Option<MongoBackend> {
     const MAX_ATTEMPTS: u32 = 3;
     config.max_connections = Some(config.effective_max_pool_size().min(TEST_BACKEND_MAX_POOL));
     // Generation-2 indexes are built after boot by default; tests assert
@@ -2240,6 +2268,9 @@ async fn create_backend_with_search_offloaded(
         database_name: build_test_database_name(test_name),
         search_offloaded,
         data_dir: Some(repo_data_dir()),
+        // #3438: a composite search must not mark the tenant behind the
+        // test's back; `composite_tuple` builds its own backends with it on.
+        composite_tuple_auto_check: false,
         ..Default::default()
     };
 
@@ -2334,6 +2365,8 @@ async fn create_backend_with_stable_probes(test_name: &str) -> Option<MongoBacke
         database_name: build_test_database_name(test_name),
         data_dir: Some(repo_data_dir()),
         probe_timeout_ms: 10_000,
+        // #3438: the plan assertions expect pair validation until a `$reindex`.
+        composite_tuple_auto_check: false,
         ..Default::default()
     })
     .await
@@ -3087,6 +3120,7 @@ async fn mongodb_integration_transaction_bundle_create_and_resolve_references() 
             if_none_exist: None,
             full_url: Some("urn:uuid:new-patient".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -3102,6 +3136,7 @@ async fn mongodb_integration_transaction_bundle_create_and_resolve_references() 
             if_none_exist: None,
             full_url: Some("urn:uuid:new-observation".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -3198,6 +3233,7 @@ async fn mongodb_integration_transaction_bundle_mixed_operations_and_idempotent_
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -3212,6 +3248,7 @@ async fn mongodb_integration_transaction_bundle_mixed_operations_and_idempotent_
             if_none_exist: None,
             full_url: Some("urn:uuid:new-created".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Put,
@@ -3226,6 +3263,7 @@ async fn mongodb_integration_transaction_bundle_mixed_operations_and_idempotent_
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -3276,6 +3314,7 @@ async fn mongodb_integration_transaction_bundle_mixed_operations_and_idempotent_
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     let Some(idempotent_result) = process_transaction_or_skip(
@@ -3337,6 +3376,7 @@ async fn mongodb_integration_transaction_if_none_exist_match_resolves_urn_refere
             if_none_exist: Some("identifier=http://example.org/mrn|MRN-URN-1".to_string()),
             full_url: Some("urn:uuid:patient".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -3352,6 +3392,7 @@ async fn mongodb_integration_transaction_if_none_exist_match_resolves_urn_refere
             if_none_exist: None,
             full_url: Some("urn:uuid:observation".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -3409,6 +3450,7 @@ async fn mongodb_integration_transaction_bundle_conditional_headers() {
         if_none_exist: Some("identifier=http://example.org/mrn|MRN-TX-COND-1".to_string()),
         full_url: Some("urn:uuid:conditional-create".to_string()),
         criteria: None,
+        update_only: false,
     }];
 
     let Some(first_create) = process_transaction_or_skip(
@@ -3470,6 +3512,7 @@ async fn mongodb_integration_transaction_bundle_conditional_headers() {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     let Some(good_if_match_result) = process_transaction_or_skip(
@@ -3497,6 +3540,7 @@ async fn mongodb_integration_transaction_bundle_conditional_headers() {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     match backend
@@ -3572,6 +3616,7 @@ async fn mongodb_integration_transaction_bundle_rolls_back_on_failure() {
             if_none_exist: None,
             full_url: Some("urn:uuid:rollback-created".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -3586,6 +3631,7 @@ async fn mongodb_integration_transaction_bundle_rolls_back_on_failure() {
             if_none_exist: None,
             full_url: Some("urn:uuid:rollback-fail".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -4254,6 +4300,7 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
         "login_sessions",
         "missing_params_fingerprints",
         "schema_version",
+        "bulk_submit_locks",
     ];
     // Tenant-keyed collections this test seeds, so they must hold rows first.
     const SEEDED: &[&str] = &[
@@ -4275,6 +4322,7 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
         "bulk_provider_submissions",
         "sof_terminology_registry",
         "sof_terminology_rows",
+        "subscription_authority",
     ];
 
     let tenant_a = create_tenant("tenant-purgec-a");
@@ -4981,6 +5029,7 @@ async fn mongodb_integration_transaction_bundle_indexes_and_clears_contained_row
         if_none_match: None,
         if_none_exist: None,
         full_url: None,
+        update_only: false,
     }];
 
     let Some(create_result) = process_transaction_or_skip(
@@ -5023,6 +5072,7 @@ async fn mongodb_integration_transaction_bundle_indexes_and_clears_contained_row
         if_none_match: None,
         if_none_exist: None,
         full_url: None,
+        update_only: false,
     }];
 
     let Some(delete_result) = process_transaction_or_skip(
@@ -13951,7 +14001,7 @@ async fn mongodb_integration_login_session_round_trips_with_its_version() {
         );
         return;
     };
-    let id = unique_user_key("login-session");
+    let id = format!("v2.{}", unique_user_key("login-session"));
     assert!(backend.load_session(&id).await.unwrap().is_none());
 
     let saved = backend
@@ -13994,7 +14044,7 @@ async fn mongodb_integration_login_session_stale_version_is_a_conflict() {
         );
         return;
     };
-    let id = unique_user_key("login-conflict");
+    let id = format!("v2.{}", unique_user_key("login-conflict"));
     backend
         .save_session(&login_session(&id), Some(0))
         .await
@@ -14018,7 +14068,7 @@ async fn mongodb_integration_login_session_stale_version_is_a_conflict() {
             .access_token,
         "at-1"
     );
-    let missing = unique_user_key("login-missing");
+    let missing = format!("v2.{}", unique_user_key("login-missing"));
     assert_eq!(
         backend
             .save_session(&login_session(&missing), Some(1))
@@ -14042,7 +14092,7 @@ async fn mongodb_integration_pending_login_is_consumed_exactly_once_and_kinds_do
         );
         return;
     };
-    let id = unique_user_key("pending");
+    let id = format!("v2.{}", unique_user_key("pending"));
     backend.save_pending(&pending_login(&id)).await.unwrap();
     let loaded = backend.load_pending(&id).await.unwrap().unwrap();
     assert_eq!(loaded.state, "state-1");
@@ -14065,10 +14115,10 @@ async fn mongodb_integration_login_sweep_drops_only_what_has_expired() {
         );
         return;
     };
-    let idle_id = unique_user_key("sweep-idle");
-    let live_id = unique_user_key("sweep-live");
-    let old_id = unique_user_key("sweep-old");
-    let fresh_id = unique_user_key("sweep-fresh");
+    let idle_id = format!("v2.{}", unique_user_key("sweep-idle"));
+    let live_id = format!("v2.{}", unique_user_key("sweep-live"));
+    let old_id = format!("v2.{}", unique_user_key("sweep-old"));
+    let fresh_id = format!("v2.{}", unique_user_key("sweep-fresh"));
     let mut idle = login_session(&idle_id);
     idle.last_seen = chrono::Utc::now() - chrono::TimeDelta::hours(9);
     backend.save_session(&idle, None).await.unwrap();
@@ -14086,8 +14136,17 @@ async fn mongodb_integration_login_sweep_drops_only_what_has_expired() {
 
     // Other tests share the collection, so only what this test planted is
     // asserted on, not the count.
+    // A row keyed by a raw cookie value is from before ids were hashed
+    // and tokens encrypted (GHSA-2h6r-mgq9-fq5g): swept though live.
+    let legacy_id = unique_user_key("sweep-legacy");
+    backend
+        .save_session(&login_session(&legacy_id), None)
+        .await
+        .unwrap();
+
     backend.sweep(chrono::Utc::now()).await.unwrap();
     assert!(backend.load_session(&idle_id).await.unwrap().is_none());
+    assert!(backend.load_session(&legacy_id).await.unwrap().is_none());
     assert!(backend.load_session(&live_id).await.unwrap().is_some());
     assert!(backend.load_pending(&old_id).await.unwrap().is_none());
     assert!(backend.load_pending(&fresh_id).await.unwrap().is_some());
@@ -14476,6 +14535,18 @@ async fn mongodb_integration_sof_terminology_store_suite() {
     sof_terminology_suite::run_all(&backend, "sof-term", Some(&residue)).await;
 }
 
+/// #3021: the Subscription writer-authority store contract.
+#[tokio::test]
+async fn mongodb_integration_subscription_authority_store_suite() {
+    let Some(backend) = create_backend("subscription_authority").await else {
+        eprintln!(
+            "Skipping mongodb_integration_subscription_authority_store_suite (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    subscription_authority_suite::run_all(&backend, "sub-auth").await;
+}
+
 /// #1912: the tenant-scoped existence probe answers as `count_by_tenant` did.
 #[tokio::test]
 async fn mongodb_integration_tenant_has_resources_matches_discovery() {
@@ -14539,6 +14610,20 @@ mod bulk_submit {
         (id, manifest.manifest_id)
     }
 
+    /// [`seed`], then has a worker claim and finish the manifest: a submission
+    /// whose manifest is still `pending` / `processing` is live work, which the
+    /// expiry sweep never lists or purges.
+    async fn seed_finished(backend: &MongoBackend, tenant: &TenantContext) -> SubmissionId {
+        let (id, _manifest_id) = seed(backend, tenant).await;
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("seed-worker"), lease_duration())
+            .await
+            .unwrap()
+            .expect("the seeded manifest is claimable");
+        backend.finish_manifest(&lease).await.unwrap();
+        id
+    }
+
     /// Serves a fixed manifest and its NDJSON files from memory.
     struct MockFetcher {
         manifest: RemoteManifest,
@@ -14550,6 +14635,7 @@ mod bulk_submit {
         async fn fetch_manifest(
             &self,
             _tenant: &helios_persistence::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _headers: &[(String, String)],
             _oauth: &[String],
@@ -14561,6 +14647,7 @@ mod bulk_submit {
         async fn open_file_stream(
             &self,
             _tenant: &helios_persistence::TenantId,
+            _owner: Option<&str>,
             url: &str,
             _headers: &[(String, String)],
             _requires_access_token: bool,
@@ -14586,17 +14673,17 @@ mod bulk_submit {
     pub(super) struct FailPoint {
         admin: mongodb::Database,
         initial_count: i64,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
+        _lock: Option<tokio::sync::MutexGuard<'static, ()>>,
     }
 
     impl FailPoint {
-        /// Configures `failCommand` for connections whose `appName` is `app_name`.
-        /// Returns `None`, after printing why, when no Mongo is available or
-        /// the server was not started with `enableTestCommands=1` (an
-        /// external `HFS_TEST_MONGODB_URL`).
+        /// Configures `failCommand` on the shared server for connections whose
+        /// `appName` is `app_name`. Returns `None`, after printing why, when no
+        /// Mongo is available or the server was not started with
+        /// `enableTestCommands=1` (an external `HFS_TEST_MONGODB_URL`).
         pub(super) async fn enable(
             app_name: &str,
-            mut data: Document,
+            data: Document,
             mode: Document,
         ) -> Option<FailPoint> {
             let lock = FAILPOINT_LOCK.lock().await;
@@ -14604,7 +14691,28 @@ mod bulk_submit {
                 eprintln!("Skipping failpoint test (requires Docker or HFS_TEST_MONGODB_URL)");
                 return None;
             };
-            let admin = Client::with_uri_str(&connection_string)
+            Self::enable_on(&connection_string, app_name, data, mode, Some(lock)).await
+        }
+
+        /// Configures `failCommand` on a dedicated server at `connection_string`.
+        /// Callers are responsible for serialising failpoints on that server.
+        pub(super) async fn enable_at(
+            connection_string: &str,
+            app_name: &str,
+            data: Document,
+            mode: Document,
+        ) -> Option<FailPoint> {
+            Self::enable_on(connection_string, app_name, data, mode, None).await
+        }
+
+        async fn enable_on(
+            connection_string: &str,
+            app_name: &str,
+            mut data: Document,
+            mode: Document,
+            lock: Option<tokio::sync::MutexGuard<'static, ()>>,
+        ) -> Option<FailPoint> {
+            let admin = Client::with_uri_str(connection_string)
                 .await
                 .unwrap()
                 .database("admin");
@@ -15763,9 +15871,14 @@ mod bulk_submit {
             .as_ref()
             .and_then(|oo| oo["issue"][0]["diagnostics"].as_str())
             .unwrap_or_default();
+        // The history-stage error is logged; the receipt carries the fixed text.
         assert!(
-            diagnostics.contains("insert batch resource history"),
-            "the batch failed at the history stage: {diagnostics}"
+            diagnostics.starts_with(helios_persistence::error::INTERNAL_STORAGE_TEXT),
+            "the batch failed with a storage fault: {diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("resource_history"),
+            "the receipt names no collection: {diagnostics}"
         );
 
         assert!(
@@ -16097,6 +16210,22 @@ mod bulk_submit {
         .await;
     }
 
+    /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
+    #[tokio::test]
+    async fn test_submit_finished_rebuild_clears_the_marker() {
+        let Some(backend) = create_backend("submit_index_pending_ledger").await else {
+            return;
+        };
+        let backend = Arc::new(backend);
+        let registries = backend.tenant_registries().clone();
+        index_pending_contract::finished_rebuild_clears_the_marker(
+            backend,
+            registries,
+            &create_tenant("submit-index-pending-ledger"),
+        )
+        .await;
+    }
+
     mod claim_contract {
         use helios_persistence as persistence;
         include!(concat!(
@@ -16131,6 +16260,252 @@ mod bulk_submit {
             &create_tenant("claim-fairness-other"),
         )
         .await;
+    }
+
+    /// Simultaneous claims from two separate `MongoBackend` instances sharing a
+    /// database (modeling two server pods) must still land on different tenants
+    /// rather than letting a second worker's stale `distinct` scan past the
+    /// first worker's claimed manifest.
+    #[tokio::test]
+    async fn test_simultaneous_claims_across_separate_backends_land_on_different_tenants() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let Some(uri) = shared_mongo::connection_string().await else {
+            return;
+        };
+        let db_name = build_test_database_name("submit_claim_cross_instance");
+        let make = || MongoBackendConfig {
+            connection_string: uri.clone(),
+            database_name: db_name.clone(),
+            data_dir: Some(repo_data_dir()),
+            ..Default::default()
+        };
+        let Some(backend_a) = build_backend(make()).await else {
+            return;
+        };
+        let Some(backend_b) = build_backend(make()).await else {
+            return;
+        };
+        let busy = create_tenant("claim-cross-busy");
+        let other = create_tenant("claim-cross-other");
+        let backlog = SubmissionId::generate("claim-cross-backlog");
+        backend_a
+            .create_submission(&busy, &backlog, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &busy,
+                    &backlog,
+                    Some(&format!("http://provider/{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let single = SubmissionId::generate("claim-cross-single");
+        backend_a
+            .create_submission(&other, &single, None)
+            .await
+            .unwrap();
+        backend_a
+            .add_manifest(&other, &single, Some("http://provider/other.json"), None)
+            .await
+            .unwrap();
+
+        let lease = std::time::Duration::from_secs(300);
+        let w1 = WorkerId::new("cross-worker-1");
+        let w2 = WorkerId::new("cross-worker-2");
+        for round in 0..20 {
+            let (a, b) = tokio::join!(
+                backend_a.claim_next_manifest(&w1, lease),
+                backend_b.claim_next_manifest(&w2, lease),
+            );
+            let a = a.unwrap().expect("two manifests are claimable");
+            let b = b.unwrap().expect("two manifests are claimable");
+            let mut claimed = [a.submission_id.clone(), b.submission_id.clone()];
+            claimed.sort_by_key(|id| *id != backlog);
+            assert_eq!(
+                claimed,
+                [backlog.clone(), single.clone()],
+                "round {round}: cross-instance simultaneous claims land on different tenants"
+            );
+            assert!(SubmitClaimStrategy::release(&backend_a, a).await.unwrap());
+            assert!(SubmitClaimStrategy::release(&backend_b, b).await.unwrap());
+        }
+    }
+
+    /// Two tenants each carrying a multi-manifest backlog must still split
+    /// across separate backend instances on simultaneous claims (a case where
+    /// symmetric optimistic claim-and-revert can drop both into arrival-order
+    /// fallback and double-assign one tenant).
+    #[tokio::test]
+    async fn test_simultaneous_claims_across_two_multi_manifest_tenants() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let Some(uri) = shared_mongo::connection_string().await else {
+            return;
+        };
+        let db_name = build_test_database_name("submit_claim_two_backlogs");
+        let make = || MongoBackendConfig {
+            connection_string: uri.clone(),
+            database_name: db_name.clone(),
+            data_dir: Some(repo_data_dir()),
+            ..Default::default()
+        };
+        let Some(backend_a) = build_backend(make()).await else {
+            return;
+        };
+        let Some(backend_b) = build_backend(make()).await else {
+            return;
+        };
+        let tenant_a = create_tenant("claim-backlog-a");
+        let tenant_b = create_tenant("claim-backlog-b");
+        let sub_a = SubmissionId::generate("claim-sub-a");
+        let sub_b = SubmissionId::generate("claim-sub-b");
+        backend_a
+            .create_submission(&tenant_a, &sub_a, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &tenant_a,
+                    &sub_a,
+                    Some(&format!("http://provider/a-{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        backend_a
+            .create_submission(&tenant_b, &sub_b, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &tenant_b,
+                    &sub_b,
+                    Some(&format!("http://provider/b-{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        let lease = std::time::Duration::from_secs(300);
+        let w1 = WorkerId::new("multi-worker-1");
+        let w2 = WorkerId::new("multi-worker-2");
+        for round in 0..20 {
+            let (a, b) = tokio::join!(
+                backend_a.claim_next_manifest(&w1, lease),
+                backend_b.claim_next_manifest(&w2, lease),
+            );
+            let a = a.unwrap().expect("two tenants have claimable manifests");
+            let b = b.unwrap().expect("two tenants have claimable manifests");
+            assert_ne!(
+                a.tenant.tenant_id(),
+                b.tenant.tenant_id(),
+                "round {round}: two multi-manifest tenants must not double-assign one tenant"
+            );
+            assert!(SubmitClaimStrategy::release(&backend_a, a).await.unwrap());
+            assert!(SubmitClaimStrategy::release(&backend_b, b).await.unwrap());
+        }
+    }
+
+    /// Covers the distributed claim lock's lifecycle invariants:
+    /// 1. A live lock held beyond the wait budget causes `claim_next_manifest`
+    ///    to return `Ok(None)` rather than claiming unlocked.
+    /// 2. A stale owner token cannot release a lock owned by another holder.
+    /// 3. An expired lock (simulating a crashed holder) is stolen cleanly.
+    #[tokio::test]
+    async fn test_claim_lock_takeover_fencing_and_timeout() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+        use mongodb::bson::{DateTime as BsonDateTime, doc};
+
+        let Some(backend) = create_backend("submit_claim_lock_lifecycle").await else {
+            return;
+        };
+        let tenant = create_tenant("claim-lock-tenant");
+        let sub = SubmissionId::generate("claim-lock-sub");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/0.json"), None)
+            .await
+            .unwrap();
+
+        let db = purge_raw_db(&backend).await;
+        let locks = db.collection::<mongodb::bson::Document>("bulk_submit_locks");
+        let future_ms = (chrono::Utc::now() + chrono::Duration::seconds(60)).timestamp_millis();
+        locks
+            .insert_one(doc! {
+                "_id": "claim_queue",
+                "owner": "live-holder",
+                "lease_expiry": BsonDateTime::from_millis(future_ms),
+            })
+            .await
+            .unwrap();
+
+        let lease = std::time::Duration::from_secs(300);
+        let worker = WorkerId::new("lock-test-worker");
+
+        // 1. Wait-budget expiry defers to the next poll instead of claiming unlocked.
+        let deferred = backend.claim_next_manifest(&worker, lease).await.unwrap();
+        assert!(
+            deferred.is_none(),
+            "live claim lock must not be bypassed after wait budget expires"
+        );
+
+        // 2. A stale owner token cannot clear the live holder's lock.
+        locks
+            .update_one(
+                doc! { "_id": "claim_queue", "owner": "stale-holder" },
+                doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(0) } },
+            )
+            .await
+            .unwrap();
+        let still_held = locks
+            .find_one(doc! { "_id": "claim_queue" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_held.get_str("owner").unwrap(), "live-holder");
+        assert_eq!(
+            still_held
+                .get_datetime("lease_expiry")
+                .unwrap()
+                .timestamp_millis(),
+            future_ms
+        );
+
+        // 3. Once the crashed holder's lease expires, the worker steals the lock and claims.
+        let expired_ms = (chrono::Utc::now() - chrono::Duration::seconds(10)).timestamp_millis();
+        locks
+            .update_one(
+                doc! { "_id": "claim_queue", "owner": "live-holder" },
+                doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(expired_ms) } },
+            )
+            .await
+            .unwrap();
+        let claimed = backend
+            .claim_next_manifest(&worker, lease)
+            .await
+            .unwrap()
+            .expect("expired claim lock should be stolen and manifest claimed");
+        assert_eq!(claimed.submission_id, sub);
+        assert!(
+            SubmitClaimStrategy::release(&backend, claimed)
+                .await
+                .unwrap()
+        );
     }
 
     #[async_trait::async_trait]
@@ -16312,6 +16687,78 @@ mod bulk_submit {
             );
         }
         eprintln!("Verified MongoDB receipt pages walk an index without a blocking sort");
+    }
+
+    /// GHSA-g93p-8hm6-4f25: the manifest document holds a kick-off's
+    /// `fileRequestHeader` values and `fileEncryptionKey` sealed, the worker
+    /// reads them back, and they are gone once the manifest settles.
+    #[tokio::test]
+    async fn test_fetch_credentials_are_sealed_and_cleared() {
+        use helios_persistence::core::ManifestFetchParams;
+        use helios_persistence::core::bulk_submit_secrets::is_sealed;
+
+        let Some(backend) = create_backend("submit_fetch_secrets_sealed").await else {
+            return;
+        };
+        let tenant = create_tenant("submit-tenant");
+        let (id, manifest_id) = seed(&backend, &tenant).await;
+        let headers = vec![(
+            "Authorization".to_string(),
+            "Bearer provider-s3cret-token".to_string(),
+        )];
+        let key = json!({"kty": "oct", "k": "c2VjcmV0LWNlay1ieXRlcw"});
+        backend
+            .set_manifest_fetch_params(
+                &tenant,
+                &id,
+                &manifest_id,
+                ManifestFetchParams {
+                    file_request_headers: &headers,
+                    file_encryption_key: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let stored = || async {
+            backend
+                .get_database()
+                .await
+                .unwrap()
+                .collection::<Document>("bulk_manifests")
+                .find_one(doc! { "manifest_id": &manifest_id })
+                .await
+                .unwrap()
+                .expect("manifest document")
+        };
+        let document = stored().await;
+        for field in ["file_request_headers", "file_encryption_key"] {
+            let value = document.get_str(field).expect("sealed string");
+            assert!(is_sealed(value), "{field}: {value}");
+            assert!(!value.contains("s3cret") && !value.contains("Authorization"));
+            assert!(!value.contains("c2VjcmV0LWNlay1ieXRlcw"));
+        }
+
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .unwrap()
+            .expect("the seeded manifest is claimable");
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(view.file_request_headers, headers);
+        assert_eq!(view.file_encryption_key, Some(key));
+
+        backend.finish_manifest(&lease).await.unwrap();
+        let document = stored().await;
+        for field in ["file_request_headers", "file_encryption_key"] {
+            assert!(
+                matches!(document.get(field), None | Some(mongodb::bson::Bson::Null)),
+                "{field} survives the manifest: {:?}",
+                document.get(field)
+            );
+        }
     }
 
     /// The manifest counters are cumulative across every run of a manifest, so
@@ -16913,8 +17360,43 @@ mod bulk_submit {
         backend.complete_submission(&tenant, &id).await.unwrap();
         assert_eq!(
             backend.count_active_submissions(&tenant).await.unwrap(),
+            1,
+            "a completed submission keeps its slot while its manifest is still queued"
+        );
+        // Closed to further manifests, but the one it has is still pending:
+        // live work, however old.
+        let after_write = chrono::Utc::now() + chrono::Duration::seconds(1);
+        let expired = backend
+            .list_expired_submissions(after_write, Duration::from_secs(0), 10)
+            .await
+            .unwrap();
+        assert!(!expired.iter().any(|e| e.id == id));
+        assert!(
+            !backend
+                .purge_submission(&tenant, &id, after_write)
+                .await
+                .unwrap()
+        );
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .unwrap()
+            .expect("the seeded manifest is claimable");
+        assert!(
+            !backend
+                .purge_submission(&tenant, &id, after_write)
+                .await
+                .unwrap(),
+            "a manifest being processed keeps its submission from being purged"
+        );
+        backend
+            .fail_manifest(&lease, "worker gave up")
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.count_active_submissions(&tenant).await.unwrap(),
             0,
-            "a completed submission must free its slot"
+            "a completed submission with no manifest left to run must free its slot"
         );
 
         // A zero TTL expires every submission older than the scan instant; a
@@ -16946,7 +17428,7 @@ mod bulk_submit {
         let tenant = create_tenant("submit-purge");
         let mut ids = Vec::new();
         for _ in 0..250 {
-            let (id, _m) = seed(&backend, &tenant).await;
+            let id = seed_finished(&backend, &tenant).await;
             backend.complete_submission(&tenant, &id).await.unwrap();
             ids.push(id);
         }
@@ -17078,7 +17560,7 @@ mod bulk_submit {
             return;
         };
         let tenant = create_tenant("submit-purge-resume");
-        let (id, _m) = seed(&backend, &tenant).await;
+        let id = seed_finished(&backend, &tenant).await;
         backend.complete_submission(&tenant, &id).await.unwrap();
         let now = chrono::Utc::now() + chrono::Duration::seconds(1);
         // Simulate the interruption: only the artifacts are gone.
@@ -18831,6 +19313,14 @@ mongodb_conditional_url_test!(
     conditional_put_creates_when_nothing_matches
 );
 mongodb_conditional_url_test!(
+    mongodb_integration_update_only_conditional_put_is_refused_when_nothing_matches,
+    update_only_conditional_put_is_refused_when_nothing_matches
+);
+mongodb_conditional_url_test!(
+    mongodb_integration_update_only_put_updates_but_never_creates_or_restores,
+    update_only_put_updates_but_never_creates_or_restores
+);
+mongodb_conditional_url_test!(
     mongodb_integration_conditional_put_with_several_matches_rolls_back,
     conditional_put_with_several_matches_rolls_back
 );
@@ -19096,6 +19586,7 @@ async fn mongodb_integration_if_none_exist_multi_param_and_semantics() {
         ),
         full_url: Some("urn:uuid:active-patient".to_string()),
         criteria: None,
+        update_only: false,
     };
 
     let Some(result) = process_transaction_or_skip(
@@ -19142,6 +19633,7 @@ async fn mongodb_integration_if_none_exist_same_transaction_read_your_writes() {
         if_none_exist: Some("identifier=http://example.org/mrn|MRN-RYW-1".to_string()),
         full_url: Some(full_url.to_string()),
         criteria: None,
+        update_only: false,
     };
 
     let Some(result) = process_transaction_or_skip(
@@ -19210,6 +19702,7 @@ async fn mongodb_integration_if_none_exist_multiple_matches_rolls_back() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -19223,6 +19716,7 @@ async fn mongodb_integration_if_none_exist_multiple_matches_rolls_back() {
             if_none_exist: Some("identifier=http://example.org/mrn|MRN-AMB-1".to_string()),
             full_url: Some("urn:uuid:ambiguous".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -19300,6 +19794,7 @@ async fn mongodb_integration_if_none_exist_offloaded_search_uses_resource_scan()
         if_none_exist: Some("identifier=http://example.org/mrn|MRN-OFFL-1".to_string()),
         full_url: Some("urn:uuid:offloaded".to_string()),
         criteria: None,
+        update_only: false,
     };
 
     let Some(result) = process_transaction_or_skip(
@@ -19365,6 +19860,7 @@ async fn mongodb_integration_if_none_exist_of_only_result_parameters_is_refused(
                     if_none_exist: None,
                     full_url: None,
                     criteria: None,
+                    update_only: false,
                 },
                 BundleEntry {
                     method: BundleMethod::Post,
@@ -19375,6 +19871,7 @@ async fn mongodb_integration_if_none_exist_of_only_result_parameters_is_refused(
                     if_none_exist: Some(criteria.to_string()),
                     full_url: None,
                     criteria: None,
+                    update_only: false,
                 },
             ];
             let context = format!("offloaded={offloaded} ifNoneExist={criteria}");
@@ -19434,6 +19931,7 @@ async fn mongodb_integration_if_none_exist_broad_param_beyond_probe_limit() {
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:noise-{i}")),
                 criteria: None,
+                update_only: false,
             })
             .collect();
         let Some(result) = process_transaction_or_skip(
@@ -19465,6 +19963,7 @@ async fn mongodb_integration_if_none_exist_broad_param_beyond_probe_limit() {
         if_none_exist: None,
         full_url: Some("urn:uuid:target-broad".to_string()),
         criteria: None,
+        update_only: false,
     };
     let Some(target_result) = process_transaction_or_skip(
         &backend,
@@ -19497,6 +19996,7 @@ async fn mongodb_integration_if_none_exist_broad_param_beyond_probe_limit() {
         if_none_exist: Some("identifier=http://example.org/mrn|TARGET-BROAD-1".to_string()),
         full_url: Some("urn:uuid:ine-broad".to_string()),
         criteria: None,
+        update_only: false,
     };
     let Some(ine_result) = process_transaction_or_skip(
         &backend,
@@ -19561,6 +20061,7 @@ async fn mongodb_integration_search_paged_intersection_correctness() {
                 if_none_match: None,
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:male-{i}")),
+                update_only: false,
             })
             .collect();
         let Some(r) = process_transaction_or_skip(
@@ -19596,6 +20097,7 @@ async fn mongodb_integration_search_paged_intersection_correctness() {
                 if_none_match: None,
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:female-{i}")),
+                update_only: false,
             })
             .collect();
         let Some(r) = process_transaction_or_skip(
@@ -19812,8 +20314,10 @@ async fn seed_generation1_indexes(db: &mongodb::Database) {
 /// Generation 7: `idx_search_date_end` (descending date sorts, #2588).
 /// Generation 8: `idx_search_quantity_high` and `idx_search_quantity_range`
 /// (quantity `Range` intervals, #2602).
+/// Generation 9: `idx_search_composite_tuple_qty_v2` replaces generation 6's
+/// tuple index, partial on the composite quantity rows (#3438).
 const CURRENT_BACKGROUND_NAMES: [&str; 14] = [
-    "idx_search_composite_tuple_qty",
+    "idx_search_composite_tuple_qty_v2",
     "idx_search_date_end",
     "idx_search_date_v3",
     "idx_search_identifier_type_v2",
@@ -19958,7 +20462,7 @@ async fn mongodb_integration_builder_fresh_database_ends_with_generation2_set() 
             .get_document("search_indexes")
             .unwrap()
             .get_i32("generation"),
-        Ok(8)
+        Ok(9)
     );
 }
 
@@ -20083,7 +20587,7 @@ async fn mongodb_integration_builder_upgrades_a_generation3_database_and_drops_d
             .get_document("search_indexes")
             .unwrap()
             .get_i32("generation"),
-        Ok(8)
+        Ok(9)
     );
 }
 
@@ -20171,7 +20675,7 @@ async fn mongodb_integration_builder_moves_contained_rows_and_drops_the_old_part
         .unwrap()
         .unwrap();
     let si = sv.get_document("search_indexes").unwrap();
-    assert_eq!(si.get_i32("generation"), Ok(8));
+    assert_eq!(si.get_i32("generation"), Ok(9));
     assert_eq!(si.get_bool("contained_rows_moved"), Ok(true));
 
     // Second boot: nothing to move, nothing to build.
@@ -21665,6 +22169,7 @@ async fn mongodb_integration_composite_if_none_exist_resolves_or_creates() {
         if_none_match: None,
         if_none_exist: Some("code-value-quantity=http://loinc.org|8302-2$gt160".to_string()),
         full_url: Some("urn:uuid:should-not-be-created".to_string()),
+        update_only: false,
     }];
     let Some(match_result) = process_transaction_or_skip(
         &backend,
@@ -21706,6 +22211,7 @@ async fn mongodb_integration_composite_if_none_exist_resolves_or_creates() {
         if_none_match: None,
         if_none_exist: Some("code-value-quantity=http://loinc.org|8302-2$gt300".to_string()),
         full_url: Some("urn:uuid:should-be-created".to_string()),
+        update_only: false,
     }];
     let Some(create_result) = process_transaction_or_skip(
         &backend,
@@ -22050,6 +22556,7 @@ async fn mongodb_integration_composite_multi_batch_driver_paging() {
                 if_none_match: None,
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:matching-{i}")),
+                update_only: false,
             })
             .collect();
         let Some(r) = process_transaction_or_skip(
@@ -22089,6 +22596,7 @@ async fn mongodb_integration_composite_multi_batch_driver_paging() {
                 if_none_match: None,
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:non-matching-{i}")),
+                update_only: false,
             })
             .collect();
         let Some(r) = process_transaction_or_skip(
@@ -22179,6 +22687,7 @@ fn i1394r1_create_entry(family: &str, identifier_value: &str, criteria: &str) ->
         if_none_match: None,
         if_none_exist: Some(criteria.to_string()),
         full_url: Some(format!("urn:uuid:i1394r1-{family}")),
+        update_only: false,
     }
 }
 
@@ -22683,6 +23192,7 @@ async fn i1394r1_offloaded_if_none_exist_read_your_writes_matches() {
         if_none_match: None,
         if_none_exist: None,
         full_url: Some("urn:uuid:i1394r1-ryw-first".to_string()),
+        update_only: false,
     };
     let conditional = i1394r1_create_entry("Second", "MRN-OTHER", "identifier=MRN-NEW-1");
 
@@ -24563,8 +25073,13 @@ async fn mongodb_no_total_offsets_select_bounded_work_only_for_sparse_matches() 
             .iter()
             .any(|row| row.get_str("value_token_code").ok() == Some("rare"))
     );
-    const ROWS: usize = 12_000;
-    const RARE_STRIDE: usize = 32;
+    // The no-total decision samples the first 256 candidate IDs of an unordered
+    // `$group` stream and picks bounded work when at most 16 of them match. One
+    // match in 64 puts 4 in an average sample; at one in 32 the average was 8
+    // and a sample past 16 was only unlikely, so the test failed now and then.
+    // `RARE_STRIDE` must divide 256, the deletion boundary below.
+    const ROWS: usize = 24_000;
+    const RARE_STRIDE: usize = 64;
     for start in (1..ROWS).step_by(500) {
         let mut resource_rows = Vec::new();
         let mut index_rows = Vec::new();
@@ -26520,4 +27035,137 @@ async fn mongodb_integration_offloaded_to_standalone_switch_rebuilds_and_reindex
         .await
         .unwrap();
     assert_eq!(ids(&missing), vec!["sw-nogender"]);
+}
+
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_contract() {
+    let Some(backend) = create_backend("sof_peek_contract").await else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_contract (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    let union_view = json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Patient",
+        "status": "active",
+        "select": [{
+            "unionAll": [
+                {"column": [{"name": "id", "path": "id"}]}
+            ]
+        }]
+    });
+    assert_eq!(runner.max_slice_page(&union_view), Some(1024));
+
+    sof_peek::run_suite(
+        &backend,
+        runner.clone(),
+        "mongo-peek",
+        sof_peek::PeekSuiteOptions::default(),
+    )
+    .await;
+    sof_peek::run_cohort_suite(&backend, runner.clone(), "mongo-peek", true).await;
+    sof_peek::run_g1_flatness_standin(&backend, runner, "mongo-peek", 2_048).await;
+}
+
+/// Runs the shared peek-by-slice contract suite against a MongoDB database
+/// initialised with `search_offloaded = true` (the mongo-es index layout,
+/// where `idx_resources_live_id` is absent and slice reads fall back to
+/// `idx_resources_identity`).
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_contract_search_offloaded() {
+    let Some(backend) =
+        create_backend_with_search_offloaded("sof_peek_contract_offloaded", true).await
+    else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_contract_search_offloaded (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    sof_peek::run_suite(
+        &backend,
+        runner.clone(),
+        "mongo-peek-offloaded",
+        sof_peek::PeekSuiteOptions::default(),
+    )
+    .await;
+    sof_peek::run_cohort_suite(&backend, runner.clone(), "mongo-peek-offloaded", false).await;
+    sof_peek::run_g1_flatness_standin(&backend, runner, "mongo-peek-offloaded", 2_048).await;
+}
+
+#[cfg(all(feature = "R4", feature = "R5"))]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_fhir_version_contract() {
+    let Some(backend) = create_backend("sof_peek_fhir_version").await else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_fhir_version_contract (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    sof_peek::run_fhir_version_slice_suite(&backend, runner, "mongo-peek-ver").await;
+}
+
+/// Runs the shared scalar-`forEach` / `forEachOrNull` parity suite (conformant
+/// and non-conformant stored shapes) against MongoDB.
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_integration_sof_scalar_foreach_and_for_each_or_null_rows() {
+    use helios_persistence::core::sof_runner::ViewFilters;
+    use sof_scalar_foreach::sorted_rows;
+    use tokio_stream::StreamExt;
+
+    let Some(backend) = create_backend("sof_scalar_foreach").await else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_scalar_foreach_and_for_each_or_null_rows (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let tenant = create_tenant("tenant-sof-scalar-foreach");
+    for (resource_type, resource) in sof_scalar_foreach::resources() {
+        backend
+            .create(&tenant, &resource_type, resource, FhirVersion::R4)
+            .await
+            .expect("seed resource");
+    }
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    for case in sof_scalar_foreach::cases() {
+        let want = sorted_rows(case.expected_for_mongo());
+        let mut stream = runner
+            .run_view(&tenant, case.view, ViewFilters::default())
+            .await
+            .unwrap_or_else(|e| panic!("{} failed: {e}", case.name));
+        let mut got = Vec::new();
+        while let Some(row) = stream.next().await {
+            got.push(row.unwrap_or_else(|e| panic!("{} row error: {e}", case.name)));
+        }
+        assert_eq!(sorted_rows(&got), want, "{}", case.name);
+    }
+
+    let obj_tenant = create_tenant("tenant-sof-scalar-foreach-obj");
+    for (resource_type, resource) in sof_scalar_foreach::object_coding_resources() {
+        backend
+            .create(&obj_tenant, &resource_type, resource, FhirVersion::R4)
+            .await
+            .expect("seed object-coding resource");
+    }
+    for obj_case in [
+        sof_scalar_foreach::object_coding_for_each_or_null_case(),
+        sof_scalar_foreach::object_coding_for_each_case(),
+    ] {
+        let want = sorted_rows(obj_case.expected_for_mongo());
+        let mut stream = runner
+            .run_view(&obj_tenant, obj_case.view, ViewFilters::default())
+            .await
+            .unwrap_or_else(|e| panic!("{} failed: {e}", obj_case.name));
+        let mut got = Vec::new();
+        while let Some(row) = stream.next().await {
+            got.push(row.unwrap_or_else(|e| panic!("{} row error: {e}", obj_case.name)));
+        }
+        assert_eq!(sorted_rows(&got), want, "{}", obj_case.name);
+    }
 }

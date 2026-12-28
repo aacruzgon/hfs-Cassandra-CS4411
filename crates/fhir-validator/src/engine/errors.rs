@@ -49,6 +49,12 @@ pub enum ErrorKind {
     // ------------------------------------------------------------------
     /// A primitive value failed its type-class or regex check.
     PrimitiveValue,
+    /// A string value is longer than the element's `maxLength`.
+    MaxLength,
+    /// A value is below the element's `minValue[x]`.
+    MinValue,
+    /// A value is above the element's `maxValue[x]`.
+    MaxValue,
     /// An array item matched no slice under `rules: closed`, or an unmatched
     /// item preceded matched items under `rules: openAtEnd`.
     SliceUnmatched,
@@ -64,6 +70,15 @@ pub enum ErrorKind {
     /// warning severity: context matching is conservative and ad-hoc
     /// extensions must stay permissive.
     ExtensionContext,
+    /// A reference names a resource type its element does not allow
+    /// (`refers`, #3612).
+    ReferenceTarget,
+    /// A JSON object has no properties. FHIR JSON objects are never empty
+    /// (#3973). The FHIR Schema reference validator has no matching kind.
+    EmptyObject,
+    /// A JSON array has no items. FHIR JSON arrays are never empty (#3973).
+    /// The FHIR Schema reference validator has no matching kind.
+    EmptyArray,
 }
 
 /// Issue severity. Internal only — deliberately not serialized, so the
@@ -240,6 +255,26 @@ pub(crate) fn msg_slice_open_at_end() -> String {
     "unmatched item must be at the end of the array (openAtEnd slicing)".to_string()
 }
 
+/// [helios] A `closed` or `openAtEnd` violation the engine cannot confirm:
+/// the item may belong to a slice it has no way to match (#3724). Reported
+/// as a warning, at the item's path.
+pub(crate) fn msg_slice_unmatched_unjudged(rule: &str, matchless: &[&str]) -> String {
+    let slices = matchless
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if matchless.len() == 1 {
+        "slice"
+    } else {
+        "slices"
+    };
+    format!(
+        "item does not match any slice the validator can evaluate ({rule} slicing); \
+         {noun} {slices} cannot be matched"
+    )
+}
+
 /// [helios] `ordered: true` violation, at the out-of-order item's path.
 pub(crate) fn msg_slice_order(slice: &str) -> String {
     format!("slice '{slice}' is out of order (ordered slicing)")
@@ -271,6 +306,46 @@ pub(crate) fn msg_primitive_leap_second(type_name: &str, value: &str) -> String 
 /// [helios] a primitive string value failed the type's regex.
 pub(crate) fn msg_primitive_regex(type_name: &str, value: &str) -> String {
     format!("value '{value}' is not a valid {type_name}")
+}
+
+/// [helios] a string value longer than the element's `maxLength`.
+pub(crate) fn msg_max_length(max: u64, actual: usize) -> String {
+    format!("string length {actual} exceeds maxLength {max}")
+}
+
+/// [helios] a value below the element's `minValue[x]`.
+pub(crate) fn msg_min_value(min: &Value, actual: &Value) -> String {
+    format!(
+        "value '{}' is less than minValue '{}'",
+        render_bounded(actual),
+        render_bounded(min)
+    )
+}
+
+/// [helios] a value above the element's `maxValue[x]`.
+pub(crate) fn msg_max_value(max: &Value, actual: &Value) -> String {
+    format!(
+        "value '{}' is greater than maxValue '{}'",
+        render_bounded(actual),
+        render_bounded(max)
+    )
+}
+
+/// A compared value for a bound message: a Quantity as its value and unit
+/// (`11 mg`), so the rest of the object does not reach the message; anything
+/// else as [`render_value`].
+fn render_bounded(v: &Value) -> String {
+    let Some(value) = v.get("value").filter(|value| value.is_number()) else {
+        return render_value(v);
+    };
+    match v
+        .get("code")
+        .or_else(|| v.get("unit"))
+        .and_then(Value::as_str)
+    {
+        Some(unit) => format!("{value} {unit}"),
+        None => value.to_string(),
+    }
 }
 
 /// [reference] `FHIRPath constraint {id} error: {human}` — the wording of
@@ -308,7 +383,8 @@ pub(crate) fn msg_constraints_not_run(detail: &str) -> String {
 }
 
 /// [helios] the evaluator ran out of its time budget for the resource
-/// before reaching `count` of its `total` FHIRPath constraints.
+/// before reaching, or while evaluating, `count` of its `total` FHIRPath
+/// constraints.
 pub(crate) fn msg_constraints_not_reached(count: usize, total: usize, detail: &str) -> String {
     format!("{count} of {total} FHIRPath constraints were not evaluated: {detail}")
 }
@@ -317,6 +393,32 @@ pub(crate) fn msg_constraints_not_reached(count: usize, total: usize, detail: &s
 /// throws `could not resolve ["…"]`; we report and continue).
 pub(crate) fn msg_unknown_schema(reference: &str) -> String {
     format!("could not resolve schema '{reference}'")
+}
+
+/// [helios] a chain of schema references is longer than the walk follows.
+pub(crate) fn msg_schema_chain_too_deep(reference: &str, limit: usize) -> String {
+    format!(
+        "schema '{reference}' is reached through more than {limit} chained base, type or \
+         contentReference links and was not applied"
+    )
+}
+
+/// [helios] a reference names a resource type the element does not allow.
+pub(crate) fn msg_reference_target(target: &str, allowed: &[String]) -> String {
+    format!(
+        "a reference to {target} is not allowed here; allowed target types are: {}",
+        allowed.join(", ")
+    )
+}
+
+/// [helios] FHIR JSON: objects are never empty.
+pub(crate) fn msg_empty_object() -> String {
+    "object must have some content".to_string()
+}
+
+/// [helios] FHIR JSON: arrays are never empty.
+pub(crate) fn msg_empty_array() -> String {
+    "array must not be empty".to_string()
 }
 
 /// [helios] a profile reference could not be resolved.
@@ -409,6 +511,16 @@ mod tests {
             "unmatched item must be at the end of the array (openAtEnd slicing)"
         );
         assert_eq!(
+            msg_slice_unmatched_unjudged("closed", &["range"]),
+            "item does not match any slice the validator can evaluate (closed slicing); \
+             slice 'range' cannot be matched"
+        );
+        assert_eq!(
+            msg_slice_unmatched_unjudged("openAtEnd", &["a", "b"]),
+            "item does not match any slice the validator can evaluate (openAtEnd slicing); \
+             slices 'a', 'b' cannot be matched"
+        );
+        assert_eq!(
             msg_slice_order("home"),
             "slice 'home' is out of order (ordered slicing)"
         );
@@ -419,6 +531,32 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ErrorKind::SliceOrder).unwrap(),
             json!("slice-order")
+        );
+    }
+
+    #[test]
+    fn bound_messages_render_a_quantity_as_value_and_unit() {
+        let ucum = |v: u32| {
+            json!({
+                "value": v, "unit": "milligram",
+                "system": "http://unitsofmeasure.org", "code": "mg",
+                "extension": [{ "url": "http://example.org/x", "valueString": "not in the message" }]
+            })
+        };
+        assert_eq!(
+            msg_max_value(&ucum(10), &ucum(11)),
+            "value '11 mg' is greater than maxValue '10 mg'"
+        );
+        assert_eq!(
+            msg_min_value(
+                &json!({ "value": 1, "unit": "tablet" }),
+                &json!({ "value": 0, "unit": "tablet" })
+            ),
+            "value '0 tablet' is less than minValue '1 tablet'"
+        );
+        assert_eq!(
+            msg_min_value(&json!("2020-01-01"), &json!("2019-12-31")),
+            "value '2019-12-31' is less than minValue '2020-01-01'"
         );
     }
 
@@ -450,8 +588,14 @@ mod tests {
             (ErrorKind::ChoiceExcluded, "choice-excluded"),
             (ErrorKind::FixedValue, "fixed-value"),
             (ErrorKind::PatternValue, "pattern-value"),
+            (ErrorKind::MaxLength, "max-length"),
+            (ErrorKind::MinValue, "min-value"),
+            (ErrorKind::MaxValue, "max-value"),
             (ErrorKind::FhirpathConstraint, "fhirpath-constraint"),
             (ErrorKind::TerminologyBinding, "terminology-binding"),
+            (ErrorKind::ReferenceTarget, "reference-target"),
+            (ErrorKind::EmptyObject, "empty-object"),
+            (ErrorKind::EmptyArray, "empty-array"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(s));
         }

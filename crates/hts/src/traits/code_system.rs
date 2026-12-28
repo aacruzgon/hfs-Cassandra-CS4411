@@ -119,6 +119,27 @@ pub trait CodeSystemOperations: Send + Sync {
         Ok(None)
     }
 
+    /// The code spaces the code system `url` reserves for users to define
+    /// their own codes (`codesystem-reservedCodeSpace`), read from the
+    /// version `version`, or from the version the server prefers when none
+    /// is given.
+    ///
+    /// `Ok(None)` when no such code system is stored. Called for a code the
+    /// code system does not define, and by `$expand` for the code systems a
+    /// value set includes, so backends read only the parts of the resource
+    /// that are needed and remember the answer until the next write. The
+    /// default implementation returns `Ok(None)`: a backend that does not
+    /// implement it has no reserved code spaces.
+    async fn reserved_code_spaces(
+        &self,
+        ctx: &TenantContext,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<std::sync::Arc<super::ReservedCodeSpaces>>, HtsError> {
+        let _ = (ctx, url, version);
+        Ok(None)
+    }
+
     /// Return `true` when the CodeSystem at `url` (optionally pinned to
     /// `version`) declares `hierarchyMeaning = "is-a"` AND actually carries
     /// parent/child edges.
@@ -166,6 +187,27 @@ pub trait CodeSystemOperations: Send + Sync {
         properties: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<PropertyValue>>, HtsError>;
 
+    /// Which of `codes` the CodeSystem at `system_url` lists, in a fixed
+    /// number of statements whatever the number of codes: one resolves the
+    /// code system (the version asked for, or the one an unversioned
+    /// reference means), one reads the codes, and, when a code is not there
+    /// as written and the code system is not case sensitive, one more looks
+    /// for the missing codes in another case. A code that is listed in
+    /// another case is returned as it was asked.
+    ///
+    /// `$translate` checks the targets of its matches with this. It says
+    /// what the stored concepts are and nothing about codes a code system
+    /// accepts without listing them (a grammar), so a caller confirms a code
+    /// that is not listed with [`Self::validate_code`] before it calls the
+    /// code invalid.
+    async fn concept_codes_present(
+        &self,
+        ctx: &TenantContext,
+        system_url: &str,
+        version: Option<&str>,
+        codes: &[String],
+    ) -> Result<crate::types::CodesPresent, HtsError>;
+
     /// Look up the `(is_abstract, inactive)` flags for a batch of concept codes
     /// in the given CodeSystem URL.
     ///
@@ -185,19 +227,65 @@ pub trait CodeSystemOperations: Send + Sync {
         codes: &[String],
     ) -> Result<std::collections::HashMap<String, ConceptExpansionFlags>, HtsError>;
 
-    /// Resolve a supplement CS canonical URL to the (system_url, version)
-    /// pair stored on the supplement resource itself.
+    /// The stored CodeSystems, ValueSets and ConceptMaps that operations
+    /// refuse to use because they carry a modifier extension or implicit
+    /// rules this server does not understand. See [`crate::modifiers`].
     ///
-    /// Returns `Ok(Some((url, Some(version))))` when the supplement is stored
-    /// and is a `content=supplement` CodeSystem, `Ok(None)` when no such
-    /// supplement exists. The default implementation returns `Ok(None)` so
-    /// backends without supplement support degrade silently.
+    /// Asked for by every operation, so implementations keep the index in a
+    /// [`crate::modifiers::RefusedIndexCache`], load it through
+    /// [`get_or_load`](crate::modifiers::RefusedIndexCache::get_or_load) with
+    /// one indexed statement, and drop it in
+    /// [`invalidate_caches`](crate::traits::TerminologyCaches::invalidate_caches).
+    /// There is no default: a backend that answered "none" without looking
+    /// would use resources it must refuse.
+    async fn refused_resources(
+        &self,
+        ctx: &TenantContext,
+    ) -> Result<std::sync::Arc<crate::modifiers::RefusedIndex>, HtsError>;
+
+    /// What the stored ValueSets at each of `urls` reference
+    /// ([`crate::modifiers::value_set_references`]), over all their versions,
+    /// in one statement. A URL that is no stored ValueSet is left out.
+    ///
+    /// Only called while the store holds a refused resource.
+    async fn value_set_references(
+        &self,
+        ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HtsError>;
+
+    /// Resolve a supplement CodeSystem URL to what it supplements.
+    ///
+    /// Returns `Ok(Some(info))` when a `content=supplement` CodeSystem with
+    /// that URL is stored: `info` has the URL and, when its
+    /// `CodeSystem.supplements` canonical carries one, the version of the
+    /// code system it supplements, and the supplement's own canonical.
+    /// Returns `Ok(None)` when no such supplement exists. The default
+    /// implementation returns `Ok(None)` so backends without supplement
+    /// support degrade silently.
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,
         _supplement_url: &str,
     ) -> Result<Option<SupplementInfo>, HtsError> {
         Ok(None)
+    }
+
+    /// Every stored CodeSystem supplement that is marked global: a
+    /// `content=supplement` CodeSystem that carries the
+    /// `codesystem-supplement-global` extension with the value `true`.
+    ///
+    /// A global supplement is used with the code system it supplements
+    /// whether or not the request or the value set refers to it. The list is
+    /// for all code systems; callers pick the entries that apply with
+    /// [`SupplementInfo::applies_to`]. When more than one version of a
+    /// supplement is stored, only the one the server prefers is returned.
+    /// The default implementation returns an empty list.
+    async fn global_supplements(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<GlobalSupplements, HtsError> {
+        Ok(GlobalSupplements::default())
     }
 
     /// Batch-fetch designations contributed by named CodeSystem supplements.
@@ -269,16 +357,118 @@ pub trait CodeSystemOperations: Send + Sync {
 /// Resolved supplement metadata returned by
 /// [`CodeSystemOperations::supplement_target`].
 ///
-/// `target_url` is the URL of the base CodeSystem the supplement modifies
-/// (read from the supplement's `CodeSystem.supplements` field).
+/// `CodeSystem.supplements` is a canonical, so it may carry a version
+/// (`http://example.org/cs|1.0.0`). `target_url` is its URL part: the URL of
+/// the base CodeSystem the supplement modifies. `target_version` is its
+/// version part, when it has one: the supplement then only applies to that
+/// version of the base CodeSystem.
 /// `supplement_canonical` is the supplement's own canonical, ready to drop
 /// into a `used-supplement` parameter (`"url|version"` when version is
 /// available).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplementInfo {
     pub target_url: String,
+    pub target_version: Option<String>,
     pub supplement_canonical: String,
+    /// Why the supplement cannot be used, when it states a `caseSensitive`
+    /// other than that of the code system it supplements: a supplement has
+    /// the case sensitivity of its code system. `None` for a supplement that
+    /// does not state it, states the same, or whose code system is not
+    /// stored. Set by the backend; see [`Self::usable`].
+    pub case_conflict: Option<String>,
 }
+
+impl SupplementInfo {
+    /// Build the info from the raw `CodeSystem.supplements` canonical of a
+    /// supplement and the supplement's own URL and version.
+    pub fn from_canonical(
+        supplements: &str,
+        supplement_url: &str,
+        supplement_version: Option<&str>,
+    ) -> Self {
+        let (target_url, target_version) = match supplements.split_once('|') {
+            Some((url, version)) if !version.is_empty() => (url, Some(version.to_string())),
+            Some((url, _)) => (url, None),
+            None => (supplements, None),
+        };
+        Self {
+            target_url: target_url.to_string(),
+            target_version,
+            supplement_canonical: match supplement_version {
+                Some(v) => format!("{supplement_url}|{v}"),
+                None => supplement_url.to_string(),
+            },
+            case_conflict: None,
+        }
+    }
+
+    /// Record what the supplement and the code system it supplements state
+    /// for `caseSensitive` (`None` = not stated). The supplement becomes
+    /// unusable when the two disagree.
+    pub fn with_case_sensitivity(
+        mut self,
+        supplement_states: Option<bool>,
+        code_system_states: Option<bool>,
+    ) -> Self {
+        self.case_conflict = crate::backends::code_case::supplement_case_conflict(
+            &self.supplement_canonical,
+            supplement_states,
+            &self.target_url,
+            code_system_states,
+        );
+        self
+    }
+
+    /// Fails for a supplement that must not be used: one that states a
+    /// `caseSensitive` other than that of the code system it supplements
+    /// (`CODESYSTEM_CS_SUPP_CASE_SENSITIVE`, `invalid` / `invalid-data`).
+    pub fn usable(&self) -> Result<(), HtsError> {
+        match &self.case_conflict {
+            Some(text) => Err(HtsError::InvalidData(text.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// The supplement's own URL, without its version.
+    pub fn supplement_url(&self) -> &str {
+        self.supplement_canonical
+            .split('|')
+            .next()
+            .unwrap_or(&self.supplement_canonical)
+    }
+
+    /// True when the supplement supplements the code system `system`.
+    pub fn targets(&self, system: &str) -> bool {
+        self.target_url == system
+    }
+
+    /// True when the supplement applies to version `version_in_use` of the
+    /// code system it supplements.
+    ///
+    /// A supplement whose `supplements` canonical has no version applies to
+    /// every version. One that names a version applies to that version only.
+    /// When the version in use is not known (the code system has none) the
+    /// supplement is taken to apply, because nothing contradicts it.
+    pub fn applies_to_version(&self, version_in_use: Option<&str>) -> bool {
+        match (self.target_version.as_deref(), version_in_use) {
+            (Some(pinned), Some(used)) => pinned == used,
+            _ => true,
+        }
+    }
+
+    /// [`Self::targets`] and [`Self::applies_to_version`] together.
+    pub fn applies_to(&self, system: &str, version_in_use: Option<&str>) -> bool {
+        self.targets(system) && self.applies_to_version(version_in_use)
+    }
+}
+
+/// The stored global supplements, as [`CodeSystemOperations::global_supplements`]
+/// returns them. Shared, because backends cache the list.
+pub type GlobalSupplements = std::sync::Arc<Vec<SupplementInfo>>;
+
+/// URL of the extension that marks a CodeSystem supplement as global.
+pub const SUPPLEMENT_GLOBAL_EXTENSION_URL: &str =
+    "http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global";
 
 /// Per-concept flags surfaced in `expansion.contains[]`.
 ///

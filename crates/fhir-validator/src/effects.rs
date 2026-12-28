@@ -13,11 +13,17 @@
 //! - constraints: deduplicated by `(path, id)` across cooperative layers;
 //!   `severity: error` failures emit error issues, `warning` failures emit
 //!   warning issues, `guideline` entries are skipped, ids on the suppress
-//!   list are skipped, and evaluation problems surface as warning issues
-//!   (never silent). An **empty** FHIRPath result counts as a pass, per
+//!   list are skipped. An expression that raises an error on the resource's
+//!   data is reported at the constraint's own severity, like a failure; one
+//!   that can never be evaluated (it does not parse, uses a function the
+//!   engine lacks, or is one the core specification publishes with a
+//!   defective expression) surfaces as a warning issue (never silent), so a profile
+//!   the engine cannot run does not refuse every resource. An **empty**
+//!   FHIRPath result counts as a pass, per
 //!   FHIR invariant semantics (the reference validator treats empty as a
 //!   failure — a known bug there). Constraints an evaluator did not reach
-//!   within its time budget are one error issue for the resource.
+//!   or did not finish within its time budget are one error issue for the
+//!   resource.
 //! - bindings: only `strength: required` is enforced. The coded shape is
 //!   the element's declared type when known, else inferred from the value
 //!   (`code` string / Coding / CodeableConcept, mirroring the reference).
@@ -106,16 +112,24 @@ impl std::error::Error for TerminologyError {}
 pub enum ConstraintOutcome {
     Passed,
     Failed,
-    /// The expression could not be evaluated (parse error, non-boolean
-    /// result, evaluation error); surfaced as a warning issue.
+    /// The expression cannot be evaluated whatever the resource holds (parse
+    /// error, a function the engine lacks, a single non-boolean result);
+    /// surfaced as a warning issue.
     NotEvaluable(String),
+    /// The expression raised an error on this resource's data (a function
+    /// that needs a singleton over a repeated element, arithmetic past its
+    /// range, more than one result). Surfaced at the constraint's own
+    /// severity: an `error` invariant must not be passed by data it fails
+    /// to evaluate on.
+    EvaluationFailed(String),
     /// The resource itself could not be loaded for evaluation, so no
     /// constraint ran. Surfaced once, as an error: a resource whose
     /// invariants were never checked must not pass as valid.
     ResourceNotLoaded(String),
-    /// The evaluator stopped before reaching this constraint: its time
-    /// budget for the resource ran out. All such constraints are reported
-    /// together as one error, for the same reason as `ResourceNotLoaded`.
+    /// The evaluator stopped before reaching this constraint, or while
+    /// evaluating it: its time budget for the resource ran out. All such
+    /// constraints are reported together as one error, for the same reason
+    /// as `ResourceNotLoaded`.
     BudgetExhausted(String),
 }
 
@@ -253,6 +267,17 @@ fn execute_constraints(
                         ErrorKind::FhirpathConstraint,
                         path.to_string(),
                         messages::fhirpath_constraint(id, *human),
+                    )
+                    .with_severity(*severity)
+                    .with_extra("constraint", Value::String(id.to_string())),
+                );
+            }
+            ConstraintOutcome::EvaluationFailed(detail) => {
+                errors.push(
+                    ValidationError::new(
+                        ErrorKind::FhirpathConstraint,
+                        path.to_string(),
+                        messages::constraint_not_evaluable(id, &detail),
                     )
                     .with_severity(*severity)
                     .with_extra("constraint", Value::String(id.to_string())),

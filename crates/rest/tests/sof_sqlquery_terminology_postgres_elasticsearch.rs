@@ -11,11 +11,20 @@
 
 #![cfg(all(feature = "postgres", feature = "elasticsearch"))]
 
+#[path = "common/elasticsearch_timeout.rs"]
+mod elasticsearch_timeout;
+
 #[path = "common/container_cleanup.rs"]
 mod container_cleanup;
 
 #[path = "common/sof_terminology_e2e.rs"]
 mod sof_terminology_e2e;
+
+#[path = "common/sof_graph_labels_e2e.rs"]
+mod sof_graph_labels_e2e;
+
+#[path = "common/sof_peek_library.rs"]
+mod sof_peek_library;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -151,6 +160,7 @@ async fn postgres_elasticsearch(terminology: Option<String>) -> Option<Harness> 
     let elastic = ElasticsearchBackend::with_shared_registry(
         ElasticsearchConfig {
             nodes: vec![es.url.clone()],
+            request_timeout_ms: crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
             index_prefix: format!("softerm_{}", uuid::Uuid::new_v4().simple()),
             number_of_replicas: 0,
             refresh_interval: "1ms".to_string(),
@@ -192,3 +202,29 @@ async fn postgres_elasticsearch(terminology: Option<String>) -> Option<Harness> 
 }
 
 sof_terminology_e2e_suite!(postgres_elasticsearch);
+
+sof_graph_labels_e2e_suite!(postgres_elasticsearch);
+
+#[tokio::test]
+async fn postgres_elasticsearch_composite_inline_library_prefix_peek() {
+    let Some(harness) = sof_terminology_e2e::harness_or_skip(postgres_elasticsearch(None).await)
+    else {
+        return;
+    };
+    sof_peek_library::seed_patients_and_observations(harness.storage.as_ref(), &harness.tenant, 8)
+        .await;
+    sof_peek_library::assert_inline_library_peek_contract(&harness.server, &harness.tenant, 8, 8)
+        .await;
+    sof_peek_library::assert_inline_library_cohort_contract(
+        &harness.server,
+        &harness.tenant,
+        false,
+        false,
+    )
+    .await;
+    let capped = harness.server_with_config(|c| {
+        c.sof_peek_max_resources = 3;
+        c.sof_peek_first_page_size = Some(2);
+    });
+    sof_peek_library::assert_inline_library_peek_capped_join(&capped, &harness.tenant, 3).await;
+}

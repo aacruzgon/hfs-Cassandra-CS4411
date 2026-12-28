@@ -9,15 +9,17 @@
 //! |----------|---------|-------------|
 //! | `HFS_SERVER_PORT` | 8080 | Server port |
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 //! | `HFS_LOG_LEVEL` | info | Log level |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body (bytes; applies to the decompressed body for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
-//! | `HFS_CORS_ORIGINS` | * | Allowed origins |
+//! | `HFS_CORS_ORIGINS` | * | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none). A `$export` kick-off and `$get-ws-binding-token` sent by `GET` count as writes |
 //! | `HFS_CORS_METHODS` | GET,POST,PUT,PATCH,DELETE,OPTIONS | Allowed methods |
 //! | `HFS_CORS_HEADERS` | Content-Type,Authorization,Accept,If-Match,If-None-Match,Prefer,Content-Encoding | Allowed headers |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
 //! | `HFS_BASE_URL` | http://localhost:8080 | Server base URL |
+//! | `HFS_PUBLIC_URL_FROM_REQUEST` | false | Build links in a response from the address the request came in on (`Host`, or `X-Forwarded-*` from a proxy in `HFS_TRUSTED_PROXIES`), keeping the `HFS_BASE_URL` path; the host must be one `HFS_ALLOWED_HOSTS` admits |
 //! | `HFS_NL_SEARCH_ENABLED` | true | Natural-language search master switch: `false` removes the feature entirely (no endpoint, no UI affordance) |
 //! | `HFS_NL_SEARCH_API_KEY` | (unset) | LLM provider API key. Present → NL search functional; absent (with ENABLED) → UI shows the setup/teaser state |
 //! | `HFS_NL_SEARCH_MODEL` | claude-opus-4-8 | LLM model id for query translation |
@@ -25,24 +27,30 @@
 //! | `HFS_NL_SEARCH_RATE_LIMIT` | 10 | NL search requests allowed per window, per user/tenant (or per IP) |
 //! | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | 60 | Rate-limit window size (seconds) |
 //! | `HFS_NL_SEARCH_DAILY_LIMIT` | 200 | NL search requests per key per UTC day (slow-drip backstop) |
+//! | `HFS_NL_SEARCH_GLOBAL_DAILY_LIMIT` | 10000 | LLM calls NL search may make per UTC day, server-wide, across all keys (`0` disables the ceiling) |
 //! | `HFS_NL_SEARCH_MAX_CHARS` | 500 | Maximum accepted input length (characters) |
 //! | `HFS_RATE_LIMIT_IPV6_PREFIX` | 64 | Prefix length an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
+//! | `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | 48 | Shorter prefix length an unauthenticated IPv6 client is also rate limited by, together with every other client in it, at `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` times the limit; not applied unless it is shorter than `HFS_RATE_LIMIT_IPV6_PREFIX` |
+//! | `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` | 16 | Multiple of the per-client limits (per window and per day) that all clients in one `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` network have together (`0` disables the wider limit) |
+//! | `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) and the bound on failed-authentication log lines and AuditEvents then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |
 //! | `HFS_DEFAULT_FHIR_VERSION` | R4 (a build without R4 uses its only enabled version, and refuses to start without this setting if it enables more than one) | Default FHIR version (R4, R4B, R5, R6) |
 //! | `HFS_TENANT_ROUTING_MODE` | header_only | Tenant routing mode (header_only, url_path, both) |
 //! | `HFS_TENANT_STRICT_VALIDATION` | false | Error if URL and header tenant disagree |
 //! | `HFS_TENANT_REQUIRE_PROVISIONED` | false | Reject tenants not provisioned via the admin API (registry backends only) |
 //! | `HFS_AUTH_TENANT_CLAIM` | tenant_id | JWT claim carrying the tenant id when authentication is enabled (read by `helios-auth`) |
-//! | `HFS_TERMINOLOGY_SERVER` | (none) | HTS base URL for `:in`/`:not-in` search and FHIRPath terminology functions |
+//! | `HFS_TERMINOLOGY_SERVER` | (none) | HTS base URL for `:in` and token `:below`/`:above` search, FHIRPath terminology functions, and the terminology operations HFS forwards |
+//! | `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` | 67108864 | Largest terminology server response body read, in bytes (`0` disables the limit) |
 //! | `HFS_VALIDATION_MODE` | off | Write-path validation: off, log, or enforce (422 on invalid) |
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
 //! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles: warn, error, or ignore |
 //! | `HFS_VALIDATION_CONSTRAINTS` | true | Evaluate FHIRPath invariants |
-//! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (0 = no limit) |
+//! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; it also ends an invariant that is running, and the ones not reached or not finished are reported as one error (0 = no limit) |
 //! | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | dom-6 | Comma-separated constraint ids to skip |
-//! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: embedded (offline FHIR core value sets), remote (`$validate-code` against `HFS_TERMINOLOGY_SERVER`), or off |
+//! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: embedded (offline FHIR core value sets), remote (`$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check), or off |
 //! | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | 3000 | Per-check terminology timeout |
 //! | `HFS_VALIDATION_TERMINOLOGY_FAIL` | open | Terminology outage posture: open (warn) or closed (error) |
 //! | `HFS_VALIDATION_STORED_PROFILES` | true | Maintain per-tenant profile registries from stored StructureDefinitions |
+//! | `HFS_REFERENCE_POLICY` | off | Referential integrity on write, a comma-separated list: `enforced` (a literal reference must resolve in the request's tenant, 422 otherwise), `local` (a reference to another server is refused); `off` checks nothing |
 //!
 //! # Example
 //!
@@ -70,6 +78,8 @@ use helios_fhir::FhirVersion;
 use helios_observability::redact::redact_url;
 use helios_persistence::BackendKind;
 use helios_persistence::core::database_url::redact_database_url;
+
+use crate::extractors::TrustedProxies;
 
 /// Reads the `HFS_*` settings that are not command-line arguments (the
 /// tenancy, bulk-export, bulk-submit and validation settings), from the
@@ -331,6 +341,133 @@ impl FromStr for TenantRoutingMode {
     }
 }
 
+/// For which resource types a `PUT` may create (`HFS_UPDATE_CREATE`, #3611).
+///
+/// FHIR lets a server accept `PUT [type]/[id]` for an id that does not exist
+/// and create the resource under it ("update as create"), and lets it refuse
+/// with `405 Method Not Allowed` when it "does not allow client defined ids"
+/// (<https://hl7.org/fhir/R5/http.html#update>). This is the choice, per
+/// resource type. Where a type is not allowed, only the server assigns its
+/// ids: `POST` is the one way to create it through the REST API.
+///
+/// | value | a `PUT` may create |
+/// |---|---|
+/// | `true` (default) | every resource type |
+/// | `false` | no resource type |
+/// | `only:Type,Type` | the listed types |
+/// | `except:Type,Type` | every type but the listed ones |
+///
+/// It governs the update interaction wherever it is reached: `PUT [type]/[id]`,
+/// a conditional `PUT [type]?[criteria]` whose body carries an id, and the
+/// `PUT` entries of a batch or transaction Bundle. It does not govern loads
+/// that are not updates and carry their ids by design (`$bulk-submit`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateCreatePolicy {
+    /// A `PUT` may create a resource of any type.
+    #[default]
+    All,
+    /// A `PUT` never creates.
+    None,
+    /// A `PUT` may create a resource of these types only.
+    Only(std::collections::BTreeSet<String>),
+    /// A `PUT` may create a resource of every type but these.
+    Except(std::collections::BTreeSet<String>),
+}
+
+impl UpdateCreatePolicy {
+    /// Whether a `PUT` may create a resource of `resource_type`.
+    pub fn allows(&self, resource_type: &str) -> bool {
+        match self {
+            UpdateCreatePolicy::All => true,
+            UpdateCreatePolicy::None => false,
+            UpdateCreatePolicy::Only(types) => types.contains(resource_type),
+            UpdateCreatePolicy::Except(types) => !types.contains(resource_type),
+        }
+    }
+
+    /// Parses the type list of an `only:` or `except:` value.
+    ///
+    /// A name that is not a resource type of an enabled FHIR version is an
+    /// error rather than an entry that never matches: resource type names are
+    /// case-sensitive, and `except:patient` silently protecting nothing is the
+    /// opposite of what the operator asked for.
+    fn parse_types(form: &str, list: &str) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut types = std::collections::BTreeSet::new();
+        for name in list
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let known = FhirVersion::enabled_versions().iter().any(|version| {
+                crate::fhir_types::is_valid_resource_type_for_version(name, *version)
+            });
+            if !known {
+                return Err(format!(
+                    "Invalid update-create policy: '{name}' is not a resource type of an \
+                     enabled FHIR version (names are case-sensitive, e.g. 'Patient')"
+                ));
+            }
+            types.insert(name.to_string());
+        }
+        if types.is_empty() {
+            return Err(format!(
+                "Invalid update-create policy: '{form}:' needs at least one resource type, \
+                 e.g. '{form}:Patient,Practitioner'"
+            ));
+        }
+        Ok(types)
+    }
+}
+
+impl fmt::Display for UpdateCreatePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let join = |types: &std::collections::BTreeSet<String>| {
+            types
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match self {
+            UpdateCreatePolicy::All => write!(f, "true"),
+            UpdateCreatePolicy::None => write!(f, "false"),
+            UpdateCreatePolicy::Only(types) => write!(f, "only:{}", join(types)),
+            UpdateCreatePolicy::Except(types) => write!(f, "except:{}", join(types)),
+        }
+    }
+}
+
+impl FromStr for UpdateCreatePolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = s.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "true" | "all" => return Ok(UpdateCreatePolicy::All),
+            "false" | "none" => return Ok(UpdateCreatePolicy::None),
+            _ => {}
+        }
+        // The keyword is case-insensitive like `true`/`false`; the type names
+        // after it are not.
+        let (form, list) = value.split_once(':').ok_or_else(|| {
+            format!(
+                "Invalid update-create policy '{s}'. Valid values: true, false, \
+                 only:<Type,...>, except:<Type,...>"
+            )
+        })?;
+        match form.trim().to_ascii_lowercase().as_str() {
+            "only" => Ok(UpdateCreatePolicy::Only(Self::parse_types("only", list)?)),
+            "except" => Ok(UpdateCreatePolicy::Except(Self::parse_types(
+                "except", list,
+            )?)),
+            _ => Err(format!(
+                "Invalid update-create policy '{s}'. Valid values: true, false, \
+                 only:<Type,...>, except:<Type,...>"
+            )),
+        }
+    }
+}
+
 /// Configuration for multi-tenant behavior.
 #[derive(Debug, Clone)]
 pub struct MultitenancyConfig {
@@ -424,6 +561,11 @@ pub struct BulkExportConfig {
     pub disable_local_worker: bool,
     /// Cap on simultaneous in-flight jobs per tenant.
     pub max_concurrent_per_tenant: u32,
+    /// Server-wide cap on simultaneous in-flight jobs, counted across all
+    /// tenants, applied to a kick-off that carries no authenticated
+    /// principal. Without authentication the tenant is whatever the caller
+    /// names, so the per-tenant cap alone does not bound such a caller.
+    pub max_concurrent_anonymous: u32,
     /// Cap on how many times one job may be claimed by a worker.
     ///
     /// A job whose lease expires mid-run is reclaimable; once its claims would
@@ -460,6 +602,7 @@ impl Default for BulkExportConfig {
             worker_concurrency: 2,
             disable_local_worker: false,
             max_concurrent_per_tenant: 4,
+            max_concurrent_anonymous: 16,
             max_attempts: 3,
             batch_size: 1000,
             lease_duration_secs: 60,
@@ -500,6 +643,10 @@ impl BulkExportConfig {
             max_concurrent_per_tenant: env.u32(
                 "HFS_BULK_EXPORT_MAX_CONCURRENT_PER_TENANT",
                 d.max_concurrent_per_tenant,
+            ),
+            max_concurrent_anonymous: env.u32(
+                "HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS",
+                d.max_concurrent_anonymous,
             ),
             max_attempts: env.u32("HFS_BULK_EXPORT_MAX_ATTEMPTS", d.max_attempts),
             batch_size: env.u32("HFS_BULK_EXPORT_BATCH_SIZE", d.batch_size),
@@ -556,6 +703,9 @@ impl BulkExportConfig {
         if self.max_concurrent_per_tenant == 0 {
             errors.push("HFS_BULK_EXPORT_MAX_CONCURRENT_PER_TENANT must be >= 1".to_string());
         }
+        if self.max_concurrent_anonymous == 0 {
+            errors.push("HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS must be >= 1".to_string());
+        }
         if self.max_attempts == 0 {
             errors.push("HFS_BULK_EXPORT_MAX_ATTEMPTS must be >= 1".to_string());
         }
@@ -588,6 +738,76 @@ impl BulkExportConfig {
     }
 }
 
+/// What a write's literal references are held to, loaded from
+/// `HFS_REFERENCE_POLICY` (#3609).
+///
+/// The two switches are the `CapabilityStatement.rest.resource.referencePolicy`
+/// codes of the same names, and `/metadata` advertises the ones that are on.
+/// Both are off by default: a reference is then stored as it was sent.
+/// `crate::reference_integrity` holds the check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReferencePolicyConfig {
+    /// `enforced`: a literal reference to a resource of this server must
+    /// resolve in the request's own tenant, or the write is refused.
+    pub enforced: bool,
+    /// `local`: a literal reference to another server is refused.
+    pub local: bool,
+}
+
+impl ReferencePolicyConfig {
+    /// The policy `HFS_REFERENCE_POLICY` names: a comma-separated list of
+    /// `enforced` and `local`, or `off` (or nothing) for neither. `None` when
+    /// an item is none of those.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut policy = Self::default();
+        let mut off = false;
+        let mut items = 0;
+        for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            items += 1;
+            match item.to_ascii_lowercase().as_str() {
+                "enforced" => policy.enforced = true,
+                "local" => policy.local = true,
+                "off" => off = true,
+                _ => return None,
+            }
+        }
+        // `off` beside another item says two things at once.
+        (!off || items == 1).then_some(policy)
+    }
+
+    /// Loads the policy from `HFS_REFERENCE_POLICY`. A value that cannot be
+    /// read keeps the default; [`ServerConfig::try_from_env`] reports it.
+    pub fn from_env() -> Self {
+        Self::read_env(&mut EnvSettings::default())
+    }
+
+    fn read_env(env: &mut EnvSettings) -> Self {
+        env.parsed(
+            "HFS_REFERENCE_POLICY",
+            Self::default(),
+            "off, or a comma-separated list of enforced and local",
+            Self::parse,
+        )
+    }
+
+    /// True when no reference is checked.
+    pub fn is_off(&self) -> bool {
+        !self.enforced && !self.local
+    }
+
+    /// The `referencePolicy` codes to advertise.
+    pub fn codes(&self) -> Vec<&'static str> {
+        let mut codes = Vec::new();
+        if self.enforced {
+            codes.push("enforced");
+        }
+        if self.local {
+            codes.push("local");
+        }
+        codes
+    }
+}
+
 /// Resource validation configuration, loaded from `HFS_VALIDATION_*`
 /// environment variables.
 ///
@@ -606,9 +826,11 @@ pub struct ValidationConfig {
     /// Evaluate FHIRPath invariant constraints.
     pub constraints: bool,
     /// How long one resource's FHIRPath invariants may take, in
-    /// milliseconds; `0` is no limit. Invariants not reached in that time
-    /// are reported as a single error issue, so under `enforce` a resource
-    /// that runs out the budget is rejected, not stored unchecked.
+    /// milliseconds; `0` is no limit. The budget also ends an invariant
+    /// that is running when it runs out. Invariants not reached or not
+    /// finished in that time are reported as a single error issue, so under
+    /// `enforce` a resource that runs out the budget is rejected, not
+    /// stored unchecked.
     pub constraint_budget_ms: u64,
     /// Constraint ids never evaluated (comma-separated in the env var).
     pub suppress_constraints: Vec<String>,
@@ -841,7 +1063,13 @@ pub struct BulkSubmitConfig {
     /// holds the write lock for as long as it takes. Meant for the initial
     /// load of a large corpus on a server that is not serving traffic; `false`
     /// by default. Ignored when search is offloaded to a secondary. Set with
-    /// `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD`.
+    /// `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD`. On PostgreSQL, also setting
+    /// `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE=true` and
+    /// `HFS_PG_BULK_INDEX_REBUILD_FTS=true` extends bulk rebuild to
+    /// whole-store time-scoped deferred runs and defers `resource_fts` GIN
+    /// indexes; raising PostgreSQL `max_wal_size` (8–16 GB) and
+    /// `checkpoint_timeout` (30 min) is recommended during bulk rebuilds to
+    /// avoid forced checkpoint stalls.
     pub bulk_index_rebuild: bool,
     /// Safety margin, in seconds, subtracted from a manifest's registration
     /// time to get the `last_updated` floor its deferred rebuild starts at
@@ -865,6 +1093,16 @@ pub struct BulkSubmitConfig {
     pub disable_local_worker: bool,
     /// Cap on simultaneous in-flight submissions per tenant.
     pub max_concurrent_per_tenant: u32,
+    /// Server-wide cap on simultaneous in-flight submissions, counted across
+    /// all tenants, applied to a kick-off that carries no authenticated
+    /// principal. Without authentication the tenant is whatever the caller
+    /// names, so the per-tenant cap alone does not bound such a caller.
+    pub max_concurrent_anonymous: u32,
+    /// Cap on the manifests one submission may have queued — `pending` or
+    /// `processing` — at a time. A submission holds a single place under the
+    /// two caps above however many manifests it carries, so without this one
+    /// open submission could queue work without bound.
+    pub max_queued_manifests_per_submission: u32,
     /// Resources per ingestion batch — one database transaction per batch.
     /// Defaults to `1000`. The engine ran at `100` for a long time on the
     /// strength of one measurement taken with index-during-ingest on (382 s
@@ -907,9 +1145,17 @@ pub struct BulkSubmitConfig {
     /// error and the worker moves on. Set with
     /// `HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT`.
     pub manifest_fetch_timeout_secs: u64,
-    /// Claims one manifest may use. A run that crashes the worker, hangs, or
-    /// loses its lease leaves the manifest to be claimed again; the claim past
-    /// this cap fails it instead. A graceful-shutdown release does not count.
+    /// Wall-clock budget, in seconds, for sizing a manifest's output files
+    /// before the ingest. Sizing only feeds the progress percentage; past
+    /// this budget the worker stops probing, treats the byte total as
+    /// unknown, and ingests, learning each file's size as it opens it. Set
+    /// with `HFS_BULK_SUBMIT_SIZING_TIMEOUT`.
+    pub sizing_timeout_secs: u64,
+    /// Claims one manifest may use in a row without making progress. A run
+    /// that crashes the worker, hangs, or loses its lease leaves the manifest
+    /// to be claimed again; the claim past this cap fails it instead. A
+    /// graceful-shutdown release does not count, and a run that finishes an
+    /// input file or commits new entries starts the count over.
     /// Set with `HFS_BULK_SUBMIT_MAX_ATTEMPTS`.
     pub max_attempts: u32,
     /// Wall-clock budget, in seconds, for downloading one JWE-encrypted input
@@ -918,6 +1164,33 @@ pub struct BulkSubmitConfig {
     /// producing bytes; past this budget the file fails and is not fetched
     /// again. Set with `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`.
     pub encrypted_file_fetch_timeout_secs: u64,
+    /// Wall-clock budget, in seconds, one run of a manifest may spend on
+    /// input files that could not be fetched, added up across its files: a
+    /// file that could not be opened, and a file whose stream failed after
+    /// it opened, charged from the start of its fetch to the failure. An
+    /// encrypted file is downloaded whole as part of opening it, so every
+    /// file that runs out of the budget above is charged here. Files read to
+    /// their end are never charged. Once the sum
+    /// reaches this budget the remaining files are not fetched and the
+    /// manifest fails. Set with `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`.
+    pub failed_fetch_budget_secs: u64,
+    /// Most files one manifest may list, `output` and `deleted` together. A
+    /// manifest listing more fails with one error naming this setting,
+    /// before any of its files is fetched. Each file that fails or is
+    /// skipped writes its own error artifact and progress update, so this
+    /// also bounds those per manifest. Set with
+    /// `HFS_BULK_SUBMIT_MAX_MANIFEST_FILES`.
+    pub max_manifest_files: u64,
+    /// Wall-clock ceiling, in seconds, on one run of a manifest, counted
+    /// from the moment a worker starts the run. `None`, the default, sets no
+    /// ceiling. The minimum stream rate below bounds how slowly an origin
+    /// may send, not for how long, so an origin sending just above it holds
+    /// a worker for as long as it likes; this bounds that time. Past it the
+    /// file being read is stopped, the remaining files are not fetched and
+    /// the manifest fails with an error naming this setting; it is not run
+    /// again. What it stored stays stored. Set with
+    /// `HFS_BULK_SUBMIT_MAX_MANIFEST_SECS`.
+    pub max_manifest_secs: Option<u64>,
     /// Ceiling, in decoded bytes, on a Bulk Export manifest the worker
     /// fetches; the manifest is read whole. Set with
     /// `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES`.
@@ -927,6 +1200,30 @@ pub struct BulkSubmitConfig {
     /// ciphertext. Unencrypted NDJSON streams and has no ceiling. Set with
     /// `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES`.
     pub max_encrypted_file_bytes: u64,
+    /// Floor, in wire bytes per second, on the average rate of a streamed
+    /// (unencrypted) input file. The idle read timeout cannot end a body
+    /// that keeps producing a little; a file whose origin averages below
+    /// this over a window fails and is not fetched again. `0` sets no
+    /// floor. Set with `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`.
+    pub min_stream_bytes_per_sec: u64,
+    /// Seconds spent waiting on the origin over which
+    /// [`Self::min_stream_bytes_per_sec`] is averaged. Set with
+    /// `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW`.
+    pub min_stream_window_secs: u64,
+    /// Memory, in bytes, that the JWE-encrypted input files being downloaded,
+    /// decrypted or read may hold together across every worker of the
+    /// process. A file is charged four times its size, waits while the
+    /// charge is not free, and releases it when it has been read. `0`, the
+    /// default, is four times `max_encrypted_file_bytes`: room for one file
+    /// at the ceiling. Set with
+    /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`.
+    pub encrypted_memory_budget_bytes: u64,
+    /// Seconds one JWE-encrypted input file may wait for
+    /// [`Self::encrypted_memory_budget_bytes`], all its waits together. Past
+    /// it the file fails, so its worker is not held for as long as other
+    /// files keep the budget. Set with
+    /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT`.
+    pub encrypted_memory_wait_timeout_secs: u64,
     /// Leave an existing resource untouched when a submitted resource is
     /// identical to it (ignoring `meta.versionId`/`meta.lastUpdated`), so
     /// replaying a manifest writes no new versions (#1127). Off by default.
@@ -943,7 +1240,8 @@ pub struct BulkSubmitConfig {
     /// the secondary. Measured: raising it from 4 to 16 made ingest 34 %
     /// slower. Set with `HFS_BULK_SUBMIT_INDEX_COALESCE`.
     pub index_coalesce: u32,
-    /// Longest the ingest waits for room in an index-during-ingest queue, in
+    /// Longest the ingest waits for room in an index-during-ingest queue while
+    /// the secondary accepts no write, and longest one write may take, in
     /// seconds; past it the batch is marked unindexed and repaired by the
     /// deferred reindex instead of stalling the writer and the lease. Set with
     /// `HFS_BULK_SUBMIT_INDEX_MAX_WAIT`.
@@ -953,6 +1251,15 @@ pub struct BulkSubmitConfig {
     /// each within its own `HFS_BULK_SUBMIT_INDEX_MAX_WAIT`. `0` = unbounded.
     /// Set with `HFS_BULK_SUBMIT_INDEX_PAGE_BYTES` (#939).
     pub index_page_bytes: u64,
+    /// Most bytes of resource content each index-during-ingest writer holds,
+    /// queued and being written, before the ingest waits for it. `0` =
+    /// unbounded. Set with `HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES` (#1640).
+    pub index_queue_bytes: u64,
+    /// Most bytes of resource content all index-during-ingest writers
+    /// together have in writes to the secondary at once; caps
+    /// [`Self::index_page_bytes`]. `0` = unbounded. Set with
+    /// `HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES` (#1640).
+    pub index_in_flight_bytes: u64,
     /// Initial lease length issued at manifest claim, in seconds.
     pub lease_duration_secs: u64,
     /// Worker heartbeat cadence, in seconds.
@@ -974,12 +1281,23 @@ pub struct BulkSubmitConfig {
     /// symmetric key in `fileEncryptionKey.value` and need no configuration.
     /// RSA keys are rejected — see [`crate::jwe`] for why.
     pub decryption_key: Option<String>,
+    /// Key material the server seals each manifest's stored `fileRequestHeader`
+    /// values and `fileEncryptionKey` under before they reach the job store
+    /// (GHSA-g93p-8hm6-4f25): any random secret of at least 32 characters,
+    /// the same on every instance. Unset, they are sealed under a key the
+    /// process keeps in memory only, so a manifest that carries either and is
+    /// unfinished at a restart, or claimed by another instance, fails. See
+    /// [`helios_persistence::core::bulk_submit_secrets`].
+    pub secrets_key: Option<String>,
     /// Read scope requested for the outbound file-retrieval token.
     pub outbound_scope: String,
     /// Origins (`scheme://host[:port]`) trusted as Data Providers: the only
     /// origins `$bulk-submit` fetches from (`manifestUrl`, `oauthMetadataUrl`,
-    /// manifest output URLs, redirects), where the client assertion may be
-    /// presented and where a token obtained there may be sent. Empty permits
+    /// manifest output URLs, redirects) and where the client assertion may be
+    /// presented. An entry is a bare origin or
+    /// `provider=>destination1|destination2`, the origin of a token endpoint
+    /// and the origins its tokens may be sent to; a token goes nowhere else
+    /// but its own token endpoint's origin. Empty permits
     /// every origin, confines each token to its token endpoint's origin, and
     /// keeps the status or transport detail of a failed fetch out of the
     /// submitter's error artifact.
@@ -991,14 +1309,40 @@ pub struct BulkSubmitConfig {
     /// `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`.
     pub allow_private_networks: bool,
     /// The Data Providers each tenant may have HFS fetch from with its
-    /// outbound client identity, as `origin=tenant1|tenant2` entries
-    /// (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`, comma-separated). The origin is
-    /// the `oauthMetadataUrl`'s or the token endpoint's. With outbound OAuth
+    /// outbound client identity, as `location=tenant1|tenant2` entries
+    /// (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`, comma-separated). A location is
+    /// an origin, optionally followed by a path prefix. With outbound OAuth
     /// configured (`client_id` and `private_key`), a kick-off that names an
-    /// `oauthMetadataUrl` at a provider not mapped to its tenant is refused,
-    /// and so is the token request; empty maps no provider. See
-    /// [`crate::bulk_submit_oauth::ProviderTenants`].
+    /// `oauthMetadataUrl` is refused unless that URL and the `manifestUrl`
+    /// are at locations mapped to its tenant, and the worker obtains or
+    /// attaches a token only for URLs at such locations; empty maps no
+    /// provider. See [`crate::bulk_submit_oauth::ProviderTenants`].
     pub provider_tenants: Vec<String>,
+    /// The Data Provider locations at which HFS uses its outbound client
+    /// identity only on behalf of listed clients (token `sub`), as
+    /// `location=client1|client2` entries (`HFS_BULK_SUBMIT_PROVIDER_CLIENTS`,
+    /// comma-separated, #3249). A location is written as in
+    /// `provider_tenants`. With outbound OAuth configured, a kick-off that
+    /// names an `oauthMetadataUrl` is refused with `403` when that URL or the
+    /// `manifestUrl` is at a listed location that does not list its client,
+    /// and the worker obtains or attaches a token for a URL at such a
+    /// location only when it lists the submission's owner; empty restricts no
+    /// location. See [`crate::bulk_submit_oauth::ProviderClients`].
+    pub provider_clients: Vec<String>,
+    /// The submitter Identifiers each authenticated client (token `sub`) may
+    /// use, as `client=system|value` entries (`HFS_BULK_SUBMIT_SUBMITTERS`,
+    /// comma-separated). Set, a kick-off or status kick-off naming a
+    /// submitter its client is not mapped to is refused with `403`; empty
+    /// binds no submitter to a client (#2701). See
+    /// [`crate::bulk_submit_submitters::SubmitterClients`].
+    pub submitters: Vec<String>,
+    /// Lets the outbound client identity (`client_id` and `private_key`) be
+    /// used while authentication is disabled, where the tenant of a request
+    /// is whatever the caller sends and `provider_tenants` confines nothing.
+    /// Off by default, and the server then refuses to start in that
+    /// configuration; for local development and CI. Set with
+    /// `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH`.
+    pub allow_outbound_oauth_without_auth: bool,
     /// `Retry-After` (seconds) advertised on an in-progress status poll once
     /// ingestion is under way.
     pub retry_after_secs: u64,
@@ -1014,11 +1358,23 @@ pub struct BulkSubmitConfig {
     /// Larger result sets are split across pages chained by the manifest's
     /// `link[]` `next` relation. `0` disables pagination (single manifest).
     pub manifest_page_size: u32,
-    /// Status polls allowed per client, per submission, per rate window.
-    /// `0` disables poll rate limiting.
+    /// Status polls allowed per client, per submission, per rate window, and
+    /// poll, cancel and file requests answering `404` for their token allowed
+    /// per client per rate window. `0` disables poll rate limiting.
     pub poll_rate_limit: u32,
     /// Sliding window for [`Self::poll_rate_limit`], in seconds.
     pub poll_rate_window_secs: u64,
+    /// Per-entry receipt persistence mode (`HFS_BULK_SUBMIT_RECEIPT_MODE`):
+    /// `"all"` (default) or `"errors_only"`.
+    pub receipt_mode: String,
+    /// Whether PostgreSQL bulk submit records per-entry rollback entries in
+    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`). Defaults
+    /// to `true`.
+    pub record_changes: bool,
+    /// Whether PostgreSQL resource purges skip already-blank change rows.
+    pub skip_null_purge_updates: bool,
+    /// Whether PostgreSQL expires submissions in separately committed chunks.
+    pub chunked_purge: bool,
 }
 
 /// Prints the keys as `[redacted]` (#2149). Destructures every field, so a
@@ -1041,21 +1397,33 @@ impl fmt::Debug for BulkSubmitConfig {
             reindex_ids_max,
             disable_local_worker,
             max_concurrent_per_tenant,
+            max_concurrent_anonymous,
+            max_queued_manifests_per_submission,
             batch_size,
             batch_writers,
             max_line_bytes,
             fetch_read_timeout_secs,
             manifest_fetch_timeout_secs,
+            sizing_timeout_secs,
             max_attempts,
             encrypted_file_fetch_timeout_secs,
+            failed_fetch_budget_secs,
+            max_manifest_files,
+            max_manifest_secs,
             max_manifest_bytes,
             max_encrypted_file_bytes,
+            min_stream_bytes_per_sec,
+            min_stream_window_secs,
+            encrypted_memory_budget_bytes,
+            encrypted_memory_wait_timeout_secs,
             skip_unchanged,
             index_queue,
             index_concurrency,
             index_coalesce,
             index_max_wait_secs,
             index_page_bytes,
+            index_queue_bytes,
+            index_in_flight_bytes,
             lease_duration_secs,
             heartbeat_interval_secs,
             cleanup_interval_secs,
@@ -1064,15 +1432,23 @@ impl fmt::Debug for BulkSubmitConfig {
             private_key,
             signing_alg,
             decryption_key,
+            secrets_key,
             outbound_scope,
             trusted_providers,
             allow_private_networks,
             provider_tenants,
+            provider_clients,
+            submitters,
+            allow_outbound_oauth_without_auth,
             retry_after_secs,
             pre_ingest_retry_after_secs,
             manifest_page_size,
             poll_rate_limit,
             poll_rate_window_secs,
+            receipt_mode,
+            record_changes,
+            skip_null_purge_updates,
+            chunked_purge,
         } = self;
         f.debug_struct("BulkSubmitConfig")
             .field("enabled", enabled)
@@ -1090,24 +1466,45 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("reindex_ids_max", reindex_ids_max)
             .field("disable_local_worker", disable_local_worker)
             .field("max_concurrent_per_tenant", max_concurrent_per_tenant)
+            .field("max_concurrent_anonymous", max_concurrent_anonymous)
+            .field(
+                "max_queued_manifests_per_submission",
+                max_queued_manifests_per_submission,
+            )
             .field("batch_size", batch_size)
             .field("batch_writers", batch_writers)
             .field("max_line_bytes", max_line_bytes)
             .field("fetch_read_timeout_secs", fetch_read_timeout_secs)
             .field("manifest_fetch_timeout_secs", manifest_fetch_timeout_secs)
+            .field("sizing_timeout_secs", sizing_timeout_secs)
             .field("max_attempts", max_attempts)
             .field(
                 "encrypted_file_fetch_timeout_secs",
                 encrypted_file_fetch_timeout_secs,
             )
+            .field("failed_fetch_budget_secs", failed_fetch_budget_secs)
+            .field("max_manifest_files", max_manifest_files)
+            .field("max_manifest_secs", max_manifest_secs)
             .field("max_manifest_bytes", max_manifest_bytes)
             .field("max_encrypted_file_bytes", max_encrypted_file_bytes)
+            .field("min_stream_bytes_per_sec", min_stream_bytes_per_sec)
+            .field("min_stream_window_secs", min_stream_window_secs)
+            .field(
+                "encrypted_memory_budget_bytes",
+                encrypted_memory_budget_bytes,
+            )
+            .field(
+                "encrypted_memory_wait_timeout_secs",
+                encrypted_memory_wait_timeout_secs,
+            )
             .field("skip_unchanged", skip_unchanged)
             .field("index_queue", index_queue)
             .field("index_concurrency", index_concurrency)
             .field("index_coalesce", index_coalesce)
             .field("index_max_wait_secs", index_max_wait_secs)
             .field("index_page_bytes", index_page_bytes)
+            .field("index_queue_bytes", index_queue_bytes)
+            .field("index_in_flight_bytes", index_in_flight_bytes)
             .field("lease_duration_secs", lease_duration_secs)
             .field("heartbeat_interval_secs", heartbeat_interval_secs)
             .field("cleanup_interval_secs", cleanup_interval_secs)
@@ -1119,15 +1516,26 @@ impl fmt::Debug for BulkSubmitConfig {
                 "decryption_key",
                 &decryption_key.as_ref().map(|_| "[redacted]"),
             )
+            .field("secrets_key", &secrets_key.as_ref().map(|_| "[redacted]"))
             .field("outbound_scope", outbound_scope)
             .field("trusted_providers", trusted_providers)
             .field("allow_private_networks", allow_private_networks)
             .field("provider_tenants", provider_tenants)
+            .field("provider_clients", provider_clients)
+            .field("submitters", submitters)
+            .field(
+                "allow_outbound_oauth_without_auth",
+                allow_outbound_oauth_without_auth,
+            )
             .field("retry_after_secs", retry_after_secs)
             .field("pre_ingest_retry_after_secs", pre_ingest_retry_after_secs)
             .field("manifest_page_size", manifest_page_size)
             .field("poll_rate_limit", poll_rate_limit)
             .field("poll_rate_window_secs", poll_rate_window_secs)
+            .field("receipt_mode", receipt_mode)
+            .field("record_changes", record_changes)
+            .field("skip_null_purge_updates", skip_null_purge_updates)
+            .field("chunked_purge", chunked_purge)
             .finish()
     }
 }
@@ -1150,22 +1558,37 @@ impl Default for BulkSubmitConfig {
             reindex_since_margin_secs: 15 * 60,
             reindex_ids_max: 50_000,
             max_concurrent_per_tenant: 4,
+            max_concurrent_anonymous: 16,
+            max_queued_manifests_per_submission: 16,
             batch_size: 1000,
             batch_writers: 4,
             max_line_bytes: helios_persistence::core::bulk_submit::DEFAULT_MAX_LINE_BYTES,
             fetch_read_timeout_secs: 60,
             manifest_fetch_timeout_secs: 600,
+            sizing_timeout_secs: 60,
             max_attempts:
                 helios_persistence::core::bulk_submit_worker::DEFAULT_MAX_MANIFEST_ATTEMPTS,
             encrypted_file_fetch_timeout_secs: 600,
+            failed_fetch_budget_secs:
+                helios_persistence::core::bulk_submit_worker::DEFAULT_FAILED_FETCH_BUDGET.as_secs(),
+            max_manifest_files:
+                helios_persistence::core::bulk_submit_worker::DEFAULT_MAX_MANIFEST_FILES,
+            max_manifest_secs: None,
             max_manifest_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_MANIFEST_BYTES,
             max_encrypted_file_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
+            min_stream_bytes_per_sec: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_BYTES_PER_SEC,
+            min_stream_window_secs: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_WINDOW.as_secs(),
+            encrypted_memory_budget_bytes: 0,
+            encrypted_memory_wait_timeout_secs:
+                crate::bulk_submit_fetcher::DEFAULT_ENCRYPTED_MEMORY_WAIT_TIMEOUT.as_secs(),
             skip_unchanged: false,
             index_queue: 16,
             index_concurrency: 4,
             index_coalesce: 4,
             index_max_wait_secs: 30,
             index_page_bytes: 32 * 1024 * 1024,
+            index_queue_bytes: 64 * 1024 * 1024,
+            index_in_flight_bytes: 32 * 1024 * 1024,
             lease_duration_secs: 60,
             heartbeat_interval_secs: 20,
             cleanup_interval_secs: 300,
@@ -1174,10 +1597,14 @@ impl Default for BulkSubmitConfig {
             private_key: None,
             signing_alg: "ES384".to_string(),
             decryption_key: None,
+            secrets_key: None,
             outbound_scope: "system/*.rs".to_string(),
             trusted_providers: Vec::new(),
             allow_private_networks: false,
             provider_tenants: Vec::new(),
+            provider_clients: Vec::new(),
+            submitters: Vec::new(),
+            allow_outbound_oauth_without_auth: false,
             retry_after_secs: 120,
             pre_ingest_retry_after_secs: 10,
             manifest_page_size: 1000,
@@ -1186,7 +1613,20 @@ impl Default for BulkSubmitConfig {
             // and only bites on a hammering loop.
             poll_rate_limit: 10,
             poll_rate_window_secs: 60,
+            receipt_mode: "all".to_string(),
+            record_changes: true,
+            skip_null_purge_updates: false,
+            chunked_purge: false,
         }
+    }
+}
+
+impl BulkSubmitConfig {
+    /// Parses [`Self::receipt_mode`] into [`helios_persistence::core::BulkSubmitReceiptMode`],
+    /// defaulting to `All` when invalid (callers invoke [`Self::validate`] at startup).
+    pub fn parsed_receipt_mode(&self) -> helios_persistence::core::BulkSubmitReceiptMode {
+        helios_persistence::core::BulkSubmitReceiptMode::from_env_value(&self.receipt_mode)
+            .unwrap_or_default()
     }
 }
 
@@ -1214,6 +1654,43 @@ impl BulkSubmitConfig {
     /// provider files with: both `client_id` and `private_key` are set.
     pub fn outbound_oauth_configured(&self) -> bool {
         self.client_id.is_some() && self.private_key.is_some()
+    }
+
+    /// The encrypted-file memory budget in force: the configured one, or
+    /// four times `max_encrypted_file_bytes` when it is `0`.
+    pub fn effective_encrypted_memory_budget_bytes(&self) -> u64 {
+        match self.encrypted_memory_budget_bytes {
+            0 => crate::bulk_submit_fetcher::default_encrypted_memory_budget(
+                self.max_encrypted_file_bytes,
+            ),
+            set => set,
+        }
+    }
+
+    /// Whether the outbound client identity may be used given whether
+    /// authentication is enabled.
+    ///
+    /// With authentication disabled the tenant of a request is whatever the
+    /// caller sends, so any caller could have HFS fetch from a mapped
+    /// tenant's Data Providers with its identity. That configuration is an
+    /// error naming the opt-in unless `allow_outbound_oauth_without_auth` is
+    /// set. Without an outbound identity there is nothing to refuse.
+    pub fn check_outbound_oauth_auth(&self, auth_enabled: bool) -> Result<(), String> {
+        if !self.outbound_oauth_configured()
+            || auth_enabled
+            || self.allow_outbound_oauth_without_auth
+        {
+            return Ok(());
+        }
+        Err(
+            "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set while \
+             authentication is disabled (HFS_AUTH_ENABLED): any caller could name a tenant \
+             mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's \
+             Data Providers with its client identity. Enable authentication, unset the \
+             outbound identity, or set HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH=true \
+             (local development and CI only)"
+                .to_string(),
+        )
     }
 
     /// The `Retry-After` to advertise while a submission is pre-ingest.
@@ -1312,6 +1789,14 @@ impl BulkSubmitConfig {
                 "HFS_BULK_SUBMIT_MAX_CONCURRENT_PER_TENANT",
                 d.max_concurrent_per_tenant,
             ),
+            max_concurrent_anonymous: env.u32(
+                "HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS",
+                d.max_concurrent_anonymous,
+            ),
+            max_queued_manifests_per_submission: env.u32(
+                "HFS_BULK_SUBMIT_MAX_QUEUED_MANIFESTS_PER_SUBMISSION",
+                d.max_queued_manifests_per_submission,
+            ),
             batch_size: env.u32("HFS_BULK_SUBMIT_BATCH_SIZE", d.batch_size),
             batch_writers: env.u32("HFS_BULK_SUBMIT_BATCH_WRITERS", d.batch_writers),
             max_line_bytes: env.u64("HFS_BULK_SUBMIT_MAX_LINE_BYTES", d.max_line_bytes),
@@ -1323,15 +1808,43 @@ impl BulkSubmitConfig {
                 "HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT",
                 d.manifest_fetch_timeout_secs,
             ),
+            sizing_timeout_secs: env.u64("HFS_BULK_SUBMIT_SIZING_TIMEOUT", d.sizing_timeout_secs),
             max_attempts: env.u32("HFS_BULK_SUBMIT_MAX_ATTEMPTS", d.max_attempts),
             encrypted_file_fetch_timeout_secs: env.u64(
                 "HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT",
                 d.encrypted_file_fetch_timeout_secs,
             ),
+            failed_fetch_budget_secs: env.u64(
+                "HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET",
+                d.failed_fetch_budget_secs,
+            ),
+            max_manifest_files: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES", d.max_manifest_files),
+            max_manifest_secs: env.parsed(
+                "HFS_BULK_SUBMIT_MAX_MANIFEST_SECS",
+                d.max_manifest_secs,
+                "a non-negative integer",
+                |raw| raw.parse().ok().map(Some),
+            ),
             max_manifest_bytes: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES", d.max_manifest_bytes),
             max_encrypted_file_bytes: env.u64(
                 "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
                 d.max_encrypted_file_bytes,
+            ),
+            min_stream_bytes_per_sec: env.u64(
+                "HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC",
+                d.min_stream_bytes_per_sec,
+            ),
+            min_stream_window_secs: env.u64(
+                "HFS_BULK_SUBMIT_MIN_STREAM_WINDOW",
+                d.min_stream_window_secs,
+            ),
+            encrypted_memory_budget_bytes: env.u64(
+                "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES",
+                d.encrypted_memory_budget_bytes,
+            ),
+            encrypted_memory_wait_timeout_secs: env.u64(
+                "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT",
+                d.encrypted_memory_wait_timeout_secs,
             ),
             skip_unchanged: env.flag("HFS_BULK_SUBMIT_SKIP_UNCHANGED", d.skip_unchanged),
             index_queue: env.u32("HFS_BULK_SUBMIT_INDEX_QUEUE", d.index_queue),
@@ -1339,6 +1852,11 @@ impl BulkSubmitConfig {
             index_coalesce: env.u32("HFS_BULK_SUBMIT_INDEX_COALESCE", d.index_coalesce),
             index_max_wait_secs: env.u64("HFS_BULK_SUBMIT_INDEX_MAX_WAIT", d.index_max_wait_secs),
             index_page_bytes: env.u64("HFS_BULK_SUBMIT_INDEX_PAGE_BYTES", d.index_page_bytes),
+            index_queue_bytes: env.u64("HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES", d.index_queue_bytes),
+            index_in_flight_bytes: env.u64(
+                "HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES",
+                d.index_in_flight_bytes,
+            ),
             lease_duration_secs: env.u64("HFS_BULK_SUBMIT_LEASE_DURATION", d.lease_duration_secs),
             heartbeat_interval_secs: env.u64(
                 "HFS_BULK_SUBMIT_HEARTBEAT_INTERVAL",
@@ -1357,6 +1875,9 @@ impl BulkSubmitConfig {
                 .unwrap_or(d.signing_alg),
             decryption_key: env
                 .string("HFS_BULK_SUBMIT_DECRYPTION_KEY")
+                .filter(|s| !s.trim().is_empty()),
+            secrets_key: env
+                .string("HFS_BULK_SUBMIT_SECRETS_KEY")
                 .filter(|s| !s.trim().is_empty()),
             outbound_scope: env
                 .string("HFS_BULK_SUBMIT_OUTBOUND_SCOPE")
@@ -1385,6 +1906,30 @@ impl BulkSubmitConfig {
                         .collect()
                 })
                 .unwrap_or(d.provider_tenants),
+            provider_clients: env
+                .string("HFS_BULK_SUBMIT_PROVIDER_CLIENTS")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or(d.provider_clients),
+            submitters: env
+                .string("HFS_BULK_SUBMIT_SUBMITTERS")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or(d.submitters),
+            allow_outbound_oauth_without_auth: env.flag(
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH",
+                d.allow_outbound_oauth_without_auth,
+            ),
             retry_after_secs: env.u64("HFS_BULK_SUBMIT_RETRY_AFTER", d.retry_after_secs),
             pre_ingest_retry_after_secs: env.u64(
                 "HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER",
@@ -1394,6 +1939,15 @@ impl BulkSubmitConfig {
             poll_rate_limit: env.u32("HFS_BULK_SUBMIT_POLL_RATE_LIMIT", d.poll_rate_limit),
             poll_rate_window_secs: env
                 .u64("HFS_BULK_SUBMIT_POLL_RATE_WINDOW", d.poll_rate_window_secs),
+            receipt_mode: env
+                .string("HFS_BULK_SUBMIT_RECEIPT_MODE")
+                .unwrap_or(d.receipt_mode),
+            record_changes: env.flag("HFS_BULK_SUBMIT_RECORD_CHANGES", d.record_changes),
+            skip_null_purge_updates: env.flag(
+                "HFS_BULK_SUBMIT_SKIP_NULL_PURGE_UPDATES",
+                d.skip_null_purge_updates,
+            ),
+            chunked_purge: env.flag("HFS_BULK_SUBMIT_CHUNKED_PURGE", d.chunked_purge),
         }
     }
 
@@ -1414,6 +1968,14 @@ impl BulkSubmitConfig {
             errors.push(format!(
                 "HFS_BULK_SUBMIT_OUTPUT_BACKEND '{}' invalid (expected local-fs|s3)",
                 self.output_backend
+            ));
+        }
+        if helios_persistence::core::BulkSubmitReceiptMode::from_env_value(&self.receipt_mode)
+            .is_none()
+        {
+            errors.push(format!(
+                "HFS_BULK_SUBMIT_RECEIPT_MODE '{}' invalid (expected all|errors_only)",
+                self.receipt_mode
             ));
         }
         if self.output_backend == "s3" && self.s3_bucket.is_none() {
@@ -1446,6 +2008,14 @@ impl BulkSubmitConfig {
         if self.max_concurrent_per_tenant == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_CONCURRENT_PER_TENANT must be >= 1".to_string());
         }
+        if self.max_concurrent_anonymous == 0 {
+            errors.push("HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS must be >= 1".to_string());
+        }
+        if self.max_queued_manifests_per_submission == 0 {
+            errors.push(
+                "HFS_BULK_SUBMIT_MAX_QUEUED_MANIFESTS_PER_SUBMISSION must be >= 1".to_string(),
+            );
+        }
         if self.batch_size == 0 {
             errors.push("HFS_BULK_SUBMIT_BATCH_SIZE must be >= 1".to_string());
         }
@@ -1461,17 +2031,54 @@ impl BulkSubmitConfig {
         if self.manifest_fetch_timeout_secs == 0 {
             errors.push("HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT must be > 0".to_string());
         }
+        if self.sizing_timeout_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_SIZING_TIMEOUT must be > 0".to_string());
+        }
         if self.max_attempts == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_ATTEMPTS must be >= 1".to_string());
         }
         if self.encrypted_file_fetch_timeout_secs == 0 {
             errors.push("HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT must be > 0".to_string());
         }
+        if self.failed_fetch_budget_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET must be > 0".to_string());
+        }
+        if self.max_manifest_files == 0 {
+            errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES must be >= 1".to_string());
+        }
+        if self.max_manifest_secs == Some(0) {
+            errors.push(
+                "HFS_BULK_SUBMIT_MAX_MANIFEST_SECS must be > 0; leave it unset for no ceiling"
+                    .to_string(),
+            );
+        }
         if self.max_manifest_bytes == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES must be > 0".to_string());
         }
         if self.max_encrypted_file_bytes == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES must be > 0".to_string());
+        }
+        if self.min_stream_window_secs == 0 {
+            errors.push(
+                "HFS_BULK_SUBMIT_MIN_STREAM_WINDOW must be > 0 \
+                 (set HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC=0 to turn the floor off)"
+                    .to_string(),
+            );
+        }
+        let smallest_budget = crate::bulk_submit_fetcher::default_encrypted_memory_budget(
+            self.max_encrypted_file_bytes,
+        );
+        if self.encrypted_memory_budget_bytes != 0
+            && self.encrypted_memory_budget_bytes < smallest_budget
+        {
+            errors.push(format!(
+                "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES must be 0 or at least {smallest_budget}, \
+                 four times HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES: lower that ceiling to \
+                 lower the budget"
+            ));
+        }
+        if self.encrypted_memory_wait_timeout_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT must be > 0".to_string());
         }
         if self.index_queue == 0 {
             errors.push("HFS_BULK_SUBMIT_INDEX_QUEUE must be >= 1".to_string());
@@ -1509,11 +2116,24 @@ impl BulkSubmitConfig {
                 errors.push(format!("HFS_BULK_SUBMIT_DECRYPTION_KEY is invalid: {e}"));
             }
         }
+        if let Some(material) = &self.secrets_key {
+            if let Err(e) =
+                helios_persistence::core::bulk_submit_secrets::SecretsKey::from_material(material)
+            {
+                errors.push(format!("HFS_BULK_SUBMIT_SECRETS_KEY {e}"));
+            }
+        }
         if let Err(e) = crate::bulk_submit_oauth::TrustedProviders::parse(&self.trusted_providers) {
             errors.push(format!("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS is invalid: {e}"));
         }
         if let Err(e) = crate::bulk_submit_oauth::ProviderTenants::parse(&self.provider_tenants) {
             errors.push(format!("HFS_BULK_SUBMIT_PROVIDER_TENANTS is invalid: {e}"));
+        }
+        if let Err(e) = crate::bulk_submit_oauth::ProviderClients::parse(&self.provider_clients) {
+            errors.push(format!("HFS_BULK_SUBMIT_PROVIDER_CLIENTS is invalid: {e}"));
+        }
+        if let Err(e) = crate::bulk_submit_submitters::SubmitterClients::parse(&self.submitters) {
+            errors.push(format!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"));
         }
         if errors.is_empty() {
             Ok(())
@@ -1522,6 +2142,12 @@ impl BulkSubmitConfig {
         }
     }
 }
+
+/// Upper bound, in seconds, for `HFS_SOF_PEEK_MAX_WAIT_SECS` (one hour).
+///
+/// A peek deadline is `Instant::now() + wait`. The bound keeps that sum far
+/// from overflow on every platform, and no preview is meant to wait longer.
+pub const SOF_PEEK_MAX_WAIT_SECS_LIMIT: u64 = 3600;
 
 /// Server configuration for the FHIR REST API.
 ///
@@ -1547,6 +2173,19 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SERVER_HOST", default_value = "127.0.0.1")]
     pub host: String,
 
+    /// Host names requests may be addressed to (comma-separated, or * for
+    /// any).
+    ///
+    /// A request whose `Host` header names another host is refused with 421,
+    /// which is what stops a web page from reaching a loopback-only server
+    /// through DNS rebinding. Ports are not compared. Left empty, the check
+    /// applies only when `host` is a loopback address, and then allows the
+    /// loopback names and the host of `base_url`; any other bind is not
+    /// checked. The loopback names and the host of `base_url` stay allowed
+    /// when names are listed.
+    #[arg(long, env = "HFS_ALLOWED_HOSTS", default_value = "")]
+    pub allowed_hosts: String,
+
     /// Log level (error, warn, info, debug, trace).
     #[arg(long, env = "HFS_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
@@ -1571,6 +2210,15 @@ pub struct ServerConfig {
     pub max_body_size: usize,
 
     /// Request timeout in seconds.
+    ///
+    /// It bounds the time to the response head. A `$sql-run` (ViewDefinition
+    /// subject) that streams its result is ended, as an aborted body, when
+    /// the body is not complete this long after the request started, so the
+    /// limit covers the whole streamed run. It is also ended when the client
+    /// takes nothing of the body for this long. A client that reads steadily but
+    /// slowly is ended as well: the limit is on how long the server waits to
+    /// hand over the next part of the body (on loopback at the default, a
+    /// reader at 30 kB/s was ended and one at 60 kB/s was not).
     #[arg(long, env = "HFS_REQUEST_TIMEOUT", default_value = "30")]
     pub request_timeout: u64,
 
@@ -1628,6 +2276,18 @@ pub struct ServerConfig {
     )]
     pub base_url: String,
 
+    /// Build the links in a response from the address the request came in on,
+    /// keeping the path of `HFS_BASE_URL`. Off: every link uses `HFS_BASE_URL`.
+    ///
+    /// The address is the `Host` header. `X-Forwarded-Proto`, `-Host` and
+    /// `-Port` replace it only when the connection comes from a proxy listed
+    /// in `HFS_TRUSTED_PROXIES`. The resulting host must be a loopback name,
+    /// the host of `HFS_BASE_URL` or a name in `HFS_ALLOWED_HOSTS` (`*` for
+    /// any), on every bind address; a request that names any other host gets
+    /// `HFS_BASE_URL` links.
+    #[arg(long, env = "HFS_PUBLIC_URL_FROM_REQUEST", default_value = "false")]
+    pub public_url_from_request: bool,
+
     /// Database connection string.
     #[arg(long, env = "HFS_DATABASE_URL", hide_env_values = true)]
     pub database_url: Option<String>,
@@ -1651,6 +2311,17 @@ pub struct ServerConfig {
     /// got unconditional deletes). `PATCH` does not yet consult it.
     #[arg(long, env = "HFS_REQUIRE_IF_MATCH", default_value = "false")]
     pub require_if_match: bool,
+
+    /// For which resource types a `PUT` may create a resource (update as
+    /// create): `true` (every type, the default), `false` (none),
+    /// `only:Type,Type` or `except:Type,Type`.
+    ///
+    /// Where it is not allowed, a `PUT` that finds no current resource to
+    /// update answers `405 Method Not Allowed` and `/metadata` reports
+    /// `updateCreate: false` for the type, so only the server assigns ids.
+    /// See [`UpdateCreatePolicy`].
+    #[arg(long, env = "HFS_UPDATE_CREATE", default_value = "true")]
+    pub update_create: UpdateCreatePolicy,
 
     /// Default FHIR version for operations that need it before request parsing
     /// (e.g., tenant resolution, resource type detection).
@@ -1999,6 +2670,17 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_NL_SEARCH_DAILY_LIMIT", default_value = "200")]
     pub nl_search_daily_limit: u32,
 
+    /// LLM calls natural-language search may make per UTC day for the whole
+    /// server, whatever key each request is counted under. Every call to the
+    /// provider counts, including the one retry after an unusable translation.
+    /// `0` disables the ceiling.
+    #[arg(
+        long,
+        env = "HFS_NL_SEARCH_GLOBAL_DAILY_LIMIT",
+        default_value = "10000"
+    )]
+    pub nl_search_global_daily_limit: u32,
+
     /// Maximum accepted natural-language input length, in characters.
     #[arg(long, env = "HFS_NL_SEARCH_MAX_CHARS", default_value = "500")]
     pub nl_search_max_chars: usize,
@@ -2015,12 +2697,55 @@ pub struct ServerConfig {
         value_parser = clap::value_parser!(u8).range(0..=128)
     )]
     pub rate_limit_ipv6_prefix: u8,
+
+    /// Shorter prefix length, 0 to 128, by which the same limits bill an
+    /// unauthenticated IPv6 client a second time, together with every other
+    /// client in that network, at `rate_limit_ipv6_wide_factor` times the
+    /// limit. A client that holds a /56 or a /48 is then slowed down when it
+    /// moves between the /64s in it, without one busy /64 locking out the
+    /// rest. Not applied unless it is shorter than `rate_limit_ipv6_prefix`.
+    #[arg(
+        long,
+        env = "HFS_RATE_LIMIT_IPV6_WIDE_PREFIX",
+        default_value = "48",
+        value_parser = clap::value_parser!(u8).range(0..=128)
+    )]
+    pub rate_limit_ipv6_wide_prefix: u8,
+
+    /// Multiple of the per-client limits, per window and per day, that all
+    /// clients in one `rate_limit_ipv6_wide_prefix` network have together.
+    /// `0` disables the wider limit.
+    #[arg(long, env = "HFS_RATE_LIMIT_IPV6_WIDE_FACTOR", default_value = "16")]
+    pub rate_limit_ipv6_wide_factor: u32,
+
+    /// Reverse proxies in front of the server, as comma-separated CIDR
+    /// blocks or single addresses (`10.0.0.0/8,192.0.2.7,fd00::/8`). Only a
+    /// connection from one of them has its `X-Forwarded-For` read, and the
+    /// per-address rate limits then count the right-most address in it that
+    /// is not itself a trusted proxy. Empty, the default, never reads the
+    /// header: behind a proxy every anonymous client then shares the
+    /// proxy's bucket. The bound on failed-authentication log lines and
+    /// AuditEvents counts, and names, the same address. Used for these
+    /// only, never for authorization.
+    #[arg(long, env = "HFS_TRUSTED_PROXIES", default_value = "")]
+    pub trusted_proxies: TrustedProxies,
     /// Seed the spec conformance resources (SearchParameters and
     /// CompartmentDefinitions) into primary storage for every provisioned tenant
     /// — at startup and on tenant provisioning. Disable to leave storage
     /// untouched (e.g. in tests that assert exact resource counts).
     #[arg(long, env = "HFS_SEED_CONFORMANCE", default_value = "true")]
     pub seed_conformance: bool,
+
+    /// Most large Bundle requests (bodies of 8 MiB or more) parsed and
+    /// executed at once; further ones wait. 0 disables the gate. Unset, the
+    /// gate defaults to 2 on SQLite-primary backends (where it stops
+    /// write-lock timeouts under concurrent large imports) and stays off on
+    /// every other backend, which handles that concurrency well and would
+    /// only lose throughput to it. The gate is taken after the request body
+    /// has been buffered, so it bounds parse-and-execute memory, not body
+    /// buffering, and time spent waiting counts toward HFS_REQUEST_TIMEOUT.
+    #[arg(long, env = "HFS_LARGE_BUNDLE_CONCURRENCY")]
+    pub large_bundle_concurrency: Option<usize>,
 
     /// Export sink type: "fs" (default, local filesystem) or "s3" (AWS S3).
     #[arg(long, env = "HFS_EXPORT_SINK", default_value = "fs")]
@@ -2068,6 +2793,27 @@ pub struct ServerConfig {
     /// `429` with `Retry-After`.
     #[arg(long, env = "HFS_EXPORT_MAX_JOBS_PER_TENANT", default_value = "8")]
     pub export_max_jobs_per_tenant: usize,
+
+    /// Most export jobs that requests without an authenticated principal may
+    /// have queued or running at once, counted across all tenants. Without
+    /// authentication the tenant is whatever the caller names, so the
+    /// per-tenant limit alone does not bound such a caller. Beyond it,
+    /// `$sql-export` answers `429` with `Retry-After`.
+    #[arg(long, env = "HFS_EXPORT_MAX_JOBS_ANONYMOUS", default_value = "32")]
+    pub export_max_jobs_anonymous: usize,
+
+    /// Most export jobs one tenant runs at once; its further jobs stay queued
+    /// without taking an `HFS_EXPORT_MAX_CONCURRENCY` slot. Unset, it is one
+    /// less than `HFS_EXPORT_MAX_CONCURRENCY` (at least 1), so one tenant
+    /// cannot hold every slot.
+    #[arg(long, env = "HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")]
+    pub export_max_running_jobs_per_tenant: Option<usize>,
+
+    /// Time limit, seconds, of the ViewDefinition subjects of one export job,
+    /// counted from when the job starts running. A job past it fails with a
+    /// `504` `timeout`. `0` disables the limit.
+    #[arg(long, env = "HFS_EXPORT_VIEW_TIMEOUT_SECS", default_value = "3600")]
+    pub export_view_timeout_secs: u64,
 
     /// Target rows per output shard for `$sql-export`.
     /// Large result sets are split into multiple files of this size.
@@ -2127,10 +2873,71 @@ pub struct ServerConfig {
     pub sof_sqlquery_max_vds: usize,
 
     /// Hard timeout (seconds) for a SQL Query in `$sql-run` and `$sql-export`
-    /// alike: the one statement it is on SQLite and PostgreSQL, or each
-    /// statement it runs (its own SQL and each SQL View's) on MongoDB and S3.
+    /// alike: the one statement it is on SQLite and PostgreSQL (with
+    /// `HFS_SOF_PG_DECORRELATE=true`, a fallback retry on an eligible, settled
+    /// SQL or data error shares the remaining budget; timeouts, cancellations,
+    /// and read-only violations are never retried, and an exhausted deadline
+    /// prevents the retry from running), or each statement it runs (its own
+    /// SQL and each SQL View's) on MongoDB and S3.
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
+
+    /// SQLite and PostgreSQL only, off by default: extend selective
+    /// `search_index` clinical code prefiltering (`code` / `vaccineCode`) to
+    /// multi-table joins, CTEs, subqueries, `IN (...)` lists, and ViewDefinition
+    /// `where` `or` disjunctions, raising the candidate cap from 2,000 to
+    /// 20,000. Unset or `false`, only the default single-table / view-`where`
+    /// equality path (cap 2,000) runs.
+    ///
+    /// Known limits when enabled: row order without `ORDER BY` may differ;
+    /// relies on `search_index` completeness (a store written without
+    /// SearchParameter definitions or upgraded with pre-existing non-string
+    /// codes must be reindexed first); a row the prefilter excludes is never
+    /// evaluated, so an expression error that only that row would raise (such
+    /// as division by zero) does not occur (on the default path, whether it
+    /// occurs already depends on the plan).
+    #[arg(long, env = "HFS_SOF_MULTITABLE_PREFILTER", default_value = "false")]
+    pub sof_multitable_prefilter: bool,
+
+    /// PostgreSQL only, off by default: decorrelate eligible correlated
+    /// `EXISTS` and scalar aggregate subqueries in full-mode (non-peek,
+    /// non-export, non-sliced) SQL Query `SELECT` projections into
+    /// hash-joinable CTEs. Set to `true` to enable it; unset or `false`, every
+    /// SQL Query runs as written. A rewrite can raise a data error the
+    /// original would not; on an eligible, settled SQL or data error HFS rolls
+    /// back a savepoint and re-runs the original statement once within the
+    /// same read-only transaction and remaining timeout (timeouts,
+    /// cancellations, and read-only violations are never retried, and an
+    /// exhausted deadline prevents the retry from running), so results are
+    /// unchanged but that query costs a retry. Without an explicit `ORDER BY`,
+    /// decorrelated queries may return rows in a different order, so a
+    /// different subset may appear when truncated by
+    /// `HFS_SOF_SQLQUERY_MAX_ROWS`. Requires PostgreSQL's default
+    /// `NAMEDATALEN = 64` (`max_identifier_length = 63`); servers compiled
+    /// with a smaller `NAMEDATALEN` are unsupported.
+    #[arg(
+        long,
+        env = "HFS_SOF_PG_DECORRELATE",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub sof_pg_decorrelate: bool,
+
+    /// PostgreSQL only, off by default: fuse statically `0..1` scalar prefixes
+    /// of ViewDefinition `forEach` / `forEachOrNull` paths (such as
+    /// `code.coding` on `Condition`) into a single type-guarded
+    /// `LATERAL jsonb_array_elements(...)` unnest instead of one unnest per
+    /// segment. Set to `true` to enable; unset or `false`, every
+    /// ViewDefinition compiles to the default per-segment lateral unnests.
+    #[arg(
+        long,
+        env = "HFS_SOF_PG_SCALAR_FOREACH_FUSION",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub sof_pg_scalar_foreach_fusion: bool,
 
     /// Add an `X-HFS-Runner` response header naming the SQL-on-FHIR runner
     /// that served a `$sql-run` ViewDefinition request (e.g. `sqlite-indb`,
@@ -2141,13 +2948,51 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SOF_RUNNER_HEADER", default_value = "false")]
     pub sof_runner_header: bool,
 
+    /// Master switch for `$sql-run` `Prefer: peek` bounded preview mode.
+    /// When `false`, `Prefer: peek` is ignored everywhere (no `Preference-Applied`,
+    /// no `/metadata` extension, and `$sql-export` ignores it as well).
+    #[arg(long, env = "HFS_SOF_PEEK_ENABLED", default_value = "true")]
+    pub sof_peek_enabled: bool,
+
+    /// Default wall-clock budget (seconds) for `$sql-run` `Prefer: peek` when
+    /// the caller omits `wait=N`. Must be at least 1 and no larger than
+    /// `HFS_SOF_PEEK_MAX_WAIT_SECS`.
+    #[arg(long, env = "HFS_SOF_PEEK_DEFAULT_WAIT_SECS", default_value = "5")]
+    pub sof_peek_default_wait_secs: u64,
+
+    /// Maximum wall-clock budget (seconds) accepted for `$sql-run`
+    /// `Prefer: peek, wait=N`. Larger client `wait` values are clamped to
+    /// `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT - 1)`. Must be at
+    /// least 1 and at most 3600 ([`SOF_PEEK_MAX_WAIT_SECS_LIMIT`]).
+    #[arg(long, env = "HFS_SOF_PEEK_MAX_WAIT_SECS", default_value = "30")]
+    pub sof_peek_max_wait_secs: u64,
+
+    /// Maximum live resources read per relation during a `$sql-run` peek
+    /// before stopping with `stop=scan`.
+    #[arg(long, env = "HFS_SOF_PEEK_MAX_RESOURCES", default_value = "50000")]
+    pub sof_peek_max_resources: usize,
+
+    /// Maximum value accepted for the `patients=K` parameter of
+    /// `Prefer: peek; patients=K`.
+    #[arg(long, env = "HFS_SOF_PEEK_MAX_PATIENTS", default_value = "1000")]
+    pub sof_peek_max_patients: usize,
+
+    /// Internal test hook overriding the first page size of the adaptive
+    /// `$sql-run` peek loop (default `None` => 256).
+    #[arg(skip)]
+    #[doc(hidden)]
+    pub sof_peek_first_page_size: Option<usize>,
+
     /// URL of the Helios Terminology Server (HTS) for terminology operations.
     ///
     /// When set, HFS delegates the following operations to the HTS:
     /// - FHIR search `:in` modifier  → `POST /ValueSet/$expand`
-    /// - FHIR search `:not-in` modifier → `POST /ValueSet/$expand` (expansion-based)
+    /// - FHIR search token `:below` / `:above` on `system|code` → `POST /ValueSet/$expand`
+    ///   (`:not-in` is not implemented and is answered `501`)
     /// - FHIRPath `memberOf()` → `POST /ValueSet/$validate-code` (via env var passthrough)
     /// - FHIRPath `subsumes()` → `POST /CodeSystem/$subsumes` (via env var passthrough)
+    /// - The terminology operations clients send to HFS (`CodeSystem/$lookup`,
+    ///   `ValueSet/$expand`, `ConceptMap/$translate`, …) → the same operation
     ///
     /// Leave unset (default: none) to disable terminology integration.
     /// Example: `http://localhost:8090`
@@ -2169,6 +3014,10 @@ pub struct ServerConfig {
     /// Resource validation configuration (loaded from environment variables).
     #[arg(skip)]
     pub validation: ValidationConfig,
+
+    /// Referential integrity on write (loaded from `HFS_REFERENCE_POLICY`).
+    #[arg(skip)]
+    pub reference_policy: ReferencePolicyConfig,
 }
 
 /// Parses an `auto`-or-count setting (`HFS_REINDEX_STREAMS`,
@@ -2192,21 +3041,25 @@ impl fmt::Debug for ServerConfig {
         let Self {
             port,
             host,
+            allowed_hosts,
             log_level,
             max_body_size,
             request_timeout,
             batch_max_concurrency,
+            large_bundle_concurrency,
             enable_cors,
             cors_origins,
             cors_methods,
             cors_headers,
             default_tenant,
             base_url,
+            public_url_from_request,
             database_url,
             enable_request_id,
             return_gone,
             enable_versioning,
             require_if_match,
+            update_create,
             default_fhir_version,
             data_dir,
             search_param_cache_ttl,
@@ -2245,8 +3098,12 @@ impl fmt::Debug for ServerConfig {
             nl_search_rate_limit,
             nl_search_rate_window_secs,
             nl_search_daily_limit,
+            nl_search_global_daily_limit,
             nl_search_max_chars,
             rate_limit_ipv6_prefix,
+            rate_limit_ipv6_wide_prefix,
+            rate_limit_ipv6_wide_factor,
+            trusted_proxies,
             seed_conformance,
             export_sink,
             export_dir,
@@ -2257,6 +3114,9 @@ impl fmt::Debug for ServerConfig {
             export_presign_ttl_secs,
             export_max_concurrency,
             export_max_jobs_per_tenant,
+            export_max_jobs_anonymous,
+            export_max_running_jobs_per_tenant,
+            export_view_timeout_secs,
             export_shard_rows,
             export_controller,
             export_output_ttl_secs,
@@ -2265,26 +3125,39 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd,
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
+            sof_multitable_prefilter,
+            sof_pg_decorrelate,
+            sof_pg_scalar_foreach_fusion,
             sof_runner_header,
+            sof_peek_enabled,
+            sof_peek_default_wait_secs,
+            sof_peek_max_wait_secs,
+            sof_peek_max_resources,
+            sof_peek_max_patients,
+            sof_peek_first_page_size,
             terminology_server,
             multitenancy,
             bulk_export,
             bulk_submit,
             validation,
+            reference_policy,
         } = self;
         f.debug_struct("ServerConfig")
             .field("port", port)
             .field("host", host)
+            .field("allowed_hosts", allowed_hosts)
             .field("log_level", log_level)
             .field("max_body_size", max_body_size)
             .field("request_timeout", request_timeout)
             .field("batch_max_concurrency", batch_max_concurrency)
+            .field("large_bundle_concurrency", large_bundle_concurrency)
             .field("enable_cors", enable_cors)
             .field("cors_origins", cors_origins)
             .field("cors_methods", cors_methods)
             .field("cors_headers", cors_headers)
             .field("default_tenant", default_tenant)
             .field("base_url", base_url)
+            .field("public_url_from_request", public_url_from_request)
             .field(
                 "database_url",
                 &database_url
@@ -2295,6 +3168,7 @@ impl fmt::Debug for ServerConfig {
             .field("return_gone", return_gone)
             .field("enable_versioning", enable_versioning)
             .field("require_if_match", require_if_match)
+            .field("update_create", update_create)
             .field("default_fhir_version", default_fhir_version)
             .field("data_dir", data_dir)
             .field("search_param_cache_ttl", search_param_cache_ttl)
@@ -2366,8 +3240,12 @@ impl fmt::Debug for ServerConfig {
             .field("nl_search_rate_limit", nl_search_rate_limit)
             .field("nl_search_rate_window_secs", nl_search_rate_window_secs)
             .field("nl_search_daily_limit", nl_search_daily_limit)
+            .field("nl_search_global_daily_limit", nl_search_global_daily_limit)
             .field("nl_search_max_chars", nl_search_max_chars)
             .field("rate_limit_ipv6_prefix", rate_limit_ipv6_prefix)
+            .field("rate_limit_ipv6_wide_prefix", rate_limit_ipv6_wide_prefix)
+            .field("rate_limit_ipv6_wide_factor", rate_limit_ipv6_wide_factor)
+            .field("trusted_proxies", trusted_proxies)
             .field("seed_conformance", seed_conformance)
             .field("export_sink", export_sink)
             .field("export_dir", export_dir)
@@ -2381,6 +3259,12 @@ impl fmt::Debug for ServerConfig {
             .field("export_presign_ttl_secs", export_presign_ttl_secs)
             .field("export_max_concurrency", export_max_concurrency)
             .field("export_max_jobs_per_tenant", export_max_jobs_per_tenant)
+            .field("export_max_jobs_anonymous", export_max_jobs_anonymous)
+            .field(
+                "export_max_running_jobs_per_tenant",
+                export_max_running_jobs_per_tenant,
+            )
+            .field("export_view_timeout_secs", export_view_timeout_secs)
             .field("export_shard_rows", export_shard_rows)
             .field("export_controller", export_controller)
             .field("export_output_ttl_secs", export_output_ttl_secs)
@@ -2392,7 +3276,16 @@ impl fmt::Debug for ServerConfig {
             )
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
+            .field("sof_multitable_prefilter", sof_multitable_prefilter)
+            .field("sof_pg_decorrelate", sof_pg_decorrelate)
+            .field("sof_pg_scalar_foreach_fusion", sof_pg_scalar_foreach_fusion)
             .field("sof_runner_header", sof_runner_header)
+            .field("sof_peek_enabled", sof_peek_enabled)
+            .field("sof_peek_default_wait_secs", sof_peek_default_wait_secs)
+            .field("sof_peek_max_wait_secs", sof_peek_max_wait_secs)
+            .field("sof_peek_max_resources", sof_peek_max_resources)
+            .field("sof_peek_max_patients", sof_peek_max_patients)
+            .field("sof_peek_first_page_size", sof_peek_first_page_size)
             .field(
                 "terminology_server",
                 &terminology_server.as_deref().map(redact_url),
@@ -2401,6 +3294,7 @@ impl fmt::Debug for ServerConfig {
             .field("bulk_export", bulk_export)
             .field("bulk_submit", bulk_submit)
             .field("validation", validation)
+            .field("reference_policy", reference_policy)
             .finish()
     }
 }
@@ -2504,6 +3398,7 @@ impl ServerConfig {
         config.bulk_export = BulkExportConfig::read_env(&mut env);
         config.bulk_submit = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
         config.validation = ValidationConfig::read_env(&mut env);
+        config.reference_policy = ReferencePolicyConfig::read_env(&mut env);
         config.normalize_public_base_url().map_err(|message| {
             clap::Error::raw(clap::error::ErrorKind::ValueValidation, message)
         })?;
@@ -2524,6 +3419,27 @@ impl ServerConfig {
     pub fn storage_backend_mode(&self) -> Result<StorageBackendMode, String> {
         self.storage_backend.parse()
     }
+
+    /// The large-Bundle admission gate size actually in effect: the
+    /// operator's explicit `HFS_LARGE_BUNDLE_CONCURRENCY` if set, otherwise 2
+    /// on SQLite-primary backends and 0 (off) elsewhere (#2020).
+    ///
+    /// The backend is read from `storage_backend`, not from the storage value
+    /// handed to the app, and `storage_backend` defaults to `sqlite`. Code
+    /// that embeds this crate with another backend must set `storage_backend`
+    /// to match, or set `large_bundle_concurrency` explicitly; otherwise it
+    /// gets the SQLite default of 2.
+    pub fn effective_large_bundle_concurrency(&self) -> usize {
+        self.large_bundle_concurrency.unwrap_or_else(|| {
+            match self
+                .storage_backend_mode()
+                .map(StorageBackendMode::primary_backend_kind)
+            {
+                Ok(BackendKind::Sqlite) => 2,
+                _ => 0,
+            }
+        })
+    }
 }
 
 impl Default for ServerConfig {
@@ -2531,6 +3447,7 @@ impl Default for ServerConfig {
         Self {
             port: 8080,
             host: "127.0.0.1".to_string(),
+            allowed_hosts: String::new(),
             log_level: "info".to_string(),
             max_body_size: 128 * 1024 * 1024, // 128 MiB (#1662)
             request_timeout: 30,
@@ -2541,11 +3458,13 @@ impl Default for ServerConfig {
             cors_headers: "Content-Type,Authorization,Accept,If-Match,If-None-Match,If-None-Exist,If-Modified-Since,Prefer,X-Tenant-ID,Content-Encoding".to_string(),
             default_tenant: "default".to_string(),
             base_url: "http://localhost:8080".to_string(),
+            public_url_from_request: false,
             database_url: None,
             enable_request_id: true,
             return_gone: true,
             enable_versioning: true,
             require_if_match: false,
+            update_create: UpdateCreatePolicy::All,
             default_fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_param_cache_ttl: 3600,
@@ -2584,9 +3503,14 @@ impl Default for ServerConfig {
             nl_search_rate_limit: 10,
             nl_search_rate_window_secs: 60,
             nl_search_daily_limit: 200,
+            nl_search_global_daily_limit: 10_000,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
+            rate_limit_ipv6_wide_prefix: 48,
+            rate_limit_ipv6_wide_factor: 16,
+            trusted_proxies: TrustedProxies::default(),
             seed_conformance: true,
+            large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
             export_dir: "./exports".to_string(),
             export_s3_bucket: None,
@@ -2596,6 +3520,9 @@ impl Default for ServerConfig {
             export_presign_ttl_secs: 86_400,
             export_max_concurrency: 4,
             export_max_jobs_per_tenant: 8,
+            export_max_jobs_anonymous: 32,
+            export_max_running_jobs_per_tenant: None,
+            export_view_timeout_secs: 3600,
             export_shard_rows: 500_000,
             export_controller: "memory".to_string(),
             export_output_ttl_secs: 86_400,
@@ -2604,17 +3531,43 @@ impl Default for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_multitable_prefilter: false,
+            sof_pg_decorrelate: false,
+            sof_pg_scalar_foreach_fusion: false,
             sof_runner_header: false,
+            sof_peek_enabled: true,
+            sof_peek_default_wait_secs: 5,
+            sof_peek_max_wait_secs: 30,
+            sof_peek_max_resources: 50_000,
+            sof_peek_max_patients: 1_000,
+            sof_peek_first_page_size: None,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
             bulk_export: BulkExportConfig::default(),
             bulk_submit: BulkSubmitConfig::default(),
             validation: ValidationConfig::default(),
+            reference_policy: ReferencePolicyConfig::default(),
         }
     }
 }
 
 impl ServerConfig {
+    /// The most export jobs one tenant runs at once:
+    /// `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT`, or one less than
+    /// `HFS_EXPORT_MAX_CONCURRENCY` when it is unset. Never below 1.
+    pub fn effective_export_max_running_jobs_per_tenant(&self) -> usize {
+        self.export_max_running_jobs_per_tenant
+            .unwrap_or_else(|| self.export_max_concurrency.saturating_sub(1))
+            .max(1)
+    }
+
+    /// The time limit of an export job's ViewDefinition subjects
+    /// (`HFS_EXPORT_VIEW_TIMEOUT_SECS`), or `None` when it is `0`.
+    pub fn export_view_timeout(&self) -> Option<std::time::Duration> {
+        (self.export_view_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.export_view_timeout_secs))
+    }
+
     /// Creates a new ServerConfig from environment variables.
     ///
     /// This is a convenience method that parses environment variables without
@@ -2633,6 +3586,7 @@ impl ServerConfig {
         );
         // Load validation config from environment
         config.validation = ValidationConfig::from_env();
+        config.reference_policy = ReferencePolicyConfig::from_env();
         config
     }
 
@@ -2744,6 +3698,39 @@ impl ServerConfig {
 
         if self.export_max_jobs_per_tenant == 0 {
             errors.push("HFS_EXPORT_MAX_JOBS_PER_TENANT cannot be 0".to_string());
+        }
+
+        if self.export_max_jobs_anonymous == 0 {
+            errors.push("HFS_EXPORT_MAX_JOBS_ANONYMOUS cannot be 0".to_string());
+        }
+
+        if self.export_max_running_jobs_per_tenant == Some(0) {
+            errors.push("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT cannot be 0".to_string());
+        }
+
+        if self.sof_peek_default_wait_secs == 0 {
+            errors.push("HFS_SOF_PEEK_DEFAULT_WAIT_SECS cannot be 0".to_string());
+        }
+        if self.sof_peek_max_wait_secs == 0 {
+            errors.push("HFS_SOF_PEEK_MAX_WAIT_SECS cannot be 0".to_string());
+        }
+        if self.sof_peek_max_wait_secs > SOF_PEEK_MAX_WAIT_SECS_LIMIT {
+            errors.push(format!(
+                "HFS_SOF_PEEK_MAX_WAIT_SECS ({}) cannot exceed {SOF_PEEK_MAX_WAIT_SECS_LIMIT}",
+                self.sof_peek_max_wait_secs
+            ));
+        }
+        if self.sof_peek_default_wait_secs > self.sof_peek_max_wait_secs {
+            errors.push(format!(
+                "HFS_SOF_PEEK_DEFAULT_WAIT_SECS ({}) cannot exceed HFS_SOF_PEEK_MAX_WAIT_SECS ({})",
+                self.sof_peek_default_wait_secs, self.sof_peek_max_wait_secs
+            ));
+        }
+        if self.sof_peek_max_resources == 0 {
+            errors.push("HFS_SOF_PEEK_MAX_RESOURCES cannot be 0".to_string());
+        }
+        if self.sof_peek_max_patients == 0 {
+            errors.push("HFS_SOF_PEEK_MAX_PATIENTS cannot be 0".to_string());
         }
 
         if self.elasticsearch_nested_objects_limit == 0 {
@@ -2896,6 +3883,7 @@ impl ServerConfig {
         Self {
             port: 0, // Let OS assign port
             host: "127.0.0.1".to_string(),
+            allowed_hosts: String::new(),
             log_level: "debug".to_string(),
             max_body_size: 128 * 1024 * 1024,
             request_timeout: 5, // Shorter timeout for tests
@@ -2906,11 +3894,13 @@ impl ServerConfig {
             cors_headers: "*".to_string(),
             default_tenant: "test-tenant".to_string(),
             base_url: "http://localhost:0".to_string(),
+            public_url_from_request: false,
             database_url: None,
             enable_request_id: false,
             return_gone: true,
             enable_versioning: true,
             require_if_match: false,
+            update_create: UpdateCreatePolicy::All,
             default_fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_param_cache_ttl: 3600,
@@ -2949,9 +3939,14 @@ impl ServerConfig {
             nl_search_rate_limit: 10,
             nl_search_rate_window_secs: 60,
             nl_search_daily_limit: 200,
+            nl_search_global_daily_limit: 10_000,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
+            rate_limit_ipv6_wide_prefix: 48,
+            rate_limit_ipv6_wide_factor: 16,
+            trusted_proxies: TrustedProxies::default(),
             seed_conformance: true,
+            large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
             export_dir: "./exports".to_string(),
             export_s3_bucket: None,
@@ -2961,6 +3956,9 @@ impl ServerConfig {
             export_presign_ttl_secs: 86_400,
             export_max_concurrency: 4,
             export_max_jobs_per_tenant: 8,
+            export_max_jobs_anonymous: 32,
+            export_max_running_jobs_per_tenant: None,
+            export_view_timeout_secs: 3600,
             export_shard_rows: 500_000,
             export_controller: "memory".to_string(),
             export_output_ttl_secs: 86_400,
@@ -2969,12 +3967,22 @@ impl ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_multitable_prefilter: false,
+            sof_pg_decorrelate: false,
+            sof_pg_scalar_foreach_fusion: false,
             sof_runner_header: false,
+            sof_peek_enabled: true,
+            sof_peek_default_wait_secs: 5,
+            sof_peek_max_wait_secs: 30,
+            sof_peek_max_resources: 50_000,
+            sof_peek_max_patients: 1_000,
+            sof_peek_first_page_size: None,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
             bulk_export: BulkExportConfig::default(),
             bulk_submit: BulkSubmitConfig::default(),
             validation: ValidationConfig::default(),
+            reference_policy: ReferencePolicyConfig::default(),
         }
     }
 
@@ -3011,6 +4019,29 @@ fn implicit_default_fhir_version_error_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2020 review: unset, the large-Bundle gate is on (2) only when the
+    /// primary backend is SQLite; an explicit value wins everywhere.
+    #[test]
+    fn large_bundle_gate_defaults_by_backend() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.effective_large_bundle_concurrency(), 2);
+
+        config.storage_backend = "sqlite-elasticsearch".to_string();
+        assert_eq!(config.effective_large_bundle_concurrency(), 2);
+
+        for backend in ["postgres", "postgres-elasticsearch", "mongodb", "s3"] {
+            config.storage_backend = backend.to_string();
+            assert_eq!(config.effective_large_bundle_concurrency(), 0, "{backend}");
+        }
+
+        config.large_bundle_concurrency = Some(4);
+        assert_eq!(config.effective_large_bundle_concurrency(), 4);
+
+        config.storage_backend = "sqlite".to_string();
+        config.large_bundle_concurrency = Some(0);
+        assert_eq!(config.effective_large_bundle_concurrency(), 0);
+    }
 
     #[test]
     fn auto_or_count_parses_auto_zero_and_counts() {
@@ -3114,6 +4145,104 @@ mod tests {
             errors.iter().any(|e| e.contains("max terms count")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_export_max_running_jobs_per_tenant() {
+        let config = ServerConfig {
+            export_max_running_jobs_per_tenant: Some(0),
+            ..Default::default()
+        };
+        let errors = config
+            .validate()
+            .expect_err("a zero per-tenant running export job limit must fail startup validation");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_sof_peek_settings() {
+        let mut config = ServerConfig::default();
+        assert!(config.sof_peek_enabled);
+        assert_eq!(config.sof_peek_default_wait_secs, 5);
+        assert_eq!(config.sof_peek_max_wait_secs, 30);
+        assert_eq!(config.sof_peek_max_resources, 50_000);
+        assert_eq!(config.sof_peek_max_patients, 1_000);
+        assert!(config.validate().is_ok());
+
+        for (mutate, expected) in [
+            (
+                (|c: &mut ServerConfig| c.sof_peek_default_wait_secs = 0) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_DEFAULT_WAIT_SECS",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = 0) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_WAIT_SECS",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = SOF_PEEK_MAX_WAIT_SECS_LIMIT + 1)
+                    as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_WAIT_SECS (3601) cannot exceed 3600",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = u64::MAX)
+                    as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_WAIT_SECS (18446744073709551615) cannot exceed 3600",
+            ),
+            (
+                (|c: &mut ServerConfig| {
+                    c.sof_peek_default_wait_secs = 20;
+                    c.sof_peek_max_wait_secs = 10;
+                }) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_DEFAULT_WAIT_SECS",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_resources = 0) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_RESOURCES",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_patients = 0) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_PATIENTS",
+            ),
+        ] {
+            config = ServerConfig::default();
+            mutate(&mut config);
+            let errors = config
+                .validate()
+                .expect_err(&format!("expected error mentioning {expected}"));
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "expected {expected} in {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_running_jobs_per_tenant_defaults_to_one_below_the_concurrency() {
+        let config = ServerConfig::default();
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 3);
+        assert_eq!(
+            config.export_view_timeout(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+
+        let config = ServerConfig {
+            export_max_concurrency: 1,
+            export_view_timeout_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 1);
+        assert_eq!(config.export_view_timeout(), None);
+
+        let config = ServerConfig {
+            export_max_running_jobs_per_tenant: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 4);
     }
 
     #[test]
@@ -3298,6 +4427,69 @@ mod tests {
             TenantRoutingMode::HeaderOnly
         );
         assert!("invalid".parse::<TenantRoutingMode>().is_err());
+    }
+
+    #[test]
+    fn update_create_policy_parses_every_form() {
+        let set = |types: &[&str]| types.iter().map(|t| t.to_string()).collect();
+        for all in ["true", "TRUE", "all", " true "] {
+            assert_eq!(all.parse(), Ok(UpdateCreatePolicy::All), "{all}");
+        }
+        for none in ["false", "False", "none"] {
+            assert_eq!(none.parse(), Ok(UpdateCreatePolicy::None), "{none}");
+        }
+        assert_eq!(
+            "only:Patient, Organization".parse(),
+            Ok(UpdateCreatePolicy::Only(set(&["Organization", "Patient"])))
+        );
+        assert_eq!(
+            "Except:Patient".parse(),
+            Ok(UpdateCreatePolicy::Except(set(&["Patient"])))
+        );
+    }
+
+    #[test]
+    fn update_create_policy_rejects_what_it_cannot_honour() {
+        // A misspelt or mis-cased type would otherwise be an entry that never
+        // matches, leaving the type the operator named unprotected.
+        for bad in [
+            "",
+            "yes",
+            "Patient",
+            "only:",
+            "except: ,",
+            "except:patient",
+            "only:Patient,NotAResource",
+            "unless:Patient",
+        ] {
+            assert!(bad.parse::<UpdateCreatePolicy>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn update_create_policy_allows_by_resource_type() {
+        let policy = |s: &str| s.parse::<UpdateCreatePolicy>().unwrap();
+        assert!(policy("true").allows("Patient"));
+        assert!(!policy("false").allows("Patient"));
+        assert!(policy("only:Patient").allows("Patient"));
+        assert!(!policy("only:Patient").allows("Observation"));
+        assert!(!policy("except:Patient").allows("Patient"));
+        assert!(policy("except:Patient").allows("Observation"));
+        assert!(ServerConfig::default().update_create.allows("Patient"));
+    }
+
+    #[test]
+    fn update_create_policy_display_round_trips() {
+        for value in [
+            "true",
+            "false",
+            "only:Organization,Patient",
+            "except:Patient",
+        ] {
+            let policy: UpdateCreatePolicy = value.parse().unwrap();
+            assert_eq!(policy.to_string(), value);
+            assert_eq!(policy.to_string().parse(), Ok(policy));
+        }
     }
 
     #[test]
@@ -3581,6 +4773,36 @@ mod tests {
     }
 
     #[test]
+    fn the_reference_policy_is_a_list_of_the_capability_statement_codes() {
+        let policy = |value: &str| {
+            ServerConfig::finish_parsed_with(
+                ServerConfig::default(),
+                EnvSettings::from_pairs([("HFS_REFERENCE_POLICY", value)]),
+            )
+            .map(|config| config.reference_policy)
+        };
+        let of = |enforced, local| ReferencePolicyConfig { enforced, local };
+        assert!(ServerConfig::default().reference_policy.is_off());
+        for (value, expected) in [
+            ("off", of(false, false)),
+            ("", of(false, false)),
+            ("enforced", of(true, false)),
+            ("local", of(false, true)),
+            (" Enforced , local ", of(true, true)),
+        ] {
+            assert_eq!(policy(value).expect(value), expected, "{value:?}");
+        }
+        assert_eq!(of(true, true).codes(), ["enforced", "local"]);
+        for value in ["enforce", "resolves", "off,enforced", "enforced;local"] {
+            let error = policy(value).expect_err(value).to_string();
+            assert!(
+                error.contains(&format!("HFS_REFERENCE_POLICY={value:?} is not off")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn set_settings_are_read_and_unset_ones_keep_their_default() {
         let env = EnvSettings::from_pairs([
             ("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES", "1048576"),
@@ -3830,6 +5052,162 @@ mod tests {
         let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
         for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
             assert_eq!(config.max_body_size, 128 * 1024 * 1024);
+        }
+    }
+
+    /// Multi-table clinical code prefiltering is opt-in on every construction
+    /// path, and `HFS_SOF_MULTITABLE_PREFILTER` parses boolean values identically
+    /// to its `HFS_SOF_*` siblings (`HFS_SOF_ENABLED`, `HFS_SOF_RUNNER_HEADER`,
+    /// `HFS_SOF_PEEK_ENABLED`: accepting only `"true"` and `"false"`).
+    #[test]
+    fn test_sof_multitable_prefilter_is_off_unless_asked_for() {
+        use clap::CommandFactory;
+        use std::ffi::OsStr;
+
+        let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
+        for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
+            assert!(!config.sof_multitable_prefilter);
+        }
+
+        let cli_on =
+            ServerConfig::try_parse_from(["rest-server", "--sof-multitable-prefilter"]).unwrap();
+        assert!(cli_on.sof_multitable_prefilter);
+
+        let cmd = ServerConfig::command();
+        let multitable_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "sof_multitable_prefilter")
+            .expect("sof_multitable_prefilter arg");
+        let sibling_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "sof_runner_header")
+            .expect("sof_runner_header arg");
+        assert_eq!(
+            multitable_arg.get_env(),
+            Some(OsStr::new("HFS_SOF_MULTITABLE_PREFILTER"))
+        );
+        assert_eq!(
+            format!("{:?}", multitable_arg.get_action()),
+            format!("{:?}", sibling_arg.get_action()),
+            "HFS_SOF_MULTITABLE_PREFILTER action must match HFS_SOF_RUNNER_HEADER"
+        );
+        assert_eq!(
+            multitable_arg.get_value_parser().type_id(),
+            sibling_arg.get_value_parser().type_id(),
+            "HFS_SOF_MULTITABLE_PREFILTER value parser must match HFS_SOF_RUNNER_HEADER"
+        );
+
+        let parse_with_same_value_parser = |arg_id: &'static str, flag: &str, raw: &str| {
+            cmd.clone()
+                .mut_arg(arg_id, |a| a.action(clap::ArgAction::Set))
+                .try_get_matches_from(["rest-server", flag, raw])
+                .map(|m| m.get_flag(arg_id))
+        };
+
+        for (raw, expected) in [("true", true), ("false", false)] {
+            let val = parse_with_same_value_parser(
+                "sof_multitable_prefilter",
+                "--sof-multitable-prefilter",
+                raw,
+            )
+            .unwrap_or_else(|e| panic!("expected '{raw}' to parse as {expected}: {e}"));
+            assert_eq!(val, expected, "raw={raw:?}");
+
+            let sibling =
+                parse_with_same_value_parser("sof_runner_header", "--sof-runner-header", raw)
+                    .unwrap_or_else(|e| panic!("sibling '{raw}' failed: {e}"));
+            assert_eq!(val, sibling, "raw={raw:?} must match sibling");
+        }
+        for rejected in [
+            "TRUE", "FALSE", "1", "0", "yes", "no", "y", "n", "t", "f", "on", "off", "", "maybe",
+            "2", "disabled",
+        ] {
+            assert!(
+                parse_with_same_value_parser(
+                    "sof_multitable_prefilter",
+                    "--sof-multitable-prefilter",
+                    rejected,
+                )
+                .is_err(),
+                "expected '{rejected}' to be rejected like other HFS_SOF_* bool flags"
+            );
+            assert!(
+                parse_with_same_value_parser("sof_runner_header", "--sof-runner-header", rejected)
+                    .is_err(),
+                "sibling HFS_SOF_RUNNER_HEADER should also reject '{rejected}'"
+            );
+        }
+    }
+
+    /// Scalar-prefix `forEach` fusion is opt-in on every construction path, so
+    /// a server that never sets `HFS_SOF_PG_SCALAR_FOREACH_FUSION` compiles
+    /// ViewDefinitions with per-segment lateral unnests.
+    #[test]
+    fn test_sof_pg_scalar_foreach_fusion_is_off_unless_asked_for() {
+        let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
+        for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
+            assert!(!config.sof_pg_scalar_foreach_fusion);
+        }
+
+        for truthy in ["true", "TRUE", "1", "yes", "y", "t", "on"] {
+            let opted_in = ServerConfig::try_parse_from([
+                "rest-server",
+                "--sof-pg-scalar-foreach-fusion",
+                truthy,
+            ])
+            .unwrap_or_else(|e| panic!("expected '{truthy}' to parse as true: {e}"));
+            assert!(opted_in.sof_pg_scalar_foreach_fusion, "{truthy}");
+        }
+        for falsy in ["false", "FALSE", "0", "no", "n", "f", "off"] {
+            let opted_out = ServerConfig::try_parse_from([
+                "rest-server",
+                "--sof-pg-scalar-foreach-fusion",
+                falsy,
+            ])
+            .unwrap_or_else(|e| panic!("expected '{falsy}' to parse as false: {e}"));
+            assert!(!opted_out.sof_pg_scalar_foreach_fusion, "{falsy}");
+        }
+        for invalid in ["", "maybe", "2", "disabled"] {
+            assert!(
+                ServerConfig::try_parse_from([
+                    "rest-server",
+                    "--sof-pg-scalar-foreach-fusion",
+                    invalid
+                ])
+                .is_err(),
+                "expected invalid value '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    /// SELECT-subquery decorrelation is opt-in on every construction path, so
+    /// a server that never sets `HFS_SOF_PG_DECORRELATE` runs each SQL Query
+    /// as written.
+    #[test]
+    fn test_sof_pg_decorrelate_is_off_unless_asked_for() {
+        let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
+        for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
+            assert!(!config.sof_pg_decorrelate);
+        }
+
+        for truthy in ["true", "TRUE", "1", "yes", "y", "t", "on"] {
+            let opted_in =
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", truthy])
+                    .unwrap_or_else(|e| panic!("expected '{truthy}' to parse as true: {e}"));
+            assert!(opted_in.sof_pg_decorrelate, "{truthy}");
+        }
+        for falsy in ["false", "FALSE", "0", "no", "n", "f", "off"] {
+            let opted_out =
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", falsy])
+                    .unwrap_or_else(|e| panic!("expected '{falsy}' to parse as false: {e}"));
+            assert!(!opted_out.sof_pg_decorrelate, "{falsy}");
+        }
+        for invalid in ["", "maybe", "2", "disabled"] {
+            assert!(
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", invalid])
+                    .is_err(),
+                "expected invalid value '{invalid}' to be rejected"
+            );
         }
     }
 
@@ -4321,6 +5699,70 @@ mod tests {
     }
 
     #[test]
+    fn test_bulk_submit_encrypted_memory_budget_defaults_to_four_ceilings() {
+        let cfg = BulkSubmitConfig {
+            max_encrypted_file_bytes: 1000,
+            ..BulkSubmitConfig::default()
+        };
+        assert_eq!(cfg.effective_encrypted_memory_budget_bytes(), 4000);
+        let cfg = BulkSubmitConfig {
+            max_encrypted_file_bytes: 1000,
+            encrypted_memory_budget_bytes: 9000,
+            ..BulkSubmitConfig::default()
+        };
+        assert_eq!(cfg.effective_encrypted_memory_budget_bytes(), 9000);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_encrypted_memory_budget_below_one_file_is_invalid() {
+        let cfg = BulkSubmitConfig {
+            max_encrypted_file_bytes: 1000,
+            encrypted_memory_budget_bytes: 3999,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES")),
+            "{errs:?}"
+        );
+        let cfg = BulkSubmitConfig {
+            max_encrypted_file_bytes: 1000,
+            encrypted_memory_budget_bytes: 4000,
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_encrypted_memory_wait_timeout_default_and_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.encrypted_memory_wait_timeout_secs, 600);
+        assert_eq!(
+            cfg.encrypted_memory_wait_timeout_secs, cfg.encrypted_file_fetch_timeout_secs,
+            "by default a file may wait as long as the file ahead of it may download"
+        );
+
+        let cfg = BulkSubmitConfig {
+            encrypted_memory_wait_timeout_secs: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT")),
+            "{errs:?}"
+        );
+
+        let cfg = BulkSubmitConfig {
+            encrypted_memory_wait_timeout_secs: 1,
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
     fn test_bulk_submit_config_invalid_output_backend() {
         let cfg = BulkSubmitConfig {
             output_backend: "gcs".to_string(),
@@ -4328,6 +5770,53 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("OUTPUT_BACKEND")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_receipt_mode() {
+        use helios_persistence::core::BulkSubmitReceiptMode;
+
+        let default = BulkSubmitConfig::default();
+        assert_eq!(default.receipt_mode, "all");
+        assert_eq!(default.parsed_receipt_mode(), BulkSubmitReceiptMode::All);
+
+        let cfg = BulkSubmitConfig {
+            receipt_mode: "errors_only".to_string(),
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.parsed_receipt_mode(), BulkSubmitReceiptMode::ErrorsOnly);
+
+        let cfg = BulkSubmitConfig {
+            receipt_mode: "none".to_string(),
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("RECEIPT_MODE")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_record_changes_default_and_env() {
+        let default = BulkSubmitConfig::default();
+        assert!(default.record_changes);
+
+        assert!(!default.chunked_purge);
+        assert!(!default.skip_null_purge_updates);
+        let mut env = EnvSettings::from_pairs([
+            ("HFS_BULK_SUBMIT_RECORD_CHANGES", "false"),
+            ("HFS_BULK_SUBMIT_CHUNKED_PURGE", "true"),
+            ("HFS_BULK_SUBMIT_SKIP_NULL_PURGE_UPDATES", "true"),
+        ]);
+        let cfg = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert!(!cfg.record_changes);
+        assert!(cfg.chunked_purge);
+        assert!(cfg.skip_null_purge_updates);
+        assert!(cfg.validate().is_ok());
+
+        let mut env_unset = EnvSettings::from_pairs([] as [(&str, &str); 0]);
+        assert!(
+            BulkSubmitConfig::read_env(&mut env_unset, BulkSubmitConfig::default()).record_changes
+        );
     }
 
     #[test]
@@ -4410,11 +5899,40 @@ mod tests {
     }
 
     #[test]
+    fn test_bulk_submit_config_trusted_providers_accept_destinations_per_provider() {
+        let cfg = BulkSubmitConfig {
+            trusted_providers: vec![
+                "https://auth.a.example=>https://fhir.a.example|https://files.a.example"
+                    .to_string(),
+                "https://auth.b.example".to_string(),
+            ],
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        for entry in [
+            "https://auth.a.example=>",
+            "https://auth.a.example=>https://files.a.example/bulk",
+        ] {
+            let cfg = BulkSubmitConfig {
+                trusted_providers: vec![entry.to_string()],
+                ..BulkSubmitConfig::default()
+            };
+            let errs = cfg.validate().unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS")),
+                "{entry}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_bulk_submit_config_provider_tenants_must_name_an_origin_and_a_tenant() {
         for (entry, reason) in [
             ("https://p.example", "is not origin=tenant1|tenant2"),
             ("https://p.example=", "names no tenant"),
-            ("https://p.example/fhir=t1", "names more than an origin"),
+            ("https://p.example/fhir?a=t1", "has a query or fragment"),
         ] {
             let cfg = BulkSubmitConfig {
                 provider_tenants: vec![entry.to_string()],
@@ -4431,10 +5949,131 @@ mod tests {
             provider_tenants: vec![
                 "https://p.example=t1|t2".to_string(),
                 "https://auth.p.example:8443=t1".to_string(),
+                "https://p.example/org-a=t3".to_string(),
             ],
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn a_malformed_provider_clients_entry_fails_startup() {
+        for (raw, reason) in [
+            ("https://p.example", "is not location=client1|client2"),
+            ("https://p.example=", "names no client"),
+            ("https://p.example/fhir?a=c1", "has a query or fragment"),
+        ] {
+            let env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_PROVIDER_CLIENTS", raw)]);
+            let error = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                error.contains("HFS_BULK_SUBMIT_PROVIDER_CLIENTS is invalid")
+                    && error.contains(reason),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_provider_clients_are_read_as_comma_separated_entries() {
+        let env = EnvSettings::from_pairs([(
+            "HFS_BULK_SUBMIT_PROVIDER_CLIENTS",
+            " https://ehr.example/org-a=client-a|client-b,,https://lab.example=client-c ",
+        )]);
+        let config = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+            .expect("a valid configuration");
+        assert_eq!(
+            config.bulk_submit.provider_clients,
+            [
+                "https://ehr.example/org-a=client-a|client-b",
+                "https://lab.example=client-c"
+            ]
+        );
+        assert!(BulkSubmitConfig::default().provider_clients.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_submitter_mapping_fails_startup() {
+        for (raw, reason) in [
+            ("client-a", "is not client=system|value"),
+            ("=http://ehr|ehr-1", "names no client"),
+            ("client-a=ehr-1", "names no submitter system|value"),
+            ("client-a=http://ehr|", "names no submitter value"),
+        ] {
+            let env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_SUBMITTERS", raw)]);
+            let error = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                error.contains("HFS_BULK_SUBMIT_SUBMITTERS is invalid") && error.contains(reason),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bulk_submit_outbound_oauth_without_auth_needs_the_opt_in() {
+        let outbound = BulkSubmitConfig {
+            client_id: Some("hfs-client".to_string()),
+            private_key: Some("pem".to_string()),
+            provider_tenants: vec!["https://p.example=t1".to_string()],
+            ..BulkSubmitConfig::default()
+        };
+        let err = outbound.check_outbound_oauth_auth(false).unwrap_err();
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH"),
+            "{err}"
+        );
+        assert!(err.contains("authentication is disabled"), "{err}");
+        assert!(outbound.check_outbound_oauth_auth(true).is_ok());
+
+        let opted_in = BulkSubmitConfig {
+            allow_outbound_oauth_without_auth: true,
+            ..outbound
+        };
+        assert!(opted_in.check_outbound_oauth_auth(false).is_ok());
+        assert!(opted_in.check_outbound_oauth_auth(true).is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_without_an_outbound_identity_starts_without_auth() {
+        assert!(
+            BulkSubmitConfig::default()
+                .check_outbound_oauth_auth(false)
+                .is_ok()
+        );
+        for cfg in [
+            BulkSubmitConfig {
+                client_id: Some("hfs-client".to_string()),
+                ..BulkSubmitConfig::default()
+            },
+            BulkSubmitConfig {
+                private_key: Some("pem".to_string()),
+                ..BulkSubmitConfig::default()
+            },
+        ] {
+            assert!(cfg.check_outbound_oauth_auth(false).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_submitter_mapping_is_read_as_comma_separated_entries() {
+        let env = EnvSettings::from_pairs([(
+            "HFS_BULK_SUBMIT_SUBMITTERS",
+            " client-a=http://ehr|ehr-1, client-a=http://ehr|ehr-2,,client-b=|lab ",
+        )]);
+        let config = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+            .expect("a valid configuration");
+        assert_eq!(
+            config.bulk_submit.submitters,
+            [
+                "client-a=http://ehr|ehr-1",
+                "client-a=http://ehr|ehr-2",
+                "client-b=|lab"
+            ]
+        );
+        assert!(BulkSubmitConfig::default().submitters.is_empty());
     }
 
     #[test]
@@ -4454,6 +6093,62 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("WORKER_CONCURRENCY")));
+    }
+
+    #[test]
+    fn test_bulk_config_zero_max_concurrent_anonymous() {
+        let export = BulkExportConfig {
+            max_concurrent_anonymous: 0,
+            ..BulkExportConfig::default()
+        };
+        let errs = export.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS")),
+            "{errs:?}"
+        );
+
+        let submit = BulkSubmitConfig {
+            max_concurrent_anonymous: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = submit.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn test_bulk_submit_config_zero_max_queued_manifests_per_submission() {
+        let submit = BulkSubmitConfig {
+            max_queued_manifests_per_submission: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = submit.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_QUEUED_MANIFESTS_PER_SUBMISSION")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_export_max_jobs_anonymous() {
+        let config = ServerConfig {
+            export_max_jobs_anonymous: 0,
+            ..Default::default()
+        };
+        let errors = config
+            .validate()
+            .expect_err("a zero anonymous export job limit must fail startup validation");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("HFS_EXPORT_MAX_JOBS_ANONYMOUS")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -4547,12 +6242,21 @@ mod tests {
         let cfg = BulkSubmitConfig::default();
         assert_eq!(cfg.batch_size, 1000);
         assert_eq!(cfg.fetch_read_timeout_secs, 60);
+        assert_eq!(cfg.sizing_timeout_secs, 60);
         assert!(!cfg.skip_unchanged);
         assert_eq!(
             (cfg.index_queue, cfg.index_concurrency, cfg.index_coalesce),
             (16, 4, 4)
         );
         assert_eq!(cfg.index_max_wait_secs, 30);
+        assert_eq!(
+            (
+                cfg.index_page_bytes,
+                cfg.index_queue_bytes,
+                cfg.index_in_flight_bytes
+            ),
+            (32 << 20, 64 << 20, 32 << 20)
+        );
         assert!(cfg.validate().is_ok());
     }
 
@@ -4560,6 +6264,7 @@ mod tests {
     fn test_bulk_submit_config_zero_ingest_tuning_knobs_rejected() {
         let cfg = BulkSubmitConfig {
             fetch_read_timeout_secs: 0,
+            sizing_timeout_secs: 0,
             index_queue: 0,
             index_concurrency: 0,
             index_coalesce: 0,
@@ -4569,6 +6274,7 @@ mod tests {
         let errs = cfg.validate().unwrap_err();
         for knob in [
             "FETCH_READ_TIMEOUT",
+            "SIZING_TIMEOUT",
             "INDEX_QUEUE",
             "INDEX_CONCURRENCY",
             "INDEX_COALESCE",
@@ -4576,6 +6282,32 @@ mod tests {
         ] {
             assert!(errs.iter().any(|e| e.contains(knob)), "{knob}: {errs:?}");
         }
+    }
+
+    #[test]
+    fn test_bulk_submit_config_min_stream_rate() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(
+            (cfg.min_stream_bytes_per_sec, cfg.min_stream_window_secs),
+            (1024, 120)
+        );
+
+        let off = BulkSubmitConfig {
+            min_stream_bytes_per_sec: 0,
+            ..BulkSubmitConfig::default()
+        };
+        assert!(off.validate().is_ok());
+
+        let no_window = BulkSubmitConfig {
+            min_stream_window_secs: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = no_window.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MIN_STREAM_WINDOW")),
+            "{errs:?}"
+        );
     }
 
     #[test]
@@ -4654,6 +6386,66 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("LEASE_DURATION")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_max_manifest_files_defaults_to_10000_and_rejects_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.max_manifest_files, 10_000);
+        assert!(cfg.validate().is_ok());
+
+        let cfg = BulkSubmitConfig {
+            max_manifest_files: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn test_bulk_submit_config_max_manifest_secs_is_off_unless_set_and_rejects_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.max_manifest_secs, None);
+        assert!(cfg.validate().is_ok());
+
+        let unset = BulkSubmitConfig::read_env(
+            &mut EnvSettings::from_pairs(std::iter::empty::<(&str, &str)>()),
+            BulkSubmitConfig::default(),
+        );
+        assert_eq!(unset.max_manifest_secs, None);
+
+        let mut env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS", "7200")]);
+        let set = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert_eq!(set.max_manifest_secs, Some(7200));
+        assert!(set.validate().is_ok());
+        assert!(env.into_errors().is_empty());
+
+        let mut env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS", "2h")]);
+        let unreadable = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert_eq!(unreadable.max_manifest_secs, None);
+        let errors = env.into_errors();
+        assert!(
+            errors.iter().any(|e| {
+                e.contains(
+                    r#"HFS_BULK_SUBMIT_MAX_MANIFEST_SECS="2h" is not a non-negative integer"#,
+                )
+            }),
+            "{errors:?}"
+        );
+
+        let mut env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS", "0")]);
+        let zero = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert_eq!(zero.max_manifest_secs, Some(0));
+        let errs = zero.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS")),
+            "{errs:?}"
+        );
     }
 
     #[test]
@@ -4793,6 +6585,7 @@ mod tests {
                 client_id: Some("hfs-client".to_string()),
                 private_key: Some("-----BEGIN PRIVATE KEY----- PRIVATE-SECRET".to_string()),
                 decryption_key: Some("{\"d\":\"DECRYPTION-SECRET\"}".to_string()),
+                secrets_key: Some("SEALING-SECRET-0123456789abcdef0123456789".to_string()),
                 ..Default::default()
             },
             ..Default::default()

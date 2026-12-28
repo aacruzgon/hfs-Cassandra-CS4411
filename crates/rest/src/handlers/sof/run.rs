@@ -159,8 +159,43 @@ pub struct RunQueryParams {
 /// shorthand, a bare `ViewDefinition` — the latter being equivalent to a
 /// `Parameters` body whose only entry is `subjectResource`. Body parameters
 /// take precedence over the corresponding query-string values.
+///
+/// While peek is enabled every response of this handler, an error included,
+/// carries `Vary: Prefer`: the same URL answers differently with and without
+/// `Prefer: peek`. The response to a request that names the `peek` preference
+/// is also `Cache-Control: no-store`, whether the peek ran, was refused
+/// (`400`, `403`, `422`) or was ignored, because what it returns depends on
+/// the time the server had.
 pub async fn sql_run_handler<S>(
     State(state): State<AppState<S>>,
+    query_params: Query<RunQueryParams>,
+    tenant: TenantExtractor,
+    headers: HeaderMap,
+    principal: Option<axum::Extension<Principal>>,
+    body: Option<axum::extract::Json<Value>>,
+) -> Response
+where
+    S: SearchProvider + Send + Sync + 'static,
+{
+    let peek_enabled = state.config().sof_peek_enabled;
+    let names_peek = peek_enabled && super::peek::has_peek_preference(&headers);
+    let mut response = sql_run(state, query_params, tenant, headers, principal, body)
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
+    if peek_enabled {
+        append_vary_prefer(response.headers_mut());
+    }
+    if names_peek {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+/// The body of [`sql_run_handler`], before the headers every response gets.
+async fn sql_run<S>(
+    state: AppState<S>,
     Query(query_params): Query<RunQueryParams>,
     tenant: TenantExtractor,
     headers: HeaderMap,
@@ -170,6 +205,8 @@ pub async fn sql_run_handler<S>(
 where
     S: SearchProvider + Send + Sync + 'static,
 {
+    let request_entry = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let body_value = body.map(|j| j.0);
     let principal = principal.map(|axum::Extension(p)| p);
 
@@ -198,8 +235,215 @@ where
         })?
         .unwrap_or_default();
 
+    // Parse `Prefer: peek` before resolving any stored subject so stored
+    // `subjectReference` / `subjectCanonical` lookups share the same
+    // request-entry deadline (S6). Malformed peek preferences still pass
+    // through `authorize_reads` before returning 400, and so do the other
+    // values of a request without peek. Only a well-formed peek on a Library
+    // has its parameter bindings, `_format` and peek `_limit` checked before
+    // authorization, because its graph resolution is bounded by the wait
+    // (see `run_library_subject`). Inline `resource` runs ignore peek.
+    let peek_settings = super::peek::PeekSettings::from_config(state.config());
+    let peek_result = if body_params.inline_resources.is_empty()
+        && state.sof_runner().is_some_and(|r| r.supports_slices())
+    {
+        super::peek::PeekRequest::from_headers(
+            &headers,
+            &peek_settings,
+            state.config().request_timeout,
+        )
+    } else {
+        Ok(None)
+    };
+
     let subject_ref = build_subject_ref(&query_params, &body_params, body_value.as_ref());
-    let subject = resolve_subject(&state, tenant.context(), &subject_ref, "$sql-run").await?;
+    let subject_opt = if subject_ref.resource.is_none()
+        && let Ok(Some(ref peek)) = peek_result
+    {
+        let peek_deadline = request_entry
+            + std::time::Duration::from_secs(peek.effective_wait_secs)
+                .saturating_sub(super::peek::FORMAT_RESERVE);
+        if let Some(rem) = super::peek::remaining_until(peek_deadline) {
+            match tokio::time::timeout(
+                rem,
+                resolve_subject(&state, tenant.context(), &subject_ref, "$sql-run"),
+            )
+            .await
+            {
+                Ok(res) => Some(res?),
+                Err(_elapsed) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        Some(resolve_subject(&state, tenant.context(), &subject_ref, "$sql-run").await?)
+    };
+
+    let Some(subject) = subject_opt else {
+        let peek = peek_result
+            .expect("peek_result is Ok when subject lookup was peek-bounded")
+            .expect("peek_result is Some when subject lookup was peek-bounded");
+        let (synthetic_resource, synthetic_source) =
+            if let Some(ref reference) = subject_ref.reference {
+                let res = match reference.split_once('/') {
+                    Some((rt, id)) => serde_json::json!({"resourceType": rt, "id": id}),
+                    None => Value::Null,
+                };
+                (res, super::subject::SubjectSource::Reference)
+            } else if let Some(ref canonical) = subject_ref.canonical {
+                (
+                    serde_json::json!({"url": canonical}),
+                    super::subject::SubjectSource::Canonical,
+                )
+            } else {
+                (Value::Null, super::subject::SubjectSource::Inline)
+            };
+        let peek_audit = peek.audit_details();
+        super::authz::authorize_reads(
+            &state,
+            tenant.context(),
+            principal.as_ref(),
+            "$sql-run",
+            super::authz::AuditedSubject {
+                resource: &synthetic_resource,
+                source: synthetic_source,
+                version_id: None,
+            },
+            &[],
+            std::iter::empty::<&str>(),
+            Some(&peek_audit),
+        )
+        .await?;
+
+        let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+        if helios_sof::fhir_format::accept_requires_unsupported_fhir_xml(accept) {
+            return Err(RestError::NotAcceptable {
+                message: "the application/fhir+xml representation is not supported; \
+                          use application/fhir+json"
+                    .to_string(),
+            });
+        }
+        let params = merge_params(query_params, &body_params);
+        if params.source.is_some() {
+            return Err(RestError::BadRequest {
+                message: "the 'source' parameter is not supported by this server".to_string(),
+            });
+        }
+        let raw_limit = body_value
+            .as_ref()
+            .map(super::peek::extract_raw_body_limit)
+            .transpose()?
+            .flatten()
+            .or_else(|| params.limit.map(|n| n as i128));
+        let _ = super::peek::validate_peek_limit_raw(raw_limit)?;
+        let caller_has_cohort_filter = !body_params.patient.is_empty()
+            || !body_params.group.is_empty()
+            || params
+                .patient
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || params
+                .group
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let patient_grant_ok = caller_has_cohort_filter
+            || super::authz::check_read_scopes(
+                principal.as_ref(),
+                "$sql-run",
+                std::iter::once("Patient"),
+            )
+            .is_ok();
+        let is_view_definition_subject = subject_ref
+            .reference
+            .as_deref()
+            .is_some_and(|r| r.starts_with("ViewDefinition/"));
+        if peek.mode == super::peek::PeekMode::Cohort
+            && peek.strict
+            && super::peek::cohort_unavailable_plan_independent(
+                state.sof_runner(),
+                caller_has_cohort_filter,
+                patient_grant_ok,
+                is_view_definition_subject,
+            )
+        {
+            return Err(RestError::UnprocessableEntity {
+                message:
+                    "Prefer: peek=cohort is not available for this request with handling=strict"
+                        .to_string(),
+            });
+        }
+
+        let format = resolve_format(params.format.as_deref(), &headers);
+        let include_header = params
+            .header
+            .as_deref()
+            .map(|h| !matches!(h.to_ascii_lowercase().as_str(), "false" | "0"))
+            .unwrap_or(true);
+        let is_fhir_format = matches!(format.as_str(), "fhir" | "application/fhir+json");
+        let content_type = if is_fhir_format {
+            None
+        } else {
+            Some(
+                parse_content_type(&format, include_header).ok_or_else(|| {
+                    RestError::BadRequest {
+                        message: format!(
+                            "unsupported _format value '{format}'; supported: csv, json, ndjson, parquet, arrow, fhir"
+                        ),
+                    }
+                })?,
+            )
+        };
+        let wants_envelope = !is_fhir_format && accept_has_mime(accept, FHIR_JSON_MIME);
+        let runner_label = state
+            .config()
+            .sof_runner_header
+            .then(|| state.sof_runner().map(|r| r.runner_name()))
+            .flatten();
+        let elapsed_ms = u64::try_from(request_entry.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let receipt = super::peek::PeekReceipt::compute_library(super::peek::LibraryReceiptInput {
+            all_leaves_whole: false,
+            stop: super::peek::StopReason::Time,
+            monotone: false,
+            volatile: false,
+            uses_resolve: false,
+            embedded_sql_view: false,
+            multi_relation: false,
+            applied_mode: super::peek::AppliedPeekMode::Prefix,
+            rows: 0,
+            resources: 0,
+            elapsed_ms,
+            effective_wait_secs: peek.effective_wait_secs,
+        });
+        receipt.log();
+        let mut response = match content_type {
+            Some(ct) => {
+                let empty = helios_sof::ProcessedResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                };
+                let body = helios_sof::format_output_with_schema(empty, ct, None, &[])
+                    .map_err(map_sof_lib_error_to_rest)?;
+                buffered_response(
+                    content_type_headers(ct).0,
+                    body,
+                    wants_envelope,
+                    runner_label,
+                    &format,
+                )?
+            }
+            None => {
+                let mut val = serde_json::json!({"resourceType": "Parameters"});
+                crate::responses::subsetting::add_subsetted_tag(&mut val);
+                let body = serde_json::to_vec(&val).map_err(|e| RestError::InternalError {
+                    message: format!("failed to serialize FHIR Parameters: {e}"),
+                })?;
+                build_response(StatusCode::OK, FHIR_JSON_MIME, body, runner_label, "fhir")
+            }
+        };
+        receipt.apply_headers(response.headers_mut());
+        return Ok(response);
+    };
 
     // #821: an inline `subjectResource` ViewDefinition is linted structurally
     // before it reaches either execution path below — the storage-backed
@@ -219,15 +463,30 @@ where
     // the same Search grant a plain search on it would. Inline `resource`
     // data is transformed instead of server data and reads nothing. A
     // Library subject is checked once its dependency graph is resolved, in
-    // `run_library_subject`.
+    // `run_library_subject`. A `patient` or `group` filter reads Patient and
+    // Group as well (#3482).
     if subject.kind == SubjectKind::ViewDefinition && body_params.inline_resources.is_empty() {
+        let peek_audit = peek_result
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(super::peek::PeekRequest::audit_details);
+        let (patient, group) = effective_patient_group(&query_params, &body_params);
         super::authz::authorize_reads(
             &state,
             tenant.context(),
             principal.as_ref(),
             "$sql-run",
-            &subject.resource,
-            super::authz::view_resource_type(&subject.resource),
+            super::authz::AuditedSubject::from(&subject),
+            &[],
+            super::authz::view_resource_type(&subject.resource)
+                .into_iter()
+                .chain(
+                    super::authz::compartment_filter_types(&patient, &group)
+                        .iter()
+                        .copied(),
+                ),
+            peek_audit.as_ref(),
         )
         .await?;
     }
@@ -266,35 +525,54 @@ where
     let requested_version =
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
 
-    match subject.kind {
+    let response = match subject.kind {
         SubjectKind::ViewDefinition => {
+            let peek_request = peek_result?;
+            let is_peek = peek_request.is_some();
+            let raw_query_limit = query_params.limit;
             let params = merge_params(query_params, &body_params);
-            execute_view(
+            let reader_idle_limit = std::time::Duration::from_secs(state.config().request_timeout);
+            let deadline = started.checked_add(reader_idle_limit);
+            let resp = execute_view(
                 state,
                 params,
                 body_params,
+                body_value.as_ref(),
+                raw_query_limit,
                 tenant,
                 subject.resource,
                 &headers,
                 requested_version,
+                principal.as_ref(),
+                peek_request,
+                peek_settings,
+                request_entry,
             )
-            .await
+            .await?;
+            // Buffered peek responses skip `end_stalled_stream`.
+            if is_peek {
+                resp
+            } else {
+                end_stalled_stream(resp, reader_idle_limit, deadline)
+            }
         }
         SubjectKind::SqlQuery | SubjectKind::SqlView => {
             let library_query = SqlQueryRunQuery {
                 format: query_params.format.clone(),
                 header: query_params.header.clone(),
-                limit: query_params.limit.map(|n| n as u32),
+                limit: query_params.limit,
             };
             // `patient`, `group` and `_since` narrow every dependency view
             // (#1701); `_limit` caps the subject's final rows, never a
             // dependency, so it stays out of the filters.
             let filters = ViewFilters {
                 limit: None,
+                local_base_url: Some(state.public_base_url_for_request(&tenant)),
                 ..build_filters(
                     &merge_params(query_params, &body_params),
                     &body_params,
                     requested_version,
+                    principal.as_ref(),
                 )?
             };
             run_library_subject(
@@ -303,12 +581,34 @@ where
                 body_value.unwrap_or(Value::Null),
                 library_query,
                 &headers,
-                subject.resource,
+                subject,
                 filters,
                 principal.as_ref(),
+                peek_result,
+                peek_settings,
+                request_entry,
             )
-            .await
+            .await?
         }
+    };
+    Ok(response)
+}
+
+/// Adds `Prefer` to `Vary` unless a `Vary` line already names it (or is `*`,
+/// which covers every header). The existing lines are kept as they are.
+/// [`sql_run_handler`] calls it on every response while peek is enabled.
+fn append_vary_prefer(headers: &mut HeaderMap) {
+    let covered = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|part| {
+            let part = part.trim();
+            part == "*" || part.eq_ignore_ascii_case("prefer")
+        });
+    if !covered {
+        headers.append(header::VARY, HeaderValue::from_static("Prefer"));
     }
 }
 
@@ -393,14 +693,24 @@ fn merge_params(query: RunQueryParams, body: &ExtractedRunParams) -> RunQueryPar
 /// so this handler does not require any storage backend when the caller
 /// supplies resources inline. Persistent requests are dispatched to the
 /// backend's in-DB SOF runner.
+///
+/// `principal` bounds what a persistent run reads through FHIRPath
+/// `resolve()` ([`super::authz::resolve_grant`]).
+#[allow(clippy::too_many_arguments)]
 async fn execute_view<S>(
     state: AppState<S>,
     params: RunQueryParams,
     body_params: ExtractedRunParams,
+    raw_body: Option<&Value>,
+    raw_query_limit: Option<usize>,
     tenant: TenantExtractor,
     view_json: Value,
     headers: &HeaderMap,
     requested_version: Option<FhirVersion>,
+    principal: Option<&Principal>,
+    peek_request: Option<super::peek::PeekRequest>,
+    peek_settings: super::peek::PeekSettings,
+    request_entry: std::time::Instant,
 ) -> Result<Response, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
@@ -461,18 +771,15 @@ where
         )
     };
 
-    // Audit item #10: enforce the same `_limit` bound as sof-server so
-    // both binaries reject the same out-of-range values consistently.
-    // The spec leaves `_limit` unbounded; this is a deployment-policy
-    // safety cap.
-    validate_limit(params.limit)?;
-
     // Bound the effective `patient` plus `group` values (same precedence as
     // `build_filters`) before they reach the runner or the inline path.
     let (patient, group) = effective_patient_group(&params, &body_params);
     super::input_limits::check_patient_group_values(patient.len() + group.len())?;
 
+    // Check inline `resource` before peek's `_limit` validation: inline runs
+    // ignore peek and keep the standard `1..=10000` `_limit` bound.
     if !body_params.inline_resources.is_empty() {
+        validate_limit(params.limit)?;
         return execute_view_inline(
             &state,
             &params,
@@ -481,8 +788,105 @@ where
             content_type,
             wants_envelope,
             requested_version.unwrap_or(state.config().default_fhir_version),
-        );
+        )
+        .await;
     }
+
+    if let Some(peek) = peek_request {
+        if peek.mode == super::peek::PeekMode::Cohort && peek.strict {
+            return Err(RestError::UnprocessableEntity {
+                message: "Prefer: peek=cohort is not supported on this server with handling=strict"
+                    .to_string(),
+            });
+        }
+        let raw_limit = raw_body
+            .map(super::peek::extract_raw_body_limit)
+            .transpose()?
+            .flatten()
+            .or_else(|| raw_query_limit.map(|n| n as i128));
+        let peek_limit = super::peek::validate_peek_limit_raw(raw_limit)?;
+        let runner = state
+            .sof_runner()
+            .ok_or_else(|| RestError::NotImplemented {
+                feature: "$viewdefinition-run is not available: the configured storage backend \
+                          does not provide an in-DB SOF runner"
+                    .to_string(),
+            })?
+            .clone();
+        let effective_tenant = tenant.context().clone();
+        let mut base_filters = build_filters(&params, &body_params, requested_version, principal)?;
+        base_filters.limit = None;
+        base_filters.slice = None;
+
+        let runner_label = state
+            .config()
+            .sof_runner_header
+            .then(|| runner.runner_name());
+        let parquet_options = parquet_options_from_params(&body_params)?;
+
+        let outcome = super::peek::run_prefix_peek(
+            runner.as_ref(),
+            &effective_tenant,
+            &view_json,
+            &base_filters,
+            peek_limit,
+            request_entry,
+            peek.effective_wait_secs,
+            peek_settings.max_resources,
+            peek_settings.first_page_size,
+        )
+        .await
+        .map_err(map_sof_error_to_rest)?;
+        outcome.receipt.log();
+
+        let declared = try_declared_columns(&view_json).map_err(map_sof_lib_error_to_rest)?;
+        let mut processed = helios_sof::rows_to_processed_result(outcome.rows);
+        if processed.columns.is_empty() {
+            processed.columns = declared.iter().map(|d| d.name.clone()).collect();
+        }
+
+        let mut response = match content_type {
+            Some(ct) => {
+                let body = helios_sof::format_output_with_schema(
+                    processed,
+                    ct,
+                    parquet_options.as_ref(),
+                    &declared,
+                )
+                .map_err(map_sof_lib_error_to_rest)?;
+                buffered_response(
+                    content_type_headers(ct).0,
+                    body,
+                    wants_envelope,
+                    runner_label,
+                    &format,
+                )?
+            }
+            None => {
+                let mut body = format_view_fhir_parameters(&processed, &view_json)
+                    .map_err(map_sof_lib_error_to_rest)?;
+                if !outcome.receipt.complete {
+                    let mut val: Value =
+                        serde_json::from_slice(&body).map_err(|e| RestError::InternalError {
+                            message: format!("failed to parse formatted FHIR Parameters: {e}"),
+                        })?;
+                    crate::responses::subsetting::add_subsetted_tag(&mut val);
+                    body = serde_json::to_vec(&val).map_err(|e| RestError::InternalError {
+                        message: format!("failed to serialize FHIR Parameters: {e}"),
+                    })?;
+                }
+                build_response(StatusCode::OK, FHIR_JSON_MIME, body, runner_label, "fhir")
+            }
+        };
+        outcome.receipt.apply_headers(response.headers_mut());
+        return Ok(response);
+    }
+
+    // Audit item #10: enforce the same `_limit` bound as sof-server so
+    // both binaries reject the same out-of-range values consistently.
+    // The spec leaves `_limit` unbounded; this is a deployment-policy
+    // safety cap.
+    validate_limit(params.limit)?;
 
     let runner = state
         .sof_runner()
@@ -493,7 +897,10 @@ where
         })?
         .clone();
     let effective_tenant = tenant.context().clone();
-    let filters = build_filters(&params, &body_params, requested_version)?;
+    let filters = ViewFilters {
+        local_base_url: Some(state.public_base_url_for_request(&tenant)),
+        ..build_filters(&params, &body_params, requested_version, principal)?
+    };
 
     debug!(
         runner = runner.runner_name(),
@@ -764,10 +1171,14 @@ fn streaming_batch_response(
 /// inline runs do not stream because the evaluator materialises the entire
 /// result set before formatting.
 ///
+/// The evaluator runs on the blocking pool under [`helios_sof::run_blocking`]:
+/// the request timeout can answer while it works, the run stops once this
+/// future is dropped, and its `repeat` traversals share one node budget.
+///
 /// `content_type` is `None` for `_format=fhir` (rendered via
 /// [`format_view_fhir_parameters`] rather than the flat-format pipeline);
 /// `wants_envelope` wraps a flat payload in a serialized `Binary` resource.
-fn execute_view_inline<S>(
+async fn execute_view_inline<S>(
     state: &AppState<S>,
     params: &RunQueryParams,
     body_params: &ExtractedRunParams,
@@ -844,7 +1255,9 @@ where
     // flat-format pipeline's `apply_pagination_to_result`.
     let Some(content_type) = content_type else {
         let mut processed =
-            process_view_definition(view_definition, bundle).map_err(map_sof_lib_error_to_rest)?;
+            helios_sof::run_blocking(move || process_view_definition(view_definition, bundle))
+                .await
+                .map_err(map_sof_lib_error_to_rest)?;
         if let Some(limit) = params.limit {
             processed.rows.truncate(limit);
         }
@@ -859,8 +1272,11 @@ where
         ));
     };
 
-    let body = run_view_definition_with_options(view_definition, bundle, content_type, options)
-        .map_err(map_sof_lib_error_to_rest)?;
+    let body = helios_sof::run_blocking(move || {
+        run_view_definition_with_options(view_definition, bundle, content_type, options)
+    })
+    .await
+    .map_err(map_sof_lib_error_to_rest)?;
 
     let (ct_header, response_format) = content_type_headers(content_type);
     let (ct_header, body) = if wants_envelope {
@@ -893,6 +1309,9 @@ fn content_type_headers(ct: ContentType) -> (&'static str, &'static str) {
     }
 }
 
+/// The largest `_limit` a ViewDefinition run accepts without `Prefer: peek`.
+pub(crate) const MAX_VIEW_LIMIT: usize = 10_000;
+
 /// Audit item #10: enforces the `1..=10000` `_limit` cap (matches
 /// sof-server). The spec leaves `_limit` unbounded; both binaries adopt
 /// the same deployment-policy safety cap so a client gets the same
@@ -904,9 +1323,9 @@ fn validate_limit(limit: Option<usize>) -> Result<(), RestError> {
                 message: "_limit parameter must be greater than 0".to_string(),
             });
         }
-        if n > 10000 {
+        if n > MAX_VIEW_LIMIT {
             return Err(RestError::BadRequest {
-                message: "_limit parameter cannot exceed 10000".to_string(),
+                message: format!("_limit parameter cannot exceed {MAX_VIEW_LIMIT}"),
             });
         }
     }
@@ -1132,7 +1551,13 @@ async fn streaming_ndjson_response(
                     if !send_ndjson_chunk(&tx, &mut pending).await {
                         return;
                     }
-                    stream.next().await
+                    // A statement can work for a long time between two rows:
+                    // stop as soon as the client is gone, so the row stream
+                    // is dropped and the runner ends the statement (#3778).
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        next = stream.next() => next,
+                    }
                 }
             };
             let Some(row) = next else { break };
@@ -1336,6 +1761,7 @@ fn channel_body_response(
 
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
+    response.extensions_mut().insert(RowStreamBody);
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -1343,6 +1769,120 @@ fn channel_body_response(
         response.headers_mut().insert("x-hfs-runner", v);
     }
     response
+}
+
+/// Response extension set by [`channel_body_response`]: the body is fed by a
+/// row stream that may hold a storage connection while it is being read.
+#[derive(Clone, Copy)]
+struct RowStreamBody;
+
+/// Ends a row-streamed response once its client has taken nothing for `idle`,
+/// or once `deadline` has passed (#3778).
+///
+/// The request timeout stops at the response head. Past it, a runner that
+/// reads from a pooled connection (SQLite, PostgreSQL) keeps that connection
+/// for as long as the body is being read, so a client that stops reading, or
+/// reads a trickle, would hold it without limit, and so would a statement
+/// that keeps working after its first rows.
+///
+/// The body is forwarded chunk by chunk through a one-chunk channel. When a
+/// chunk waits in it longer than `idle`, or `deadline` passes while the body
+/// is still open, the original body is dropped, which closes the row stream
+/// and returns the connection, and the response body ends with an error: the
+/// chunked transfer is aborted instead of looking complete. Waiting for the
+/// runner's next rows is not counted against `idle`, only against `deadline`.
+/// `deadline` is the request's time limit counted from the start of the
+/// handler; `None` sets no deadline. A response without the [`RowStreamBody`]
+/// mark is returned unchanged.
+///
+/// `idle` is not only an idle limit. The HTTP side takes the next chunk when
+/// the socket accepts more, which can be long after the client's last read,
+/// so a client that reads steadily but slowly is ended too (on loopback with
+/// a 30 s limit, a reader at 30 kB/s was ended and one at 60 kB/s was not).
+fn end_stalled_stream(
+    response: Response,
+    idle: std::time::Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> Response {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const READER_STALLED: u8 = 1;
+    const DEADLINE_PASSED: u8 = 2;
+
+    if response.extensions().get::<RowStreamBody>().is_none() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+    let ended = std::sync::Arc::new(AtomicU8::new(0));
+    let ended_flag = ended.clone();
+    tokio::spawn(async move {
+        let mut chunks = body.into_data_stream();
+        let expired = async move {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(expired);
+        let past_deadline = || {
+            warn!("ending a streamed SQL-on-FHIR response: the request's time limit has passed");
+            ended_flag.store(DEADLINE_PASSED, Ordering::Release);
+        };
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                _ = &mut expired => {
+                    past_deadline();
+                    return;
+                }
+                chunk = chunks.next() => chunk,
+            };
+            let Some(chunk) = chunk else { return };
+            let chunk = chunk.map_err(std::io::Error::other);
+            let sent = tokio::select! {
+                biased;
+                _ = &mut expired => {
+                    past_deadline();
+                    return;
+                }
+                sent = tokio::time::timeout(idle, tx.send(chunk)) => sent,
+            };
+            match sent {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    warn!(
+                        idle_secs = idle.as_secs(),
+                        "ending a streamed SQL-on-FHIR response: the client is not reading it"
+                    );
+                    ended_flag.store(READER_STALLED, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    });
+    let body_stream = futures::stream::unfold((rx, ended), |(mut rx, ended)| async move {
+        match rx.recv().await {
+            Some(chunk) => Some((chunk, (rx, ended))),
+            None => {
+                let message = match ended.swap(0, Ordering::AcqRel) {
+                    READER_STALLED => "the response was not read in time",
+                    DEADLINE_PASSED => {
+                        "the response was not complete within the request's time limit"
+                    }
+                    _ => return None,
+                };
+                Some((
+                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, message)),
+                    (rx, ended),
+                ))
+            }
+        }
+    })
+    .fuse();
+    Response::from_parts(parts, axum::body::Body::from_stream(body_stream))
 }
 
 /// Size of the chunks the columnar encoder hands to the response body.
@@ -1776,11 +2316,13 @@ fn effective_patient_group(
 
 /// Builds `ViewFilters` from query parameters. An unparsable `_since` is a
 /// `400`, never a dropped filter. `fhir_version` is the version the request
-/// named, if any (#2254).
+/// named, if any (#2254). `principal` limits the resource types the run
+/// reads through `resolve()` to those its token could read directly.
 fn build_filters(
     params: &RunQueryParams,
     body_extra: &ExtractedRunParams,
     fhir_version: Option<FhirVersion>,
+    principal: Option<&Principal>,
 ) -> Result<ViewFilters, RestError> {
     let since = params
         .since
@@ -1796,6 +2338,9 @@ fn build_filters(
         since,
         limit: params.limit,
         fhir_version,
+        local_base_url: None,
+        resolve_grant: super::authz::resolve_grant(principal),
+        slice: None,
     })
 }
 
@@ -1840,6 +2385,42 @@ mod tests {
 
     fn row_stream(rows: Vec<Result<Value, SofError>>) -> RowStream {
         Box::pin(futures::stream::iter(rows))
+    }
+
+    #[test]
+    fn vary_prefer_is_added_once_and_keeps_every_existing_line() {
+        let lines = |headers: &HeaderMap| -> Vec<String> {
+            headers
+                .get_all(header::VARY)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+
+        let mut headers = HeaderMap::new();
+        append_vary_prefer(&mut headers);
+        append_vary_prefer(&mut headers);
+        assert_eq!(lines(&headers), ["Prefer"]);
+
+        // Two lines, neither naming Prefer: both stay, and Prefer is added.
+        let mut headers = HeaderMap::new();
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        append_vary_prefer(&mut headers);
+        assert_eq!(lines(&headers), ["Origin", "Accept-Encoding", "Prefer"]);
+
+        // Prefer named on a later line, in another case: nothing is added.
+        let mut headers = HeaderMap::new();
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        headers.append(header::VARY, HeaderValue::from_static("Accept, prefer"));
+        append_vary_prefer(&mut headers);
+        assert_eq!(lines(&headers), ["Origin", "Accept, prefer"]);
+
+        // `*` already covers every request header.
+        let mut headers = HeaderMap::new();
+        headers.append(header::VARY, HeaderValue::from_static("*"));
+        append_vary_prefer(&mut headers);
+        assert_eq!(lines(&headers), ["*"]);
     }
 
     #[tokio::test]
@@ -2627,6 +3208,43 @@ mod tests {
         settle().await;
     }
 
+    /// The runner sent its first row and then works without yielding another:
+    /// only watching the body channel tells the streamer the client left.
+    #[tokio::test]
+    async fn streaming_ndjson_client_disconnect_drops_a_silent_row_stream() {
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let stream: RowStream = Box::pin(futures::stream::unfold(0usize, move |i| {
+            let _keep = &flag;
+            async move {
+                if i > 0 {
+                    std::future::pending::<()>().await;
+                }
+                Some((Ok(json!({ "a": 1 })), i + 1))
+            }
+        }));
+        let response = streaming_ndjson_response(stream, None).await.unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"{\"a\":1}\n");
+        drop(body);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "row stream still alive after the client disconnected"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
     async fn drain_stream_errors_on_row_error() {
         let stream = row_stream(vec![Ok(json!({ "a": 1 })), Err(SofError::Cancelled)]);
@@ -2900,5 +3518,165 @@ mod tests {
             .await
             .expect("clean stream should drain");
         assert_eq!(rows.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod stalled_stream_tests {
+    use super::*;
+    use std::time::Duration;
+
+    type Chunk = Result<axum::body::Bytes, std::io::Error>;
+
+    const IDLE: Duration = Duration::from_secs(5);
+
+    fn chunk(text: &'static str) -> Chunk {
+        Ok(axum::body::Bytes::from_static(text.as_bytes()))
+    }
+
+    fn streamed(depth: usize) -> (tokio::sync::mpsc::Sender<Chunk>, Response) {
+        streamed_until(depth, None)
+    }
+
+    /// As [`streamed`], with the request's time limit `limit` from now.
+    fn streamed_until(
+        depth: usize,
+        limit: Option<Duration>,
+    ) -> (tokio::sync::mpsc::Sender<Chunk>, Response) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(depth);
+        let response = channel_body_response(rx, "application/x-ndjson", None);
+        let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
+        (tx, end_stalled_stream(response, IDLE, deadline))
+    }
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// The producer goes silent after its first chunk and the client keeps
+    /// waiting: the body is ended at the deadline and the row stream closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_still_open_at_the_deadline_is_ended_and_the_row_stream_is_dropped() {
+        let (tx, response) = streamed_until(4, Some(LIMIT));
+        let mut body = response.into_body().into_data_stream();
+        tx.send(chunk("one")).await.unwrap();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"one");
+
+        let started = tokio::time::Instant::now();
+        let end = body.next().await.unwrap();
+        assert_eq!(
+            end.expect_err("the body must end as an aborted one")
+                .to_string(),
+            "the response was not complete within the request's time limit"
+        );
+        assert!(started.elapsed() >= LIMIT);
+        assert!(started.elapsed() < LIMIT + Duration::from_secs(1));
+        assert!(body.next().await.is_none());
+        tokio::time::timeout(Duration::from_secs(1), tx.closed())
+            .await
+            .expect("the producer side must see the stream closed at the deadline");
+    }
+
+    /// A reader that keeps up does not extend the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_is_being_read_is_ended_at_the_deadline_too() {
+        let (tx, response) = streamed_until(4, Some(LIMIT));
+        let mut body = response.into_body().into_data_stream();
+        tokio::spawn(async move {
+            while tx.send(chunk("row")).await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let mut aborted = false;
+        while let Some(item) = body.next().await {
+            if item.is_err() {
+                aborted = true;
+            }
+        }
+        assert!(aborted, "the body must end as an aborted one");
+        assert!(started.elapsed() <= LIMIT + Duration::from_secs(1));
+        assert!(started.elapsed() >= LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_ends_before_the_deadline_ends_cleanly() {
+        let (tx, response) = streamed_until(4, Some(LIMIT));
+        let mut body = response.into_body().into_data_stream();
+        tx.send(chunk("one")).await.unwrap();
+        drop(tx);
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"one");
+        assert!(body.next().await.is_none(), "the body must end cleanly");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_takes_nothing_is_ended_and_the_row_stream_is_dropped() {
+        let (tx, response) = streamed(4);
+        for text in ["one", "two", "three"] {
+            tx.send(chunk(text)).await.unwrap();
+        }
+        assert!(!tx.is_closed());
+
+        tokio::time::sleep(IDLE + Duration::from_secs(1)).await;
+        assert!(
+            tx.is_closed(),
+            "the producer side must see the stream closed once the reader stalls"
+        );
+
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"one");
+        assert!(
+            body.next().await.unwrap().is_err(),
+            "a stalled response must end as an aborted body, not a clean one"
+        );
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_keeps_reading_outlives_the_idle_limit() {
+        let (tx, response) = streamed(4);
+        let mut body = response.into_body().into_data_stream();
+        for text in ["one", "two", "three", "four"] {
+            tx.send(chunk(text)).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let got = body.next().await.unwrap().unwrap();
+            assert_eq!(&got[..], text.as_bytes());
+        }
+        drop(tx);
+        assert!(body.next().await.is_none(), "the body must end cleanly");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_producer_is_not_counted() {
+        let (tx, response) = streamed(4);
+        let mut body = response.into_body().into_data_stream();
+        tokio::spawn(async move {
+            tokio::time::sleep(IDLE * 4).await;
+            let _ = tx.send(chunk("late")).await;
+        });
+        let got = body.next().await.unwrap().unwrap();
+        assert_eq!(&got[..], b"late");
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_response_closes_the_row_stream_while_the_producer_is_idle() {
+        let (tx, response) = streamed(4);
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(1), tx.closed())
+            .await
+            .expect("the producer side must see the disconnect");
+    }
+
+    #[tokio::test]
+    async fn a_response_that_is_not_row_streamed_is_returned_unchanged() {
+        let response = Response::new(axum::body::Body::from("a,b"));
+        let response = end_stalled_stream(response, IDLE, None);
+        assert!(response.extensions().get::<RowStreamBody>().is_none());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"a,b");
     }
 }

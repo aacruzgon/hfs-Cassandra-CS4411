@@ -374,6 +374,12 @@ impl ResourceStorage for IndexingSubmitJobs {
         self.inner.sof_terminology_store()
     }
 
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>> {
+        self.inner.subscription_authority_store()
+    }
+
     async fn count_by_types(
         &self,
         tenant: &TenantContext,
@@ -893,6 +899,14 @@ impl SubmitWorkerStorage for IndexingSubmitJobs {
         self.inner.checkpoint_after_file().await;
     }
 
+    async fn begin_bulk_ingest(&self, estimated_resources: Option<u64>) -> StorageResult<bool> {
+        self.inner.begin_bulk_ingest(estimated_resources).await
+    }
+
+    async fn end_bulk_ingest(&self) -> StorageResult<()> {
+        self.inner.end_bulk_ingest().await
+    }
+
     // The #1125 rebuild ledger lives on the inner store's manifest rows. The
     // trait defaults are no-ops, so without these forwards a marker set when
     // the sink rejected a type would be dropped, and a restart would never
@@ -1008,6 +1022,10 @@ impl SubmitWorkerStorage for IndexingSubmitJobs {
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
         self.inner.count_active_submissions(tenant).await
+    }
+
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        self.inner.count_active_submissions_all_tenants().await
     }
 
     async fn list_expired_submissions(

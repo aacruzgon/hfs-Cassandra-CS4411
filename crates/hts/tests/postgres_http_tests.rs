@@ -722,12 +722,11 @@ async fn import_non_bundle_returns_400() {
 }
 
 /// A chunked import into a running server with `?defer_closure=true` leaves
-/// `concept_closure` empty, and `?finalize=true` rebuilds it. Same scenario as the SQLite test in
-/// `operations::import_bundle`, but the symptom differs per backend: PostgreSQL
-/// answers `$subsumes` from a recursive CTE over `concept_hierarchy`, so it is
-/// unaffected there; what reads the closure on PostgreSQL is the `is-a`
-/// ValueSet path, so the implicit `?fhir_vs=isa/A` expansion is what goes
-/// empty. `$subsumes` is asserted alongside to document that difference.
+/// `concept_closure` outdated, and `?finalize=true` rebuilds it. Same scenario as
+/// the SQLite test in `operations::import_bundle`. PostgreSQL answers `$subsumes`
+/// from a recursive CTE over `concept_hierarchy`, and the implicit
+/// `?fhir_vs=isa/A` expansion does the same until the closure is rebuilt, so
+/// neither misses the last chunk in the meantime.
 #[tokio::test(flavor = "multi_thread")]
 async fn import_finalize_rebuilds_closure_dropped_by_a_chunked_import() {
     // Own database: any other test's `TestAppPg::new` would rebuild the
@@ -802,11 +801,10 @@ async fn import_finalize_rebuilds_closure_dropped_by_a_chunked_import() {
 
     assert_eq!(
         isa_members(&app, &sys).await,
-        ["A", "A.0"],
-        "the closure chunk 2 built is kept until finalize; A.1 is not in it yet"
+        ["A", "A.0", "A.1"],
+        "A.1 is not in the closure yet, which is kept until finalize"
     );
-    // Unaffected on PostgreSQL: walks concept_hierarchy, not the closure.
-    assert_eq!(subsumes(&app, &sys, "A", "A.0").await, "subsumes");
+    assert_eq!(subsumes(&app, &sys, "A", "A.1").await, "subsumes");
 
     let (status, body) = app.post_fhir("/import?finalize=true", chunk("")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1041,6 +1039,78 @@ async fn expand_tree_with_count_is_subject_to_the_limit() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// A `count` larger than the limit does not switch the limit off. The header
+/// sets the limit to two codes for these requests; the ECL is-a value set
+/// has three (limb, arm, leg).
+#[tokio::test(flavor = "multi_thread")]
+async fn expand_count_above_the_limit_is_lowered_to_the_limit() {
+    let app = TestAppPg::new().await;
+    app.import_bundle_ok(bundles::ecl_bundle()).await;
+
+    let request = |paging: &[(&str, u64)]| {
+        let mut parameter = vec![
+            serde_json::json!({"name": "url", "valueUri": bundles::ECL_ISA_VS_URL}),
+            serde_json::json!({"name": "hierarchical", "valueBoolean": false}),
+        ];
+        for (name, value) in paging {
+            parameter.push(serde_json::json!({"name": name, "valueInteger": value}));
+        }
+        serde_json::json!({"resourceType": "Parameters", "parameter": parameter}).to_string()
+    };
+    let codes = |body: &serde_json::Value| -> Vec<String> {
+        body["expansion"]["contains"]
+            .as_array()
+            .map(|contains| {
+                contains
+                    .iter()
+                    .filter_map(|entry| entry["code"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let limit = ("x-too-costly-threshold", "2");
+
+    // No `count`: the whole expansion is over the limit.
+    let (status, body) = app
+        .post_fhir_with_header("/ValueSet/$expand", request(&[]), limit)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // A `count` over the limit is served as a page of the limit's size.
+    let (status, body) = app
+        .post_fhir_with_header(
+            "/ValueSet/$expand",
+            request(&[("count", u64::from(u32::MAX))]),
+            limit,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(codes(&body).len(), 2, "{body}");
+    let echoed = body["expansion"]["parameter"]
+        .as_array()
+        .and_then(|parameters| parameters.iter().find(|p| p["name"] == "count"))
+        .and_then(|p| p["valueInteger"].as_u64());
+    assert_eq!(echoed, Some(2), "{body}");
+
+    // A `count` within the limit still pages through the larger expansion.
+    let mut seen = Vec::new();
+    for offset in 0..3 {
+        let (status, body) = app
+            .post_fhir_with_header(
+                "/ValueSet/$expand",
+                request(&[("count", 1), ("offset", offset)]),
+                limit,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let page = codes(&body);
+        assert_eq!(page.len(), 1, "{body}");
+        seen.extend(page);
+    }
+    seen.sort();
+    assert_eq!(seen, ["arm", "leg", "limb"]);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1565,9 +1635,8 @@ mod vcl {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn vcl_expand_self_importing_value_set_is_rejected() {
-        // PostgreSQL turns a cyclic include into `VsInvalid` rather than the
-        // warning + empty set SQLite produces. The type-level `$expand`
-        // handler renders that message as 422 (`vs-invalid`).
+        // A cyclic include is a circular reference on both backends: 422
+        // with issue code `processing` and `vs-invalid`.
         let app = app().await;
         let (status, body) = expand_with(
             &app,
@@ -1752,5 +1821,424 @@ mod vcl {
             .map(|v| result_of(&v["resource"]))
             .collect();
         assert_eq!(results, [Some(true), Some(false)], "{out}");
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Unknown modifier extensions and implicit rules (issue #4125)
+// ═══════════════════════════════════════════════════════════════════════════════
+//
+// Each test has a database of its own: the index of refused resources covers
+// the whole database, and these tests import hierarchies, whose closure
+// rebuild the tests on the shared database must not observe.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_stored_resources_are_refused_on_use() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::stored_resources_are_refused_on_use(
+        app.router(),
+        "http://pg-modifiers.example/stored",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_write_changes_the_verdict() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::a_write_changes_the_verdict(
+        app.router(),
+        "http://pg-modifiers.example/write",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_request_resources_are_refused_on_use() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::request_resources_are_refused_on_use(
+        app.router(),
+        "http://pg-modifiers.example/request",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_translate_without_a_url_leaves_refused_maps_out() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::translate_without_a_url_leaves_refused_maps_out(
+        app.router(),
+        "http://pg-modifiers.example/translate",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_stored_value_set_with_a_refused_supplement_is_refused() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::a_stored_value_set_with_a_refused_supplement_is_refused(
+        app.router(),
+        "http://pg-modifiers.example/supplement",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_refused_global_supplement_is_left_out() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::a_refused_global_supplement_is_left_out(
+        app.router(),
+        "http://pg-modifiers.example/global",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_text_equal_to_a_refused_url_is_not_a_reference() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::text_equal_to_a_refused_url_is_not_a_reference(
+        app.router(),
+        "http://pg-modifiers.example/text",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_the_check_costs_a_bounded_number_of_statements() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::the_check_costs_a_bounded_number_of_statements(
+        app.router(),
+        "http://pg-modifiers.example/cost",
+        &|| app.refused_index_statements(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_names_in_the_request_do_not_weaken_the_check() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::names_in_the_request_do_not_weaken_the_check(
+        app.router(),
+        "http://pg-modifiers.example/names",
+        &|| app.refused_index_memo(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_stored_expansion_does_not_stand_in_for_a_refused_resource() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::a_stored_expansion_does_not_stand_in_for_a_refused_resource(
+        app.router(),
+        "http://pg-modifiers.example/stored-expansion",
+    )
+    .await;
+}
+
+/// A database written before the `use_refusal` column existed is assessed
+/// when a server opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_database_from_before_the_column_is_assessed_on_open() {
+    let url = TestAppPg::isolated_database_url().await;
+    let app = TestAppPg::connect(&url).await;
+    let ns = "http://pg-modifiers.example/upgrade";
+    common::modifier_scenarios::stored_resources_are_refused_on_use(app.router(), ns).await;
+
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect to the isolated database");
+    tokio::spawn(connection);
+    for table in ["code_systems", "value_sets", "concept_maps"] {
+        client
+            .batch_execute(&format!("ALTER TABLE {table} DROP COLUMN use_refusal"))
+            .await
+            .expect("drop the column");
+    }
+
+    let reopened = TestAppPg::connect(&url).await;
+    let lookup = TestAppPg::params(&[
+        ("system", "valueUri", &format!("{ns}/cs")),
+        ("code", "valueCode", "a"),
+    ]);
+    let (status, body) = reopened.post_fhir("/CodeSystem/$lookup", lookup).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["issue"][0]["code"], "business-rule", "{body}");
+    let lookup = TestAppPg::params(&[
+        ("system", "valueUri", &format!("{ns}/clean")),
+        ("code", "valueCode", "a"),
+    ]);
+    let (status, body) = reopened.post_fhir("/CodeSystem/$lookup", lookup).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A session that holds a table when the server starts does not fail the
+/// start: adding the column waits a bounded time, gives way and tries again.
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_the_column_is_added_once_a_session_holding_the_table_lets_go() {
+    let url = TestAppPg::isolated_database_url().await;
+    drop(TestAppPg::connect(&url).await);
+
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect to the isolated database");
+    tokio::spawn(connection);
+    client
+        .batch_execute("ALTER TABLE concept_maps DROP COLUMN use_refusal")
+        .await
+        .expect("drop the column");
+    // Its own batch: in one with the `ALTER TABLE`, `BEGIN` would take the
+    // drop into the transaction and leave it uncommitted.
+    client
+        .batch_execute("BEGIN; LOCK TABLE concept_maps IN ACCESS SHARE MODE")
+        .await
+        .expect("hold the table");
+    let held = std::time::Duration::from_secs(4);
+    let holder = tokio::spawn(async move {
+        tokio::time::sleep(held).await;
+        client.batch_execute("COMMIT").await.expect("let go");
+        client
+    });
+
+    let started = std::time::Instant::now();
+    let _reopened = TestAppPg::connect(&url).await;
+    assert!(started.elapsed() >= held, "{:?}", started.elapsed());
+    let client = holder.await.unwrap();
+    let indexes: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_indexes WHERE tablename = 'concept_maps'
+               AND indexname IN ('idx_concept_maps_use_refusal', 'idx_concept_maps_unassessed')",
+            &[],
+        )
+        .await
+        .expect("count the indexes")
+        .get(0);
+    assert_eq!(indexes, 2);
+}
+
+// ── The answer of ConceptMap/$translate (#4129) ───────────────────────────────
+//
+// The PostgreSQL twins of `tests/translate_answer.rs`. Each test has a
+// database of its own: a `$translate` that names no map searches every map
+// in the database.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_matches_have_the_parts_of_the_version_served() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::matches_have_the_parts_of_the_version_served(
+        app.router(),
+        "http://pg-translate.example/a",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_the_request_is_read_in_both_spellings() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::the_request_is_read_in_both_spellings(
+        app.router(),
+        "http://pg-translate.example/b",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_a_named_map_says_why_it_gives_no_translation() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::a_named_map_says_why_it_gives_no_translation(
+        app.router(),
+        "http://pg-translate.example/c",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_unmapped_codes_and_delegation() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::unmapped_codes_and_delegation(
+        app.router(),
+        "http://pg-translate.example/d",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_reverse_translation() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::reverse_translation(app.router(), "http://pg-translate.example/e")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_every_coding_of_a_codeable_concept_is_translated() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::every_coding_of_a_codeable_concept_is_translated(
+        app.router(),
+        "http://pg-translate.example/f",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_groups_per_version_and_the_version_of_a_coding() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::groups_per_version_and_the_version_of_a_coding(
+        app.router(),
+        "http://pg-translate.example/l",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_a_scope_is_skipped_only_when_it_cannot_be_evaluated() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::a_scope_is_skipped_only_when_it_cannot_be_evaluated(
+        app.router(),
+        "http://pg-translate.example/m",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_the_limits_are_those_of_the_request() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::the_limits_are_those_of_the_request(
+        app.router(),
+        "http://pg-translate.example/j",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_value_sets_in_place_of_codes() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::value_sets_in_place_of_codes(
+        app.router(),
+        "http://pg-translate.example/g",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_a_map_written_in_r4() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::a_map_written_in_r4(app.router(), "http://pg-translate.example/h")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_a_batch_entry_gets_the_same_answer() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::a_batch_entry_gets_the_same_answer(
+        app.router(),
+        "http://pg-translate.example/i",
+    )
+    .await;
+}
+
+/// A database written before `$translate` stored the groups of a map: a
+/// server that opens it adds them from the stored resources, and the maps
+/// answer as freshly imported ones do. A map with no stored resource keeps
+/// its element rows and gets the groups they show.
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_a_database_from_before_the_groups_were_stored_is_indexed_on_open() {
+    use common::translate_scenarios as scenarios;
+
+    let url = TestAppPg::isolated_database_url().await;
+    let app = TestAppPg::connect(&url).await;
+    let names = scenarios::Names::new("http://pg-translate.example/old-db");
+    scenarios::import(app.router(), &scenarios::resources(&names)).await;
+    let before = scenarios::answers(app.router(), &names).await;
+    drop(app);
+
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect to the isolated database");
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "DROP TABLE concept_map_groups;
+             DROP INDEX IF EXISTS idx_concept_maps_unindexed;
+             DROP INDEX IF EXISTS idx_map_elements_source_code;
+             DROP INDEX IF EXISTS idx_map_elements_target_code;
+             DELETE FROM concept_map_elements WHERE target_code = '' OR source_code = '';
+             ALTER TABLE concept_map_elements DROP COLUMN extra;
+             ALTER TABLE concept_maps DROP COLUMN groups_indexed;
+             UPDATE concept_maps SET source_uri = NULL, target_uri = NULL;
+             INSERT INTO concept_maps (id, url, version, status, created_at)
+             VALUES ('bare', 'http://pg-translate.example/old-db/cm/bare', '1', 'active',
+                     '2024-01-01');
+             INSERT INTO concept_map_elements
+                 (map_id, source_system, source_code, target_system, target_code, equivalence)
+             VALUES ('bare', 'http://pg-translate.example/old-db/cs/bare', 'b1',
+                     'http://pg-translate.example/old-db/cs/target', 't1', 'equivalent');",
+        )
+        .await
+        .expect("turn the database into an older one");
+
+    let reopened = TestAppPg::connect(&url).await;
+    let after = scenarios::answers(reopened.router(), &names).await;
+    assert_eq!(before.len(), after.len());
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(before, after);
+    }
+
+    let (status, body) = reopened
+        .post_fhir(
+            "/ConceptMap/$translate",
+            TestAppPg::params(&[
+                (
+                    "system",
+                    "valueUri",
+                    "http://pg-translate.example/old-db/cs/bare",
+                ),
+                ("code", "valueCode", "b1"),
+            ]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.to_string()
+            .contains("http://pg-translate.example/old-db/cm/bare|1"),
+        "{body}"
+    );
+
+    let row = client
+        .query_one(
+            "SELECT (SELECT count(*) FROM concept_maps WHERE groups_indexed IS NULL),
+                    (SELECT count(*) FROM concept_map_groups WHERE map_id = 'bare'),
+                    (SELECT count(*) FROM pg_indexes
+                      WHERE indexname IN ('idx_map_elements_source_code',
+                                          'idx_map_elements_target_code',
+                                          'idx_concept_maps_unindexed'))",
+            &[],
+        )
+        .await
+        .expect("read the migrated state");
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2)
+        ),
+        (0, 1, 3)
+    );
+    drop(reopened);
+
+    // A table keyed by the two systems alone, as a build before #4262 made
+    // it, held one row for groups that differ in version: it is replaced
+    // and every map indexed again.
+    client
+        .batch_execute(
+            "DROP TABLE concept_map_groups;
+             CREATE TABLE concept_map_groups (
+                 map_id TEXT NOT NULL, source_system TEXT NOT NULL, target_system TEXT NOT NULL,
+                 source_version TEXT, target_version TEXT, unmapped TEXT,
+                 PRIMARY KEY (map_id, source_system, target_system));",
+        )
+        .await
+        .expect("put the earlier form of the table back");
+    let reopened = TestAppPg::connect(&url).await;
+    let again = scenarios::answers(reopened.router(), &names).await;
+    for (before, again) in before.iter().zip(&again) {
+        assert_eq!(before, again);
     }
 }

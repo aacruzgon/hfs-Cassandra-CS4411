@@ -101,6 +101,9 @@ fn declared_fields(ctx: Ctx) -> BTreeSet<String> {
             choice_of: Some(String::new()),
             fixed: Some(Value::Null),
             pattern: Some(Value::Null),
+            max_length: Some(0),
+            min_value: Some(Value::Null),
+            max_value: Some(Value::Null),
             binding: Some(Binding {
                 value_set: String::new(),
                 strength: None,
@@ -119,6 +122,7 @@ fn declared_fields(ctx: Ctx) -> BTreeSet<String> {
             short: Some(String::new()),
             regex: Some(String::new()),
             context: Some(Vec::new()),
+            element_part: Some(Arc::new(FhirSchema::default())),
         }),
         Ctx::Binding => keys_of(&Binding {
             value_set: String::new(),
@@ -166,7 +170,16 @@ fn expected_absent(ctx: Ctx) -> BTreeSet<String> {
         // treats "not an array" as "must be singular" (`engine/walk.rs`) —
         // stricter than the format's tri-state, so nothing is lost on packs we
         // generate ourselves.
-        Ctx::Schema => &["scalar"],
+        //
+        // `maxLength`, `minValue` and `maxValue` appear in the core spec only
+        // on primitive `.value` elements (the `integer` / `integer64` ranges,
+        // the 1 MiB `string` length), which the primitive converter does not
+        // carry. The engine's primitive checks enforce the integer ranges; the
+        // string length is not enforced. Profiles set them.
+        //
+        // `elementPart` comes from a snapshot that expands a primitive into
+        // `id` / `extension` / `value`, which the core spec never does.
+        Ctx::Schema => &["scalar", "maxLength", "minValue", "maxValue", "elementPart"],
         // Unexercised rather than unimplemented: the core spec bundles contain
         // no re-slicing, so an IG corpus would be needed to cover these.
         // (`order` used to live here — the converter now emits it under
@@ -215,6 +228,7 @@ impl Observed {
                         self.walk(Ctx::Schema, schema, &format!("{here}[{name}]"));
                     }
                 }
+                (Ctx::Schema, "elementPart") => self.walk(Ctx::Schema, child, &here),
                 (Ctx::Schema, "binding") => self.walk(Ctx::Binding, child, &here),
                 (Ctx::Schema, "constraints") => {
                     for (key, constraint) in child.as_object().into_iter().flatten() {

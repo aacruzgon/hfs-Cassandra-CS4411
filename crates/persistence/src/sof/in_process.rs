@@ -17,25 +17,35 @@
 //! `JoinHandle` is watched by [`watch_row_producer`](crate::core::sof_runner::watch_row_producer)
 //! so a panic reaches the consumer as an `Err` item instead of a silent end
 //! of stream.
+//!
+//! The engine runs under [`helios_sof::RunLimits`] (#3776). Dropping the row
+//! stream cancels them, so a run whose request timed out or whose client went
+//! away stops inside the chunk it is evaluating, not only between chunks. The
+//! limits also bound the row combinations one resource may expand to.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use helios_fhir::FhirVersion;
 use helios_sof::{
-    CompartmentFilter, PreparedViewDefinition, ResourceChunk, compartment_reference_ids,
-    parse_view_definition_for_version,
+    CompartmentFilter, MAX_ROW_COMBINATIONS_PER_RESOURCE, PreparedViewDefinition, ResourceChunk,
+    RunLimits, compartment_reference_ids, parse_view_definition_for_version, with_run_limits,
 };
 use serde_json::{Map, Value};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::core::sof_runner::{
-    ROW_BATCH_SIZE, RowStream, SofError, SofRunner, ViewFilters, ViewRow, row_batch_channel,
-    row_stream, watch_row_producer,
+    PageBound, ROW_BATCH_SIZE, ResolveGrant, RowStream, SofError, SofRunner, ViewFilters, ViewRow,
+    ViewSlice, row_batch_channel, row_stream, watch_row_producer,
 };
-use crate::sof::reference_resolver::{StorageReferenceResolver, collect_missing_references};
+use crate::sof::reference_resolver::{StorageReferenceResolver, collect_missing_references_under};
 use crate::tenant::TenantContext;
 
 /// Number of resources handed to the engine per [`PreparedViewDefinition::process_chunk`]
@@ -152,6 +162,64 @@ pub trait ResourceScan: Send + Sync {
             Some(version) => Err(version_filter_unsupported(version)),
         }
     }
+
+    /// Like [`read_resources_of_version`](Self::read_resources_of_version),
+    /// carrying an optional time budget so backends with server-side timeouts
+    /// (such as MongoDB `maxTimeMS`) bound supporting Patient/Group lookups.
+    async fn read_resources_of_version_budgeted(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        ids: &[String],
+        version: Option<FhirVersion>,
+        _budget: Option<Duration>,
+    ) -> Result<Vec<Value>, SofError> {
+        self.read_resources_of_version(tenant, resource_type, ids, version)
+            .await
+    }
+
+    /// Whether this scan supports bounded slice peeks via
+    /// [`page_bound`](Self::page_bound) and [`scan_range`](Self::scan_range).
+    ///
+    /// Defaults to `false`. Implementations without a genuine bounded range
+    /// scan MUST leave this `false` so callers never fall back to a silent
+    /// full read.
+    fn supports_slices(&self) -> bool {
+        false
+    }
+
+    /// Returns the next page of up to `max` live resources of `resource_type`
+    /// after cursor `after` (`""` starts from the beginning), in the backend's
+    /// slice order, honouring `budget` when set.
+    async fn page_bound(
+        &self,
+        _tenant: &TenantContext,
+        _resource_type: &str,
+        _after: &str,
+        _max: usize,
+        _budget: Option<Duration>,
+    ) -> Result<PageBound, SofError> {
+        Err(SofError::Uncompilable {
+            reason: "this resource scan does not support slice peeks".to_string(),
+        })
+    }
+
+    /// Streams live resources of `resource_type` whose slice cursor lies in
+    /// `(after, through]` in the backend's slice order, restricted to `version`
+    /// when `Some` and honouring `budget` when set.
+    async fn scan_range(
+        &self,
+        _tenant: &TenantContext,
+        _resource_type: &str,
+        _version: Option<FhirVersion>,
+        _after: &str,
+        _through: &str,
+        _budget: Option<Duration>,
+    ) -> Result<ResourceStream, SofError> {
+        Err(SofError::Uncompilable {
+            reason: "this resource scan does not support slice peeks".to_string(),
+        })
+    }
 }
 
 /// The refusal of a [`ResourceScan`] that cannot restrict a read to one
@@ -175,6 +243,10 @@ pub struct InProcessSofRunner {
     /// (tenant-scoped) and folded into the FHIRPath resolution pool for that
     /// batch. When `None`, `resolve()` falls back to in-scope resolution only.
     resolver: Option<Arc<dyn StorageReferenceResolver>>,
+    /// Optional per-run time budget installed by [`SofRunner::with_statement_timeout`].
+    statement_timeout: Option<Duration>,
+    /// Row combinations the engine may build for one resource (#3776).
+    max_row_combinations: usize,
 }
 
 impl InProcessSofRunner {
@@ -192,7 +264,15 @@ impl InProcessSofRunner {
             fhir_version,
             runner_name,
             resolver: None,
+            statement_timeout: None,
+            max_row_combinations: MAX_ROW_COMBINATIONS_PER_RESOURCE,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_row_combinations(mut self, max_row_combinations: usize) -> Self {
+        self.max_row_combinations = max_row_combinations;
+        self
     }
 
     /// Enables storage-backed `resolve()`: relative `Type/id` references in the
@@ -312,14 +392,67 @@ impl ResourceScan for JobScanCache {
             .read_resources_of_version(tenant, resource_type, ids, version)
             .await
     }
+
+    async fn read_resources_of_version_budgeted(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        ids: &[String],
+        version: Option<FhirVersion>,
+        budget: Option<Duration>,
+    ) -> Result<Vec<Value>, SofError> {
+        self.inner
+            .read_resources_of_version_budgeted(tenant, resource_type, ids, version, budget)
+            .await
+    }
+
+    fn supports_slices(&self) -> bool {
+        false
+    }
+
+    async fn page_bound(
+        &self,
+        _tenant: &TenantContext,
+        _resource_type: &str,
+        _after: &str,
+        _max: usize,
+        _budget: Option<Duration>,
+    ) -> Result<PageBound, SofError> {
+        Err(SofError::Uncompilable {
+            reason: "export job scan cache does not support slice peeks".to_string(),
+        })
+    }
+
+    async fn scan_range(
+        &self,
+        _tenant: &TenantContext,
+        _resource_type: &str,
+        _version: Option<FhirVersion>,
+        _after: &str,
+        _through: &str,
+        _budget: Option<Duration>,
+    ) -> Result<ResourceStream, SofError> {
+        Err(SofError::Uncompilable {
+            reason: "export job scan cache does not support slice peeks".to_string(),
+        })
+    }
 }
 
 /// Maps a `helios_sof` engine error onto the persistence-layer [`SofError`].
 ///
 /// Structural/validation problems and the spec's absent-target case become
-/// `InvalidViewDefinition` (surfaced as a 4xx); everything else is a runtime
-/// backend error.
+/// `InvalidViewDefinition` (surfaced as a 4xx); cancellation caused by an
+/// expired [`RunLimits`] deadline becomes [`SofError::Timeout`]; everything
+/// else is a runtime backend error.
 fn map_engine_error(e: helios_sof::SofError) -> SofError {
+    map_engine_error_with_limits(e, None, "in-process")
+}
+
+fn map_engine_error_with_limits(
+    e: helios_sof::SofError,
+    limits: Option<&RunLimits>,
+    runner_name: &str,
+) -> SofError {
     use helios_sof::SofError as E;
     match e {
         E::InvalidViewDefinition(m) => SofError::InvalidViewDefinition(m),
@@ -327,7 +460,75 @@ fn map_engine_error(e: helios_sof::SofError) -> SofError {
         // A path the view's author wrote that FHIRPath rejects is a problem with
         // the ViewDefinition, not a backend failure.
         E::FhirPathError(m) => SofError::InvalidViewDefinition(m),
+        E::Cancelled => {
+            if limits.is_some_and(RunLimits::is_timed_out) {
+                SofError::Timeout(format!("{runner_name} view run timed out"))
+            } else {
+                SofError::Cancelled
+            }
+        }
         other => SofError::Backend(other.to_string()),
+    }
+}
+
+/// Computes the remaining time until `deadline`, or returns [`SofError::Timeout`]
+/// if the deadline has already elapsed.
+fn remaining_budget(
+    deadline: Option<Instant>,
+    runner_name: &str,
+) -> Result<Option<Duration>, SofError> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(Some(rem)),
+        _ => Err(SofError::Timeout(format!(
+            "{runner_name} view run timed out"
+        ))),
+    }
+}
+
+/// Awaits either `limits.is_cancelled()` (already true) or the next signal on
+/// `notify`, registering the waiter before checking the flag so no wakeup can
+/// be lost between the check and the await.
+async fn wait_cancelled(limits: &RunLimits, notify: &Notify) {
+    let mut notified = std::pin::pin!(notify.notified());
+    notified.as_mut().enable();
+    if limits.is_cancelled() {
+        return;
+    }
+    notified.await;
+}
+
+/// Drop guard attached to the returned [`RowStream`]: dropping the stream
+/// cancels [`RunLimits`], wakes the scan task so in-flight storage reads stop
+/// immediately, and aborts the deadline timer task if one is running.
+struct RunCancelGuard {
+    limits: Arc<RunLimits>,
+    notify: Arc<Notify>,
+    timer: Option<JoinHandle<()>>,
+}
+
+impl Drop for RunCancelGuard {
+    fn drop(&mut self) {
+        self.limits.cancel();
+        self.notify.notify_waiters();
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+    }
+}
+
+struct GuardedRowStream {
+    inner: RowStream,
+    _guard: RunCancelGuard,
+}
+
+impl futures::Stream for GuardedRowStream {
+    type Item = Result<ViewRow, SofError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
     }
 }
 
@@ -342,20 +543,31 @@ fn row_to_view_row(columns: &[String], values: &[Option<Value>]) -> ViewRow {
     Value::Object(obj)
 }
 
-/// Pre-resolves references found in `resources` against `resolver` (if any).
+/// Pre-resolves references found in `resources` against `resolver` (if any),
+/// including absolute references under `local_base_url`.
 ///
 /// Called from the async scan task once per batch, before sending to the
 /// blocking engine task. When `resolver` is `None` this is a no-op.
+///
+/// With a `grant`, only references to a resource type it permits reach the
+/// resolver. The others are dropped before any read and before the resolver's
+/// fan-out cap is applied, so they stay unresolved as a reference to a
+/// missing resource does.
 async fn resolve_batch_external(
     resolver: &Option<Arc<dyn StorageReferenceResolver>>,
+    grant: Option<&ResolveGrant>,
     tenant: &TenantContext,
     fhir_version: FhirVersion,
+    local_base_url: Option<&str>,
     resources: &[Value],
 ) -> Result<Vec<Value>, SofError> {
     let Some(r) = resolver else {
         return Ok(Vec::new());
     };
-    let refs = collect_missing_references(resources);
+    let mut refs = collect_missing_references_under(resources, local_base_url);
+    if let Some(grant) = grant {
+        refs.retain(|(resource_type, _)| grant.permits(resource_type));
+    }
     if refs.is_empty() {
         return Ok(Vec::new());
     }
@@ -377,7 +589,57 @@ impl SofRunner for InProcessSofRunner {
             fhir_version: self.fhir_version,
             runner_name: self.runner_name,
             resolver: self.resolver.clone(),
+            statement_timeout: self.statement_timeout,
+            max_row_combinations: self.max_row_combinations,
         }))
+    }
+
+    fn with_statement_timeout(&self, budget: Duration) -> Option<Arc<dyn SofRunner>> {
+        Some(Arc::new(InProcessSofRunner {
+            scan: Arc::clone(&self.scan),
+            fhir_version: self.fhir_version,
+            runner_name: self.runner_name,
+            resolver: self.resolver.clone(),
+            statement_timeout: Some(budget),
+            max_row_combinations: self.max_row_combinations,
+        }))
+    }
+
+    fn supports_slices(&self) -> bool {
+        self.scan.supports_slices()
+    }
+
+    async fn peek_page_bound(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        after: &str,
+        max: usize,
+    ) -> Result<PageBound, SofError> {
+        if !self.scan.supports_slices() {
+            return Err(SofError::Uncompilable {
+                reason: format!(
+                    "the {} runner does not support slice peeks",
+                    self.runner_name
+                ),
+            });
+        }
+        match self.statement_timeout {
+            Some(budget) => tokio::time::timeout(
+                budget,
+                self.scan
+                    .page_bound(tenant, resource_type, after, max, Some(budget)),
+            )
+            .await
+            .map_err(|_| {
+                SofError::Timeout(format!("{} peek_page_bound timed out", self.runner_name))
+            })?,
+            None => {
+                self.scan
+                    .page_bound(tenant, resource_type, after, max, None)
+                    .await
+            }
+        }
     }
 
     async fn run_view(
@@ -386,6 +648,23 @@ impl SofRunner for InProcessSofRunner {
         view_definition: Value,
         filters: ViewFilters,
     ) -> Result<RowStream, SofError> {
+        if let Some(ViewSlice::Ids(_)) = &filters.slice {
+            return Err(SofError::Uncompilable {
+                reason: format!(
+                    "the {} runner does not support cohort ID slices",
+                    self.runner_name
+                ),
+            });
+        }
+        if filters.slice.is_some() && !self.scan.supports_slices() {
+            return Err(SofError::Uncompilable {
+                reason: format!(
+                    "the {} runner does not support slice peeks",
+                    self.runner_name
+                ),
+            });
+        }
+        let deadline = self.statement_timeout.map(|b| Instant::now() + b);
         let uses_resolve = view_uses_resolve(&view_definition);
         // A client-named version (#2254) is both what the run reads — only
         // resources stored under it — and what it parses them, the view and
@@ -395,7 +674,10 @@ impl SofRunner for InProcessSofRunner {
         let run_version = read_version.unwrap_or(self.fhir_version);
         let view = parse_view_definition_for_version(view_definition, run_version)
             .map_err(map_engine_error)?;
-        let prepared = PreparedViewDefinition::new(view).map_err(map_engine_error)?;
+        let mut prepared = PreparedViewDefinition::new(view).map_err(map_engine_error)?;
+        if let Some(base_url) = filters.local_base_url.as_deref() {
+            prepared = prepared.with_local_base_url(base_url);
+        }
         let resource_type = prepared.target_resource_type().to_string();
 
         debug!(
@@ -412,44 +694,128 @@ impl SofRunner for InProcessSofRunner {
         // the number of filter references, not to the corpus. Scanning the two
         // types instead would be unbounded for a Patient-target view and would
         // read the target type twice (#1453).
-        let compartment_filter: Option<CompartmentFilter> = if !filters.patient.is_empty()
-            || !filters.group.is_empty()
+        let compartment_filter: Option<CompartmentFilter> =
+            if !filters.patient.is_empty() || !filters.group.is_empty() {
+                let mut supporting: Vec<Value> = Vec::new();
+                for (refs, supporting_type) in
+                    [(&filters.patient, "Patient"), (&filters.group, "Group")]
+                {
+                    let ids = compartment_reference_ids(refs, supporting_type);
+                    if !ids.is_empty() {
+                        let rem = remaining_budget(deadline, self.runner_name)?;
+                        let read_fut = self.scan.read_resources_of_version_budgeted(
+                            tenant,
+                            supporting_type,
+                            &ids,
+                            read_version,
+                            rem,
+                        );
+                        let fetched = match rem {
+                            Some(rem) => {
+                                tokio::time::timeout(rem, read_fut).await.map_err(|_| {
+                                    SofError::Timeout(format!(
+                                        "{} view run timed out",
+                                        self.runner_name
+                                    ))
+                                })??
+                            }
+                            None => read_fut.await?,
+                        };
+                        supporting.extend(fetched);
+                    }
+                }
+                Some(
+                    CompartmentFilter::build(
+                        &filters.patient,
+                        &filters.group,
+                        &supporting,
+                        run_version,
+                    )
+                    .map_err(map_engine_error)?,
+                )
+            } else {
+                None
+            };
+
+        // An empty slice `(after, through]` with `after == through` or empty
+        // `through` yields zero rows after validating the ViewDefinition and
+        // compartment references.
+        if let Some(ViewSlice::Range { after, through }) = &filters.slice
+            && (after == through || through.is_empty())
         {
-            let mut supporting: Vec<Value> = Vec::new();
-            for (refs, supporting_type) in
-                [(&filters.patient, "Patient"), (&filters.group, "Group")]
-            {
-                let ids = compartment_reference_ids(refs, supporting_type);
-                if !ids.is_empty() {
-                    supporting.extend(
-                        self.scan
-                            .read_resources_of_version(tenant, supporting_type, &ids, read_version)
-                            .await?,
-                    );
+            return Ok(Box::pin(futures::stream::empty()));
+        }
+
+        let scan_rem = remaining_budget(deadline, self.runner_name)?;
+        let scan_stream = match &filters.slice {
+            Some(ViewSlice::Range { after, through }) => {
+                let fut = self.scan.scan_range(
+                    tenant,
+                    &resource_type,
+                    read_version,
+                    after,
+                    through,
+                    scan_rem,
+                );
+                match scan_rem {
+                    Some(rem) => tokio::time::timeout(rem, fut).await.map_err(|_| {
+                        SofError::Timeout(format!("{} view run timed out", self.runner_name))
+                    })??,
+                    None => fut.await?,
                 }
             }
-            Some(
-                CompartmentFilter::build(
-                    &filters.patient,
-                    &filters.group,
-                    &supporting,
-                    run_version,
-                )
-                .map_err(map_engine_error)?,
-            )
-        } else {
-            None
+            Some(ViewSlice::Ids(_)) => {
+                return Err(SofError::Uncompilable {
+                    reason: format!(
+                        "the {} runner does not support cohort ID slices",
+                        self.runner_name
+                    ),
+                });
+            }
+            None => {
+                let fut = self
+                    .scan
+                    .scan_resources_of_version(tenant, &resource_type, read_version);
+                match scan_rem {
+                    Some(rem) => tokio::time::timeout(rem, fut).await.map_err(|_| {
+                        SofError::Timeout(format!("{} view run timed out", self.runner_name))
+                    })??,
+                    None => fut.await?,
+                }
+            }
         };
 
-        let scan_stream = self
-            .scan
-            .scan_resources_of_version(tenant, &resource_type, read_version)
-            .await?;
+        // Keep aggregate repeat-node accounting uncapped for in-process runs
+        // (both full and sliced) so large corpora never regress against the
+        // pre-peek runner: the run reads a whole stored type, so the `repeat`
+        // node budget of one request does not apply. RunLimits is installed
+        // for cancellation, deadline enforcement and the per-resource row
+        // budget (#3776).
+        let limits = Arc::new(
+            match deadline {
+                Some(d) => RunLimits::with_max_repeat_nodes_and_deadline(usize::MAX, d),
+                None => RunLimits::with_max_repeat_nodes(usize::MAX),
+            }
+            .with_max_row_combinations(self.max_row_combinations),
+        );
+        let cancel_notify = Arc::new(Notify::new());
+        let timer = deadline.map(|d| {
+            let timer_limits = Arc::clone(&limits);
+            let timer_notify = Arc::clone(&cancel_notify);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await;
+                timer_limits.mark_timed_out();
+                timer_notify.notify_waiters();
+            })
+        });
 
         let limit = filters.limit;
         let version = run_version;
         let since = filters.since;
+        let local_base_url = filters.local_base_url.clone();
+        let resolve_grant = filters.resolve_grant;
         let tenant_owned = tenant.clone();
+        let runner_name = self.runner_name;
         let resolver = if uses_resolve {
             self.resolver.clone()
         } else {
@@ -466,6 +832,29 @@ impl SofRunner for InProcessSofRunner {
         let (row_tx, row_rx) = row_batch_channel();
         let guard_tx = row_tx.clone();
 
+        let scan_limits = Arc::clone(&limits);
+        let scan_notify = Arc::clone(&cancel_notify);
+
+        // Cancels the engine when the caller drops the row stream (#3776). The
+        // task ends with the engine (`engine_done` is dropped), so its sender
+        // clone does not keep the stream open. The guard on the returned
+        // stream cancels in the same way and also stops the deadline timer.
+        let (engine_done, engine_ended) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn({
+            let limits = Arc::clone(&limits);
+            let notify = Arc::clone(&cancel_notify);
+            let stream_tx = row_tx.clone();
+            async move {
+                let stream_dropped = std::pin::pin!(stream_tx.closed());
+                if let futures::future::Either::Left(_) =
+                    futures::future::select(stream_dropped, engine_ended).await
+                {
+                    limits.cancel();
+                    notify.notify_waiters();
+                }
+            }
+        });
+
         // Async scan task: drive the cursor, apply the `since` filter per resource,
         // accumulate batches of CHUNK_SIZE, pre-resolve external refs per batch,
         // and forward to the blocking engine via the resource channel.
@@ -479,7 +868,24 @@ impl SofRunner for InProcessSofRunner {
             let mut batch_target = limit.map_or(CHUNK_SIZE, |cap| cap.clamp(1, CHUNK_SIZE));
             let mut batch: Vec<Value> = Vec::with_capacity(batch_target);
 
-            while let Some(item) = stream.next().await {
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&scan_limits, &scan_notify) => {
+                        if scan_limits.is_timed_out() {
+                            let _ = res_tx
+                                .send(Err(SofError::Timeout(format!(
+                                    "{runner_name} view run timed out"
+                                ))))
+                                .await;
+                        }
+                        return;
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(item) = next_item else {
+                    break;
+                };
                 // The engine is gone (the export was cancelled or failed): stop
                 // reading storage now rather than at the next full batch.
                 if res_tx.is_closed() {
@@ -511,16 +917,34 @@ impl SofRunner for InProcessSofRunner {
                 batch.push(resource);
 
                 if batch.len() >= batch_target {
-                    let external =
-                        match resolve_batch_external(&resolver, &tenant_owned, version, &batch)
-                            .await
-                        {
-                            Ok(external) => external,
-                            Err(e) => {
-                                let _ = res_tx.send(Err(e)).await;
-                                return;
+                    let resolved = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&scan_limits, &scan_notify) => {
+                            if scan_limits.is_timed_out() {
+                                let _ = res_tx
+                                    .send(Err(SofError::Timeout(format!(
+                                        "{runner_name} view run timed out"
+                                    ))))
+                                    .await;
                             }
-                        };
+                            return;
+                        }
+                        res = resolve_batch_external(
+                            &resolver,
+                            resolve_grant.as_ref(),
+                            &tenant_owned,
+                            version,
+                            local_base_url.as_deref(),
+                            &batch,
+                        ) => res,
+                    };
+                    let external = match resolved {
+                        Ok(external) => external,
+                        Err(e) => {
+                            let _ = res_tx.send(Err(e)).await;
+                            return;
+                        }
+                    };
                     if res_tx
                         .send(Ok((std::mem::take(&mut batch), external)))
                         .await
@@ -533,117 +957,182 @@ impl SofRunner for InProcessSofRunner {
             }
 
             if !batch.is_empty() {
-                let item = resolve_batch_external(&resolver, &tenant_owned, version, &batch)
-                    .await
-                    .map(|external| (batch, external));
+                let resolved = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&scan_limits, &scan_notify) => {
+                        if scan_limits.is_timed_out() {
+                            let _ = res_tx
+                                .send(Err(SofError::Timeout(format!(
+                                    "{runner_name} view run timed out"
+                                ))))
+                                .await;
+                        }
+                        return;
+                    }
+                    res = resolve_batch_external(
+                        &resolver,
+                        resolve_grant.as_ref(),
+                        &tenant_owned,
+                        version,
+                        local_base_url.as_deref(),
+                        &batch,
+                    ) => res,
+                };
+                let item = resolved.map(|external| (batch, external));
                 let _ = res_tx.send(item).await;
             }
         });
 
+        let engine_limits = Arc::clone(&limits);
+        let engine_notify = Arc::clone(&cancel_notify);
+
         // Blocking engine task: apply the compartment filter (CPU-bound FHIRPath
         // evaluation) and drive PreparedViewDefinition::process_chunk_with_external.
         let producer = tokio::task::spawn_blocking(move || {
-            let columns = prepared.columns().to_vec();
-            let mut emitted = 0usize;
-            let mut chunk_index = 0usize;
+            let _engine_done = engine_done;
+            with_run_limits(Arc::clone(&engine_limits), move || {
+                let columns = prepared.columns().to_vec();
+                let mut emitted = 0usize;
+                let mut chunk_index = 0usize;
 
-            // One-batch lookahead. `is_last` has to mean "no further batches
-            // exist", which an `is_empty()` probe on the receiver cannot tell
-            // you — under backpressure the channel is momentarily drained for
-            // most batches whenever the engine outruns the scan. Holding the
-            // next batch back is the only way to know the current one is final.
-            let mut pending = res_rx.blocking_recv();
+                // One-batch lookahead. `is_last` has to mean "no further batches
+                // exist", which an `is_empty()` probe on the receiver cannot tell
+                // you — under backpressure the channel is momentarily drained for
+                // most batches whenever the engine outruns the scan. Holding the
+                // next batch back is the only way to know the current one is final.
+                let mut pending = res_rx.blocking_recv();
 
-            while let Some(item) = pending.take() {
-                let (resources, external_json) = match item {
-                    Err(e) => {
-                        let _ = row_tx.blocking_send(Err(e));
+                while let Some(item) = pending.take() {
+                    let (resources, external_json) = match item {
+                        Err(e) => {
+                            let _ = row_tx.blocking_send(Err(e));
+                            return;
+                        }
+                        Ok(batch) => batch,
+                    };
+                    pending = res_rx.blocking_recv();
+                    let is_last = pending.is_none();
+
+                    if engine_limits.is_timed_out() {
+                        let _ = row_tx.blocking_send(Err(SofError::Timeout(format!(
+                            "{runner_name} view run timed out"
+                        ))));
                         return;
                     }
-                    Ok(batch) => batch,
-                };
-                pending = res_rx.blocking_recv();
-                let is_last = pending.is_none();
+                    if engine_limits.is_cancelled() {
+                        return;
+                    }
 
-                let resources: Vec<Value> = match &compartment_filter {
-                    Some(cf) => {
-                        let mut filtered = Vec::with_capacity(resources.len());
-                        for r in resources {
-                            match cf.apply(&r) {
-                                Ok(true) => filtered.push(r),
-                                Ok(false) => {}
-                                Err(e) => {
-                                    let _ = row_tx.blocking_send(Err(map_engine_error(e)));
+                    let resources: Vec<Value> = match &compartment_filter {
+                        Some(cf) => {
+                            let mut filtered = Vec::with_capacity(resources.len());
+                            for r in resources {
+                                if engine_limits.is_timed_out() {
+                                    let _ = row_tx.blocking_send(Err(SofError::Timeout(format!(
+                                        "{runner_name} view run timed out"
+                                    ))));
                                     return;
                                 }
+                                if engine_limits.is_cancelled() {
+                                    return;
+                                }
+                                match cf.apply(&r) {
+                                    Ok(true) => filtered.push(r),
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        let _ = row_tx.blocking_send(Err(
+                                            map_engine_error_with_limits(
+                                                e,
+                                                Some(&engine_limits),
+                                                runner_name,
+                                            ),
+                                        ));
+                                        return;
+                                    }
+                                }
+                            }
+                            filtered
+                        }
+                        None => resources,
+                    };
+
+                    // An all-filtered-out batch produces no rows, but the final
+                    // batch still has to reach the engine so `is_last` is actually
+                    // delivered once per run.
+                    if resources.is_empty() && !is_last {
+                        continue;
+                    }
+
+                    let external: Vec<_> = external_json
+                        .into_iter()
+                        .filter_map(|json| {
+                            helios_sof::parse_json_to_fhir_resource_pub(json, version).ok()
+                        })
+                        .collect();
+
+                    let chunk = ResourceChunk {
+                        resources,
+                        chunk_index,
+                        is_last,
+                    };
+                    chunk_index += 1;
+
+                    let result = match prepared.process_chunk_with_external(chunk, external) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = row_tx.blocking_send(Err(map_engine_error_with_limits(
+                                e,
+                                Some(&engine_limits),
+                                runner_name,
+                            )));
+                            return;
+                        }
+                    };
+
+                    // The cap can end a chunk early.
+                    let mut out: Vec<ViewRow> = Vec::with_capacity(result.rows.len());
+                    let mut capped = false;
+                    for row in &result.rows {
+                        if let Some(cap) = limit {
+                            if emitted >= cap {
+                                capped = true;
+                                break;
                             }
                         }
-                        filtered
+                        emitted += 1;
+                        out.push(row_to_view_row(&columns, &row.values));
                     }
-                    None => resources,
-                };
-
-                // An all-filtered-out batch produces no rows, but the final
-                // batch still has to reach the engine so `is_last` is actually
-                // delivered once per run.
-                if resources.is_empty() && !is_last {
-                    continue;
-                }
-
-                let external: Vec<_> = external_json
-                    .into_iter()
-                    .filter_map(|json| {
-                        helios_sof::parse_json_to_fhir_resource_pub(json, version).ok()
-                    })
-                    .collect();
-
-                let chunk = ResourceChunk {
-                    resources,
-                    chunk_index,
-                    is_last,
-                };
-                chunk_index += 1;
-
-                let result = match prepared.process_chunk_with_external(chunk, external) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = row_tx.blocking_send(Err(map_engine_error(e)));
-                        return;
-                    }
-                };
-
-                // The cap can end a chunk early.
-                let mut out: Vec<ViewRow> = Vec::with_capacity(result.rows.len());
-                let mut capped = false;
-                for row in &result.rows {
-                    if let Some(cap) = limit {
-                        if emitted >= cap {
-                            capped = true;
-                            break;
+                    // Pieces of ROW_BATCH_SIZE, so one chunk with many rows per
+                    // resource cannot become one huge message.
+                    while !out.is_empty() {
+                        let rest = out.split_off(out.len().min(ROW_BATCH_SIZE));
+                        let piece = std::mem::replace(&mut out, rest);
+                        if row_tx.blocking_send(Ok(piece)).is_err() {
+                            engine_limits.cancel();
+                            engine_notify.notify_waiters();
+                            return;
                         }
                     }
-                    emitted += 1;
-                    out.push(row_to_view_row(&columns, &row.values));
-                }
-                // Pieces of ROW_BATCH_SIZE, so one chunk with many rows per
-                // resource cannot become one huge message.
-                while !out.is_empty() {
-                    let rest = out.split_off(out.len().min(ROW_BATCH_SIZE));
-                    let piece = std::mem::replace(&mut out, rest);
-                    if row_tx.blocking_send(Ok(piece)).is_err() {
+                    if capped {
+                        engine_limits.cancel();
+                        engine_notify.notify_waiters();
                         return;
                     }
                 }
-                if capped {
-                    return;
-                }
-            }
 
-            debug!(rows = emitted, "in-process view run complete");
+                debug!(rows = emitted, "in-process view run complete");
+            });
         });
         watch_row_producer(self.runner_name(), guard_tx, producer);
 
-        Ok(row_stream(row_rx))
+        Ok(Box::pin(GuardedRowStream {
+            inner: row_stream(row_rx),
+            _guard: RunCancelGuard {
+                limits,
+                notify: cancel_notify,
+                timer,
+            },
+        }))
     }
 }
 
@@ -825,6 +1314,167 @@ mod tests {
         TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access())
     }
 
+    /// A Questionnaire with `items` top-level items.
+    fn wide_questionnaire(id: usize, items: usize) -> Value {
+        let mut questionnaire = json!({
+            "resourceType": "Questionnaire",
+            "id": format!("q{id}"),
+            "status": "active"
+        });
+        if items > 0 {
+            questionnaire["item"] = (0..items)
+                .map(|i| json!({"linkId": format!("i{i}"), "type": "display"}))
+                .collect();
+        }
+        questionnaire
+    }
+
+    /// `siblings` sibling `forEach` selects over a Questionnaire's items,
+    /// followed by `last` when given.
+    fn sibling_view(siblings: usize, last: Option<Value>) -> Value {
+        let mut selects: Vec<Value> = (0..siblings)
+            .map(|i| {
+                json!({
+                    "forEach": "item",
+                    "column": [{"name": format!("c{i}"), "path": "linkId"}]
+                })
+            })
+            .collect();
+        selects.extend(last);
+        json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Questionnaire",
+            "status": "active",
+            "select": selects
+        })
+    }
+
+    /// #3776: sibling iterations over large arrays end the run as an invalid
+    /// ViewDefinition once one resource passes its row combination budget,
+    /// instead of expanding it to 30^5 rows.
+    #[tokio::test]
+    async fn a_resource_past_its_row_budget_fails_the_run() {
+        let runner = InProcessSofRunner::new(
+            StaticScan::of(vec![wide_questionnaire(0, 30)]),
+            FhirVersion::R4,
+            "test",
+        )
+        .with_max_row_combinations(5_000);
+        let mut stream = runner
+            .run_view(&tenant(), sibling_view(5, None), ViewFilters::default())
+            .await
+            .expect("run_view");
+        let mut rows = 0;
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(_) => rows += 1,
+                Err(e) => error = Some(e),
+            }
+        }
+        assert_eq!(rows, 0);
+        assert!(
+            matches!(
+                error,
+                Some(SofError::InvalidViewDefinition(ref m))
+                    if m.contains("more than 5000 row combinations")
+            ),
+            "got {error:?}"
+        );
+
+        // The same resource under a budget it fits still yields its rows.
+        let rows = collect_view_rows(&runner, sibling_view(2, None), ViewFilters::default()).await;
+        assert_eq!(rows.len(), 900);
+    }
+
+    /// Reports the drop of the stream it travels in.
+    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// A scan of Questionnaires whose stream carries a [`DropSignal`].
+    struct SignalScan {
+        resources: Vec<Value>,
+        signal: Mutex<Option<DropSignal>>,
+    }
+
+    #[async_trait]
+    impl ResourceScan for SignalScan {
+        async fn scan_resources(
+            &self,
+            _tenant: &TenantContext,
+            _resource_type: &str,
+        ) -> Result<ResourceStream, SofError> {
+            let signal = self.signal.lock().unwrap().take();
+            let items = self.resources.clone();
+            Ok(Box::pin(futures::StreamExt::map(
+                futures::stream::iter(items),
+                move |item| {
+                    let _travels_with_the_stream = &signal;
+                    Ok::<Value, SofError>(item)
+                },
+            )))
+        }
+
+        async fn read_resources(
+            &self,
+            _tenant: &TenantContext,
+            _resource_type: &str,
+            _ids: &[String],
+        ) -> Result<Vec<Value>, SofError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// #3776: dropping the row stream (a request that timed out, a client
+    /// that went away) stops the engine inside the chunk it is evaluating.
+    ///
+    /// The first chunk holds resources that each stay under the row budget
+    /// but together take long to expand. The scan has more chunks than the
+    /// resource channel holds, so its task stays parked on the channel, with
+    /// the scan stream, until the engine ends and drops the receiver.
+    #[tokio::test]
+    async fn dropping_the_row_stream_stops_the_engine_inside_a_chunk() {
+        const HEAVY: usize = 48;
+        let mut resources: Vec<Value> = (0..HEAVY).map(|id| wide_questionnaire(id, 900)).collect();
+        resources.extend(
+            (HEAVY..(RESOURCE_CHANNEL_BUFFER + 4) * CHUNK_SIZE).map(|id| wide_questionnaire(id, 0)),
+        );
+        let (engine_gone, engine_ended) = tokio::sync::oneshot::channel::<()>();
+        let scan = Arc::new(SignalScan {
+            resources,
+            signal: Mutex::new(Some(DropSignal(Some(engine_gone)))),
+        });
+        let runner = InProcessSofRunner::new(scan, FhirVersion::R4, "test");
+
+        // Each heavy resource builds 900 + 810,000 combinations and the last
+        // select drops them all, so the run holds no rows.
+        let view = sibling_view(
+            2,
+            Some(json!({
+                "forEach": "item.where(linkId = 'none')",
+                "column": [{"name": "none", "path": "linkId"}]
+            })),
+        );
+        let stream = runner
+            .run_view(&tenant(), view, ViewFilters::default())
+            .await
+            .expect("run_view");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(stream);
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), engine_ended)
+            .await
+            .expect("the engine should stop soon after its row stream is dropped")
+            .expect("the scan stream was dropped");
+    }
+
     /// The PR #410 example views (and the in-DB runners' corner cases) give
     /// the same rows through the in-process runner as through `sof-cli`.
     #[cfg(feature = "R4")]
@@ -948,8 +1598,16 @@ mod tests {
     }
 
     async fn collect_rows(runner: &InProcessSofRunner) -> Vec<Value> {
+        collect_view_rows(runner, resolve_view(), ViewFilters::default()).await
+    }
+
+    async fn collect_view_rows(
+        runner: &InProcessSofRunner,
+        view: Value,
+        filters: ViewFilters,
+    ) -> Vec<Value> {
         let mut stream = runner
-            .run_view(&tenant(), resolve_view(), ViewFilters::default())
+            .run_view(&tenant(), view, filters)
             .await
             .expect("run_view");
         let mut rows = Vec::new();
@@ -957,6 +1615,160 @@ mod tests {
             rows.push(row.expect("row"));
         }
         rows
+    }
+
+    /// The `(type, id)` references a [`RecordingResolver`] was asked for.
+    type AskedReferences = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A resolver that serves a fixed pool and records every reference the
+    /// runner asks it for.
+    struct RecordingResolver {
+        inner: StaticResolver,
+        asked: AskedReferences,
+    }
+
+    #[async_trait]
+    impl StorageReferenceResolver for RecordingResolver {
+        async fn resolve(
+            &self,
+            tenant: &TenantContext,
+            fhir_version: FhirVersion,
+            refs: &[(String, String)],
+        ) -> Result<Vec<Value>, SofError> {
+            self.asked.lock().unwrap().extend(refs.iter().cloned());
+            self.inner.resolve(tenant, fhir_version, refs).await
+        }
+    }
+
+    /// An Observation that references a Patient and a Practitioner, neither
+    /// of them in the scanned set.
+    fn observation_with_performer() -> Value {
+        json!({
+            "resourceType": "Observation",
+            "id": "o1",
+            "status": "final",
+            "code": {"text": "test"},
+            "subject": {"reference": "Patient/123"},
+            "performer": [{"reference": "Practitioner/p1"}]
+        })
+    }
+
+    fn practitioner() -> Value {
+        json!({
+            "resourceType": "Practitioner",
+            "id": "p1",
+            "name": [{"family": "Jones"}]
+        })
+    }
+
+    /// A view that dereferences both references of
+    /// [`observation_with_performer`].
+    fn two_reference_view() -> Value {
+        json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "obs_id", "path": "id"},
+                {"name": "patient_family",
+                 "path": "subject.resolve().ofType(Patient).name.family.first()"},
+                {"name": "performer_family",
+                 "path": "performer.resolve().ofType(Practitioner).name.family.first()"}
+            ]}]
+        })
+    }
+
+    /// A runner over [`observation_with_performer`] whose resolver holds both
+    /// referenced resources, and the references that resolver was asked for.
+    fn two_reference_runner() -> (InProcessSofRunner, AskedReferences) {
+        let asked = AskedReferences::default();
+        let runner = InProcessSofRunner::new(
+            StaticScan::of(vec![observation_with_performer()]),
+            FhirVersion::R4,
+            "test",
+        )
+        .with_reference_resolver(Arc::new(RecordingResolver {
+            inner: StaticResolver {
+                pool: vec![patient(), practitioner()],
+            },
+            asked: Arc::clone(&asked),
+        }));
+        (runner, asked)
+    }
+
+    fn granting(types: &'static [&'static str]) -> ViewFilters {
+        ViewFilters {
+            resolve_grant: Some(ResolveGrant::new(move |resource_type| {
+                types.contains(&resource_type)
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// A run with a resolve grant reads through `resolve()` only the types
+    /// the grant permits: a reference to another type never reaches the
+    /// resolver and its columns are null, as for a missing resource.
+    #[tokio::test]
+    async fn a_resolve_grant_limits_the_types_read_through_resolve() {
+        let (runner, asked) = two_reference_runner();
+
+        let rows =
+            collect_view_rows(&runner, two_reference_view(), granting(&["Practitioner"])).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["obs_id"], "o1");
+        assert_eq!(
+            rows[0]["patient_family"],
+            Value::Null,
+            "a Patient must not resolve without a grant on Patient: {:?}",
+            rows[0]
+        );
+        assert_eq!(rows[0]["performer_family"], "Jones", "{:?}", rows[0]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [("Practitioner".to_string(), "p1".to_string())],
+            "only the permitted type may be read"
+        );
+    }
+
+    /// A grant that permits none of the referenced types reads nothing.
+    #[tokio::test]
+    async fn a_resolve_grant_on_no_referenced_type_reads_nothing() {
+        let (runner, asked) = two_reference_runner();
+
+        let rows =
+            collect_view_rows(&runner, two_reference_view(), granting(&["Observation"])).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["patient_family"], Value::Null, "{:?}", rows[0]);
+        assert_eq!(rows[0]["performer_family"], Value::Null, "{:?}", rows[0]);
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked.is_empty(),
+            "no referenced resource may be read: {asked:?}"
+        );
+    }
+
+    /// A run without a resolve grant reads every referenced type.
+    #[tokio::test]
+    async fn a_run_without_a_resolve_grant_resolves_every_type() {
+        let (runner, asked) = two_reference_runner();
+
+        let rows = collect_view_rows(&runner, two_reference_view(), ViewFilters::default()).await;
+        assert_eq!(rows[0]["patient_family"], "Smith", "{:?}", rows[0]);
+        assert_eq!(rows[0]["performer_family"], "Jones", "{:?}", rows[0]);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    /// References the grant refuses do not count toward the resolver's
+    /// fan-out cap: they are dropped before the resolver sees the batch.
+    #[tokio::test]
+    async fn refused_references_never_reach_a_failing_resolver() {
+        let runner =
+            InProcessSofRunner::new(StaticScan::of(vec![observation()]), FhirVersion::R4, "test")
+                .with_reference_resolver(Arc::new(LimitResolver));
+
+        let rows = collect_view_rows(&runner, resolve_view(), granting(&["Observation"])).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["patient_family"], Value::Null, "{:?}", rows[0]);
     }
 
     /// With a resolver, `resolve()` dereferences the stored Patient and the
@@ -996,6 +1808,59 @@ mod tests {
             "without a resolver the Patient must not resolve: {:?}",
             rows[0]
         );
+    }
+
+    /// #3214: an absolute reference under the base URL the request carries is
+    /// read from storage and resolves; one to another server does not, even
+    /// though a stored Patient has the same `Type/id`.
+    #[tokio::test]
+    async fn an_absolute_reference_resolves_only_under_the_local_base() {
+        let observation_about = |id: &str, subject: &str| {
+            json!({
+                "resourceType": "Observation", "id": id, "status": "final",
+                "code": {"text": "test"},
+                "subject": {"reference": subject}
+            })
+        };
+        let scan = StaticScan::of(vec![
+            observation_about("own", "https://hfs.example/fhir/Patient/123"),
+            observation_about("other", "https://other.example/fhir/Patient/123"),
+        ]);
+        let runner = InProcessSofRunner::new(scan, FhirVersion::R4, "test")
+            .with_reference_resolver(Arc::new(StaticResolver {
+                pool: vec![patient()],
+            }));
+
+        let family_by_id = |filters: ViewFilters| {
+            let runner = &runner;
+            async move {
+                let mut stream = runner
+                    .run_view(&tenant(), resolve_view(), filters)
+                    .await
+                    .expect("run_view");
+                let mut rows = std::collections::BTreeMap::new();
+                while let Some(row) = stream.next().await {
+                    let row = row.expect("row");
+                    rows.insert(
+                        row["obs_id"].as_str().unwrap_or_default().to_string(),
+                        row["patient_family"].clone(),
+                    );
+                }
+                rows
+            }
+        };
+
+        let with_base = family_by_id(ViewFilters {
+            local_base_url: Some("https://hfs.example/fhir".to_string()),
+            ..ViewFilters::default()
+        })
+        .await;
+        assert_eq!(with_base["own"], "Smith", "{with_base:?}");
+        assert_eq!(with_base["other"], Value::Null, "{with_base:?}");
+
+        let without_base = family_by_id(ViewFilters::default()).await;
+        assert_eq!(without_base["own"], Value::Null, "{without_base:?}");
+        assert_eq!(without_base["other"], Value::Null, "{without_base:?}");
     }
 
     fn compartment_pool() -> Vec<Value> {
@@ -1527,5 +2392,464 @@ mod tests {
                 assert!(err.to_string().contains(col), "{col}: {err}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn in_process_runner_rejects_slice_and_reports_unsupported() {
+        use crate::core::sof_runner::ViewSlice;
+
+        let runner =
+            InProcessSofRunner::new(StaticScan::of(vec![patient()]), FhirVersion::R4, "test");
+        assert!(!runner.supports_slices());
+        let bound_err = runner
+            .peek_page_bound(&tenant(), "Patient", "", 10)
+            .await
+            .expect_err("peek_page_bound must error when slices are unsupported");
+        assert!(matches!(bound_err, SofError::Uncompilable { .. }));
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let filters = ViewFilters {
+            slice: Some(ViewSlice::Range {
+                after: String::new(),
+                through: "z".to_string(),
+            }),
+            ..Default::default()
+        };
+        let err = match runner.run_view(&tenant(), view.clone(), filters).await {
+            Err(e) => e,
+            Ok(_) => panic!("in-process runner must reject slice filters"),
+        };
+        assert!(matches!(err, SofError::Uncompilable { .. }));
+
+        // Even a slice-capable in-process runner never supports cohort ID slices.
+        let sliced_runner = InProcessSofRunner::new(
+            SlicedStaticScan::of(vec![patient()]),
+            FhirVersion::R4,
+            "sliced-test",
+        );
+        assert!(sliced_runner.supports_slices());
+        assert!(!sliced_runner.supports_cohort());
+        assert_eq!(
+            sliced_runner
+                .cohort_resource_ids(
+                    &tenant(),
+                    FhirVersion::R4,
+                    "Patient",
+                    crate::core::sof_runner::CohortSource::FirstK {
+                        k: 5,
+                        stored_version: None,
+                        since: None,
+                    },
+                    5,
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        let ids_err = match sliced_runner
+            .run_view(
+                &tenant(),
+                view,
+                ViewFilters {
+                    slice: Some(ViewSlice::Ids(Arc::from(["p1".to_string()]))),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("in-process runner must reject ViewSlice::Ids"),
+        };
+        assert!(matches!(ids_err, SofError::Uncompilable { .. }));
+    }
+
+    struct SlicedStaticScan {
+        resources: Vec<Value>,
+        delay_per_item: Option<Duration>,
+        yielded: Arc<AtomicUsize>,
+    }
+
+    impl SlicedStaticScan {
+        fn of(resources: Vec<Value>) -> Arc<Self> {
+            Arc::new(Self {
+                resources,
+                delay_per_item: None,
+                yielded: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+
+        fn with_delay(resources: Vec<Value>, delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                resources,
+                delay_per_item: Some(delay),
+                yielded: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ResourceScan for SlicedStaticScan {
+        async fn scan_resources(
+            &self,
+            _tenant: &TenantContext,
+            resource_type: &str,
+        ) -> Result<ResourceStream, SofError> {
+            let mut items: Vec<Value> = self
+                .resources
+                .iter()
+                .filter(|r| r.get("resourceType").and_then(Value::as_str) == Some(resource_type))
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            Ok(Box::pin(futures::stream::iter(items.into_iter().map(Ok))))
+        }
+
+        async fn read_resources(
+            &self,
+            _tenant: &TenantContext,
+            resource_type: &str,
+            ids: &[String],
+        ) -> Result<Vec<Value>, SofError> {
+            Ok(self
+                .resources
+                .iter()
+                .filter(|r| {
+                    r.get("resourceType").and_then(Value::as_str) == Some(resource_type)
+                        && r.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| ids.iter().any(|x| x == id))
+                })
+                .cloned()
+                .collect())
+        }
+
+        fn supports_slices(&self) -> bool {
+            true
+        }
+
+        async fn page_bound(
+            &self,
+            _tenant: &TenantContext,
+            resource_type: &str,
+            after: &str,
+            max: usize,
+            _budget: Option<Duration>,
+        ) -> Result<PageBound, SofError> {
+            let mut ids: Vec<String> = self
+                .resources
+                .iter()
+                .filter(|r| r.get("resourceType").and_then(Value::as_str) == Some(resource_type))
+                .filter_map(|r| r.get("id").and_then(Value::as_str).map(String::from))
+                .filter(|id| after.is_empty() || id.as_str() > after)
+                .collect();
+            ids.sort();
+            let count = ids.len().min(max);
+            let through = if count > 0 {
+                Some(ids[count - 1].clone())
+            } else {
+                None
+            };
+            let has_more = ids.len() > max;
+            Ok(PageBound {
+                count,
+                through,
+                has_more,
+            })
+        }
+
+        async fn scan_range(
+            &self,
+            _tenant: &TenantContext,
+            resource_type: &str,
+            _version: Option<FhirVersion>,
+            after: &str,
+            through: &str,
+            _budget: Option<Duration>,
+        ) -> Result<ResourceStream, SofError> {
+            let mut items: Vec<Value> = self
+                .resources
+                .iter()
+                .filter(|r| r.get("resourceType").and_then(Value::as_str) == Some(resource_type))
+                .filter(|r| {
+                    r.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| (after.is_empty() || id > after) && id <= through)
+                })
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            let delay = self.delay_per_item;
+            let yielded = Arc::clone(&self.yielded);
+            Ok(Box::pin(futures::stream::unfold(
+                items.into_iter(),
+                move |mut iter| {
+                    let yielded = Arc::clone(&yielded);
+                    async move {
+                        let next = iter.next()?;
+                        if let Some(d) = delay {
+                            tokio::time::sleep(d).await;
+                        }
+                        yielded.fetch_add(1, Ordering::SeqCst);
+                        Some((Ok(next), iter))
+                    }
+                },
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn in_process_runner_forwards_slices_and_job_cache_rejects_them() {
+        let resources = vec![
+            json!({"resourceType": "Patient", "id": "p1"}),
+            json!({"resourceType": "Patient", "id": "p2"}),
+            json!({"resourceType": "Patient", "id": "p3"}),
+        ];
+        let runner =
+            InProcessSofRunner::new(SlicedStaticScan::of(resources), FhirVersion::R4, "test");
+        assert!(runner.supports_slices());
+
+        let b1 = runner
+            .peek_page_bound(&tenant(), "Patient", "", 2)
+            .await
+            .expect("page 1");
+        assert_eq!(
+            b1,
+            PageBound {
+                count: 2,
+                through: Some("p2".to_string()),
+                has_more: true
+            }
+        );
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let rows: Vec<Value> = runner
+            .run_view(
+                &tenant(),
+                view.clone(),
+                ViewFilters {
+                    slice: Some(ViewSlice::Range {
+                        after: String::new(),
+                        through: "p2".to_string(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("slice run")
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, vec![json!({"id": "p1"}), json!({"id": "p2"})]);
+
+        // Export job cache wraps the scan and must NOT advertise or accept slices.
+        let export_runner = runner.for_export_job().expect("export runner");
+        assert!(!export_runner.supports_slices());
+        assert!(matches!(
+            export_runner
+                .peek_page_bound(&tenant(), "Patient", "", 2)
+                .await,
+            Err(SofError::Uncompilable { .. })
+        ));
+        let err = match export_runner
+            .run_view(
+                &tenant(),
+                view,
+                ViewFilters {
+                    slice: Some(ViewSlice::Range {
+                        after: String::new(),
+                        through: "p2".to_string(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("export runner must reject slice filters"),
+        };
+        assert!(matches!(err, SofError::Uncompilable { .. }));
+    }
+
+    #[tokio::test]
+    async fn in_process_statement_timeout_maps_deadline_to_timeout_error() {
+        let resources: Vec<Value> = (0..20)
+            .map(|i| json!({"resourceType": "Patient", "id": format!("p{i:02}")}))
+            .collect();
+        let scan = SlicedStaticScan::with_delay(resources, Duration::from_millis(25));
+        let runner = InProcessSofRunner::new(scan, FhirVersion::R4, "test");
+        let budgeted = runner
+            .with_statement_timeout(Duration::from_millis(60))
+            .expect("supports statement timeout");
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let mut stream = budgeted
+            .run_view(
+                &tenant(),
+                view,
+                ViewFilters {
+                    slice: Some(ViewSlice::Range {
+                        after: String::new(),
+                        through: "p99".to_string(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("stream opened");
+
+        let mut saw_timeout = false;
+        while let Some(item) = stream.next().await {
+            if let Err(SofError::Timeout(_)) = item {
+                saw_timeout = true;
+                break;
+            }
+        }
+        assert!(
+            saw_timeout,
+            "expected SofError::Timeout from expired budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_in_process_stream_cancels_scan_task() {
+        let resources: Vec<Value> = (0..50)
+            .map(|i| json!({"resourceType": "Patient", "id": format!("p{i:02}")}))
+            .collect();
+        let scan = SlicedStaticScan::with_delay(resources, Duration::from_millis(20));
+        let yielded = Arc::clone(&scan.yielded);
+        let runner = InProcessSofRunner::new(scan, FhirVersion::R4, "test");
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let stream = runner
+            .run_view(
+                &tenant(),
+                view,
+                ViewFilters {
+                    slice: Some(ViewSlice::Range {
+                        after: String::new(),
+                        through: "p99".to_string(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("stream opened");
+        // Drop immediately before draining.
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let count_after_drop = yielded.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            yielded.load(Ordering::SeqCst),
+            count_after_drop,
+            "scan task must stop polling after RowStream is dropped"
+        );
+        assert!(
+            count_after_drop < 5,
+            "expected scan to stop early, got {count_after_drop} yielded items"
+        );
+    }
+
+    /// Regression test (F1): `InProcessSofRunner` must NOT impose the default
+    /// `MAX_REPEAT_NODES_PER_RUN` (1,000,000) aggregate cap on non-sliced (or
+    /// sliced) runs; `RunLimits` is installed only for cancellation/deadline.
+    #[tokio::test]
+    async fn repeat_view_exceeding_default_run_limits_node_cap_succeeds() {
+        struct RepeatingTemplateScan {
+            template: Value,
+            copies: usize,
+        }
+
+        #[async_trait]
+        impl ResourceScan for RepeatingTemplateScan {
+            async fn scan_resources(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+            ) -> Result<ResourceStream, SofError> {
+                let template = self.template.clone();
+                let copies = self.copies;
+                Ok(Box::pin(futures::stream::iter(
+                    (0..copies).map(move |_| Ok(template.clone())),
+                )))
+            }
+
+            async fn read_resources(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _ids: &[String],
+            ) -> Result<Vec<Value>, SofError> {
+                Ok(Vec::new())
+            }
+        }
+
+        // 101 resources x 10,000 repeat nodes = 1,010,000 > MAX_REPEAT_NODES_PER_RUN (1,000,000).
+        // Each resource stays within the per-traversal MAX_REPEAT_NODES (10,000)
+        // limit, and only the last item carries an `answer` so output stays at
+        // 101 rows while every item still charges `charge_repeat_node()`.
+        let per_resource = helios_sof::MAX_REPEAT_NODES;
+        let copies = (helios_sof::MAX_REPEAT_NODES_PER_RUN / per_resource) + 1;
+        assert!(copies * per_resource > helios_sof::MAX_REPEAT_NODES_PER_RUN);
+
+        let mut items = Vec::with_capacity(per_resource);
+        for _ in 0..(per_resource - 1) {
+            items.push(json!({"linkId": "x"}));
+        }
+        items.push(json!({"linkId": "last", "answer": [{"valueString": "ok"}]}));
+        let template = json!({
+            "resourceType": "QuestionnaireResponse",
+            "id": "qr",
+            "status": "completed",
+            "item": items,
+        });
+
+        let scan = Arc::new(RepeatingTemplateScan { template, copies });
+        let runner = InProcessSofRunner::new(scan, FhirVersion::R4, "test");
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "QuestionnaireResponse",
+            "status": "active",
+            "select": [{
+                "repeat": ["item"],
+                "select": [{
+                    "forEach": "answer",
+                    "column": [{"name": "v", "path": "valueString"}]
+                }]
+            }]
+        });
+
+        let rows: Vec<Value> = runner
+            .run_view(&tenant(), view, ViewFilters::default())
+            .await
+            .expect("stream opened")
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.expect("repeat view over >1M aggregate nodes must succeed"))
+            .collect();
+        assert_eq!(rows.len(), copies);
     }
 }

@@ -32,6 +32,8 @@ pub mod emit;
 pub mod in_process;
 pub mod ir;
 pub mod normalize_union;
+#[cfg(any(feature = "sqlite", feature = "postgres", test))]
+pub(crate) mod prefilter;
 pub mod reference_resolver;
 #[cfg(any(feature = "sqlite", feature = "postgres", test))]
 mod runtime;
@@ -41,6 +43,9 @@ mod native_query;
 
 #[cfg(all(test, feature = "R4"))]
 mod golden_tests;
+
+#[cfg(all(test, feature = "postgres", feature = "R4"))]
+mod scalar_foreach_parity_tests;
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -52,7 +57,7 @@ pub mod sqlite_udfs;
 mod sqlite_native;
 
 #[cfg(feature = "postgres")]
-mod postgres_native;
+pub(crate) mod postgres_native;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -64,6 +69,44 @@ pub mod emit_mongo;
 pub mod mongodb;
 
 use helios_fhir::FhirVersion;
+
+/// Default value for extended multi-table / `IN` / `OR` clinical code
+/// prefiltering (`HFS_SOF_MULTITABLE_PREFILTER`).
+///
+/// Off: with the variable unset only the default single-table / view-`where`
+/// equality path (cap 2,000) runs.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) const DEFAULT_SOF_MULTITABLE_PREFILTER: bool = false;
+
+/// Default value for PostgreSQL SELECT-subquery decorrelation
+/// (`HFS_SOF_PG_DECORRELATE`).
+///
+/// Off: with the variable unset a SQL Query runs exactly the statement it ran
+/// before decorrelation existed, with no rewrite and no savepoint.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SOF_PG_DECORRELATE: bool = false;
+
+/// Default value for PostgreSQL scalar-prefix `forEach` / `forEachOrNull`
+/// unnest fusion (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`).
+///
+/// Off: with the variable unset every ViewDefinition compiles to the exact
+/// per-segment lateral unnest SQL emitted before fusion existed.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION: bool = false;
+
+/// All FHIR versions compiled into this build.
+pub(super) fn enabled_fhir_versions() -> &'static [FhirVersion] {
+    &[
+        #[cfg(feature = "R4")]
+        FhirVersion::R4,
+        #[cfg(feature = "R4B")]
+        FhirVersion::R4B,
+        #[cfg(feature = "R5")]
+        FhirVersion::R5,
+        #[cfg(feature = "R6")]
+        FhirVersion::R6,
+    ]
+}
 
 /// Thin alias for [`helios_fhir::get_field_type`] — keeps existing
 /// `super::lookup_field_type(...)` call sites inside this crate working

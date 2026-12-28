@@ -9,6 +9,22 @@
   ],
   "knownFailures": [
     {
+      "file": "biologicallyderivedproduct-example-allogeneicHCT.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `BiologicallyDerivedProduct.request` points to type BiologicallyDerivedProduct, and the element allows only ServiceRequest. Reported since #3612 enforces reference target types."
+    },
+    {
+      "file": "biologicallyderivedproduct-example-autologousHCT.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `BiologicallyDerivedProduct.request` points to type BiologicallyDerivedProduct, and the element allows only ServiceRequest. Reported since #3612 enforces reference target types."
+    },
+    {
       "file": "codesystem-account-aggregate.json",
       "issues": 1,
       "kinds": [
@@ -3145,108 +3161,36 @@
       "reason": "Documented gap: core extension StructureDefinitions (`extension-definitions.json`) are not in the vendored spec bundles, so these extension canonicals cannot be resolved."
     },
     {
-      "file": "observation-example-bloodpressure-cancel.json",
+      "file": "documentreference-example-xray.json",
       "issues": 1,
       "kinds": [
-        "slice-cardinality"
+        "reference-target"
       ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
+      "reason": "Genuine defect in the published example, not an engine bug: `DocumentReference.context` points to type DocumentReference, and the element allows only Appointment, Encounter, EpisodeOfCare. Reported since #3612 enforces reference target types."
     },
     {
-      "file": "observation-example-bloodpressure-dar.json",
+      "file": "encounter-example.json",
       "issues": 1,
       "kinds": [
-        "slice-cardinality"
+        "reference-target"
       ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
+      "reason": "Genuine defect in the published example, not an engine bug: `Encounter.careTeam` points to type Encounter, and the element allows only CareTeam. Reported since #3612 enforces reference target types."
     },
     {
-      "file": "observation-example-bloodpressure.json",
+      "file": "imagingstudy-example-xr.json",
       "issues": 1,
       "kinds": [
-        "slice-cardinality"
+        "reference-target"
       ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
+      "reason": "Genuine defect in the published example, not an engine bug: `ImagingStudy.procedure.reference` points to type Procedure, and the element allows only PlanDefinition, ActivityDefinition. Reported since #3612 enforces reference target types."
     },
     {
-      "file": "observation-example-bmi.json",
-      "issues": 1,
+      "file": "transport-example.json",
+      "issues": 2,
       "kinds": [
-        "slice-cardinality"
+        "reference-target"
       ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-body-height.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-body-length.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-body-temperature.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-head-circumference.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-heart-rate.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-respiratory-rate.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-satO2.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-vitals-panel.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "questionnaireresponse-example-f201-lifelines.json",
-      "issues": 1,
-      "kinds": [
-        "required"
-      ],
-      "reason": "Genuine defect in the published example, not an engine bug: R5 makes `QuestionnaireResponse.questionnaire` 1..1 and the example omits it."
+      "reason": "Genuine defect in the published example, not an engine bug: `Transport.currentLocation` points to type Transport, and the element allows only Location; `Transport.requestedLocation` points to a Transport, and the element allows only Location. Reported since #3612 enforces reference target types."
     },
     {
       "file": "valueset-FHIR-version.json",

@@ -6,6 +6,7 @@ use helios_fhir::FhirVersion;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use std::sync::atomic::Ordering;
 use std::time::Duration as StdDuration;
 use tokio::io::AsyncBufRead;
 use uuid::Uuid;
@@ -15,15 +16,16 @@ use crate::core::bulk_export::ExportJobId;
 use crate::core::bulk_export_worker::{LeaseError, WorkerId};
 use crate::core::bulk_submit::{
     BulkEntryOutcome, BulkEntryResult, BulkProcessingOptions, BulkSubmitProvider,
-    BulkSubmitRollbackProvider, ChangeType, EntryCountSummary, EntryResultContinuation,
-    EntryResultCursor, EntryResultPage, ImportMode, ManifestPhase, ManifestStatus, NdjsonEntry,
-    PagedEntryResult, StreamProcessingResult, StreamingBulkSubmitProvider, SubmissionChange,
-    SubmissionId, SubmissionManifest, SubmissionStatus, SubmissionSummary, UnindexedEntry,
-    invalid_entry_result_page,
+    BulkSubmitReceiptMode, BulkSubmitRollbackProvider, ChangeType, EntryCountSummary,
+    EntryResultContinuation, EntryResultCursor, EntryResultPage, ImportMode, ManifestPhase,
+    ManifestStatus, NdjsonEntry, PagedEntryResult, StreamProcessingResult,
+    StreamingBulkSubmitProvider, SubmissionChange, SubmissionId, SubmissionManifest,
+    SubmissionStatus, SubmissionSummary, UnindexedEntry, invalid_entry_result_page,
 };
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
 };
+use crate::core::bulk_submit_secrets::{self, FetchSecretScope};
 use crate::core::bulk_submit_stream::BatchTicket;
 use crate::core::bulk_submit_worker::split_file_progress;
 use crate::core::bulk_submit_worker::{
@@ -72,6 +74,17 @@ enum MixedAttemptError {
     Fatal(StorageError),
 }
 
+/// Maximum child rows removed per auto-committed transaction during
+/// [`PostgresBackend::purge_submission`]. Bounds per-transaction lock duration
+/// and WAL burst when expiring submissions with millions of rows in
+/// `bulk_submission_changes` or `bulk_entry_results`.
+const PURGE_SUBMISSION_CHUNK_SIZE: i64 = 10_000;
+
+/// Per-attempt lock timeout and retry limit when lazily creating the opt-in
+/// `bulk_submissions_untracked_changes` marker table.
+const UNTRACKED_CHANGES_DDL_LOCK_TIMEOUT_MS: u32 = 2_000;
+const UNTRACKED_CHANGES_DDL_ATTEMPTS: u32 = 5;
+
 /// One ingested entry: its receipt, the rollback record its write warrants,
 /// and the resource as committed (absent when nothing was written).
 type IngestedEntry = (
@@ -90,6 +103,14 @@ fn internal_error(message: String) -> StorageError {
         backend_name: "postgres".to_string(),
         message,
         source: None,
+    })
+}
+
+fn untracked_changes_error(submission_id: &SubmissionId) -> StorageError {
+    StorageError::BulkSubmit(BulkSubmitError::InvalidState {
+        submission_id: submission_id.submission_id.clone(),
+        expected: "change recording enabled (HFS_BULK_SUBMIT_RECORD_CHANGES=true)".to_string(),
+        actual: "change recording disabled (HFS_BULK_SUBMIT_RECORD_CHANGES=false)".to_string(),
     })
 }
 
@@ -223,6 +244,21 @@ fn planned_batch_keys(entries: &[NdjsonEntry]) -> Option<Vec<(String, String)>> 
                 .then(|| (entry.resource_type.clone(), id.to_string()))
         })
         .collect()
+}
+
+/// The scope a manifest's fetch credentials are sealed for
+/// (GHSA-g93p-8hm6-4f25).
+fn fetch_secret_scope<'a>(
+    tenant: &'a TenantContext,
+    id: &'a SubmissionId,
+    manifest_id: &'a str,
+) -> FetchSecretScope<'a> {
+    FetchSecretScope {
+        tenant: tenant.tenant_id().as_str(),
+        submitter: &id.submitter,
+        submission_id: &id.submission_id,
+        manifest_id,
+    }
 }
 
 /// Builds a `LeaseError::LeaseLost` for a submit manifest.
@@ -430,6 +466,9 @@ impl BulkSubmitProvider for PostgresBackend {
             return Ok(None);
         };
         let status_str: String = row.get(0);
+        if status_str == "purging" {
+            return Ok(None);
+        }
         let created_at: chrono::DateTime<Utc> = row.get(1);
         let updated_at: chrono::DateTime<Utc> = row.get(2);
         let completed_at: Option<chrono::DateTime<Utc>> = row.get(3);
@@ -483,13 +522,14 @@ impl BulkSubmitProvider for PostgresBackend {
         .await
         .map_err(|e| internal_error(format!("Failed to get submission status: {}", e)))?;
 
-        row.map(|row| {
-            let status: String = row.get(0);
-            status
-                .parse()
-                .map_err(|_| internal_error(format!("Invalid status: {}", status)))
-        })
-        .transpose()
+        row.filter(|row| row.get::<_, &str>(0) != "purging")
+            .map(|row| {
+                let status: String = row.get(0);
+                status
+                    .parse()
+                    .map_err(|_| internal_error(format!("Invalid status: {}", status)))
+            })
+            .transpose()
     }
 
     async fn list_submissions(
@@ -503,7 +543,8 @@ impl BulkSubmitProvider for PostgresBackend {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
 
-        let mut sql = "SELECT submitter, submission_id FROM bulk_submissions WHERE tenant_id = $1"
+        let mut sql = "SELECT submitter, submission_id FROM bulk_submissions \
+             WHERE tenant_id = $1 AND status <> 'purging'"
             .to_string();
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
             vec![Box::new(tenant_id.to_string())];
@@ -570,7 +611,7 @@ impl BulkSubmitProvider for PostgresBackend {
             .await
             .map_err(|e| internal_error(format!("Failed to get submission status: {}", e)))?;
 
-        if rows.is_empty() {
+        if rows.is_empty() || rows[0].get::<_, &str>(0) == "purging" {
             return Err(StorageError::BulkSubmit(
                 BulkSubmitError::SubmissionNotFound {
                     submitter: id.submitter.clone(),
@@ -627,7 +668,7 @@ impl BulkSubmitProvider for PostgresBackend {
             .await
             .map_err(|e| internal_error(format!("Failed to get submission status: {}", e)))?;
 
-        if rows.is_empty() {
+        if rows.is_empty() || rows[0].get::<_, &str>(0) == "purging" {
             return Err(StorageError::BulkSubmit(
                 BulkSubmitError::SubmissionNotFound {
                     submitter: id.submitter.clone(),
@@ -680,7 +721,8 @@ impl BulkSubmitProvider for PostgresBackend {
         // Update pending manifests to failed
         client
             .execute(
-                "UPDATE bulk_manifests SET status = 'failed'
+                "UPDATE bulk_manifests SET status = 'failed',
+                     file_request_headers = NULL, file_encryption_key = NULL
                  WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
                  AND status IN ('pending', 'processing')",
                 &[
@@ -719,7 +761,7 @@ impl BulkSubmitProvider for PostgresBackend {
             .await
             .map_err(|e| internal_error(format!("Failed to get submission: {}", e)))?;
 
-        if rows.is_empty() {
+        if rows.is_empty() || rows[0].get::<_, &str>(0) == "purging" {
             return Err(StorageError::BulkSubmit(
                 BulkSubmitError::SubmissionNotFound {
                     submitter: submission_id.submitter.clone(),
@@ -954,6 +996,12 @@ impl BulkSubmitProvider for PostgresBackend {
 
         let file_url = options.file_url.as_deref().unwrap_or("");
 
+        // Opt-in `HFS_BULK_SUBMIT_RECORD_CHANGES=false`: lazily create the
+        // marker table once per process outside the resource batch transaction.
+        if !options.record_changes && !self.untracked_changes_table_ready.load(Ordering::Acquire) {
+            self.ensure_untracked_changes_table().await?;
+        }
+
         // One transaction per batch (#872, mirroring the SQLite batch ingest
         // from #815): entry rows, history, search-index writes, rollback
         // records, and per-line receipts commit together — one WAL flush per
@@ -1078,13 +1126,14 @@ impl BulkSubmitProvider for PostgresBackend {
                         (result_offset + BOOKKEEPING_FLUSH_SIZE).min(mixed.results.len());
                     let change_end =
                         (change_offset + BOOKKEEPING_FLUSH_SIZE).min(mixed.changes.len());
-                    Self::flush_entry_rows_tx(
+                    self.flush_entry_rows_tx(
                         &txn,
                         submission_id,
                         manifest_id,
                         file_url,
                         &mixed.results[result_offset..result_end],
                         &mixed.changes[change_offset..change_end],
+                        options.receipt_mode,
                     )
                     .await?;
                     result_offset = result_end;
@@ -1206,6 +1255,7 @@ impl BulkSubmitProvider for PostgresBackend {
                 }
                 None => BatchTally::beyond(&results, None),
             };
+            let watermark_moved = options.file_url.is_some() && tally.entries > 0;
             // `processed_entries` counts successes, `skipped_entries` the
             // deliberate skips, and `last_processed_line` advances by the
             // entries newly charged (#969, #954).
@@ -1216,7 +1266,8 @@ impl BulkSubmitProvider for PostgresBackend {
                         processed_entries = processed_entries + $2,
                         failed_entries = failed_entries + $3,
                         skipped_entries = skipped_entries + $4,
-                        last_processed_line = last_processed_line + $5
+                        last_processed_line = last_processed_line + $5,
+                        attempts = CASE WHEN $10::BOOLEAN THEN 0 ELSE attempts END
                      WHERE tenant_id = $6 AND submitter = $7 AND submission_id = $8 AND manifest_id = $9",
                     &[
                         &(tally.entries as i32),
@@ -1228,6 +1279,7 @@ impl BulkSubmitProvider for PostgresBackend {
                         &submitter,
                         &sub_id_str,
                         &manifest_id,
+                        &watermark_moved,
                     ],
             )
             .await
@@ -1242,6 +1294,28 @@ impl BulkSubmitProvider for PostgresBackend {
                     let _ =
                         crate::core::Transaction::rollback(Box::new(txn)).await;
                     return Err(error);
+                }
+            }
+            // Another instance can expire and reuse the id between submissions.
+            // The database marker is authoritative for each committed batch.
+            if !options.record_changes {
+                match execute_cached(
+                    client,
+                    "INSERT INTO bulk_submissions_untracked_changes
+                        (tenant_id, submitter, submission_id)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (tenant_id, submitter, submission_id) DO NOTHING",
+                    &[&tenant_id, &submitter, &sub_id_str],
+                )
+                .await
+                .map_err(|e| {
+                    internal_error(format!("Failed to mark submission untracked changes: {e}"))
+                }) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = crate::core::Transaction::rollback(Box::new(txn)).await;
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1336,33 +1410,63 @@ impl BulkSubmitProvider for PostgresBackend {
             }
         };
         let client = self.get_client().await?;
-        let mut sql = "SELECT file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome
-             FROM bulk_entry_results
-             WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3 AND manifest_id = $4".to_string();
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = vec![
             Box::new(tenant.tenant_id().as_str().to_string()),
             Box::new(submission_id.submitter.clone()),
             Box::new(submission_id.submission_id.clone()),
             Box::new(manifest_id.to_string()),
         ];
-        if let Some(outcome) = outcome_filter {
+        let sql = if let Some(outcome) = outcome_filter {
+            let mut sql = "SELECT file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome
+                 FROM bulk_entry_results
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3 AND manifest_id = $4"
+                .to_string();
             sql.push_str(&format!(" AND outcome = ${}", params.len() + 1));
             params.push(Box::new(outcome.to_string()));
-        }
-        if let Some((file, line)) = after {
+            if let Some((file, line)) = after {
+                sql.push_str(&format!(
+                    " AND (file_url, line_number) > (${}, ${})",
+                    params.len() + 1,
+                    params.len() + 2
+                ));
+                params.push(Box::new(file.to_string()));
+                params.push(Box::new(line));
+            }
             sql.push_str(&format!(
-                " AND (file_url, line_number) > (${}, ${})",
-                params.len() + 1,
-                params.len() + 2
+                " ORDER BY file_url, line_number LIMIT ${}",
+                params.len() + 1
             ));
-            params.push(Box::new(file.to_string()));
-            params.push(Box::new(line));
-        }
-        sql.push_str(&format!(
-            " ORDER BY file_url, line_number LIMIT ${}",
-            params.len() + 1
-        ));
-        params.push(Box::new(i64::from(limit)));
+            params.push(Box::new(i64::from(limit)));
+            sql
+        } else {
+            // Unfiltered keyset pagination (used by `write_result_artifacts` to
+            // walk every receipt of a manifest). When `bulk_entry_results` has
+            // not yet been analyzed (`reltuples = -1`), four plain equality
+            // predicates estimate 1 row, causing PostgreSQL to pick the
+            // smaller `idx_bulk_entry_results_outcome` + `Sort` (scanning and
+            // sorting the entire manifest on every 1,000-row page). Expressing
+            // the manifest + keyset bound as a 3-tuple row comparison paired
+            // with `manifest_id <= $4` and `ORDER BY manifest_id, file_url,
+            // line_number` selects the exact same rows in the exact same order
+            // while keeping the planner on `bulk_entry_results_pkey` with zero
+            // sort on both unanalyzed and analyzed tables.
+            let (op, cursor_file, cursor_line) = match after {
+                Some((file, line)) => (">", file.to_string(), line),
+                None => (">=", String::new(), i32::MIN),
+            };
+            params.push(Box::new(cursor_file));
+            params.push(Box::new(cursor_line));
+            params.push(Box::new(i64::from(limit)));
+            format!(
+                "SELECT file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome
+                 FROM bulk_entry_results
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                   AND (manifest_id, file_url, line_number) {op} ($4, $5, $6)
+                   AND manifest_id <= $4
+                 ORDER BY manifest_id, file_url, line_number
+                 LIMIT $7"
+            )
+        };
         let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
             .iter()
             .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
@@ -1426,6 +1530,60 @@ impl BulkSubmitProvider for PostgresBackend {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
 
+        if self.bulk_submit_receipt_mode == BulkSubmitReceiptMode::ErrorsOnly {
+            // In opt-in `errors_only` mode, plain success receipts are not
+            // stored; derive `success` from the manifest's entry counter minus
+            // stored non-success receipts.
+            let row = client
+                .query_one(
+                    "SELECT
+                        COALESCE(m.total_entries, 0)::BIGINT,
+                        COALESCE(r.validation_error, 0)::BIGINT,
+                        COALESCE(r.processing_error, 0)::BIGINT,
+                        COALESCE(r.skipped, 0)::BIGINT
+                     FROM (
+                         SELECT total_entries
+                         FROM bulk_manifests
+                         WHERE tenant_id = $1 AND submitter = $2
+                           AND submission_id = $3 AND manifest_id = $4
+                     ) m
+                     FULL OUTER JOIN (
+                         SELECT
+                             SUM(CASE WHEN outcome = 'validation-error' THEN 1 ELSE 0 END) AS validation_error,
+                             SUM(CASE WHEN outcome = 'processing-error' THEN 1 ELSE 0 END) AS processing_error,
+                             SUM(CASE WHEN outcome = 'skipped' THEN 1 ELSE 0 END) AS skipped
+                         FROM bulk_entry_results
+                         WHERE tenant_id = $1 AND submitter = $2
+                           AND submission_id = $3 AND manifest_id = $4
+                           AND outcome <> 'success'
+                     ) r ON TRUE",
+                    &[
+                        &tenant_id,
+                        &submission_id.submitter.as_str(),
+                        &submission_id.submission_id.as_str(),
+                        &manifest_id,
+                    ],
+                )
+                .await
+                .map_err(|e| internal_error(format!("Failed to count entries: {}", e)))?;
+
+            let manifest_total = row.get::<_, i64>(0).max(0) as u64;
+            let validation_error = row.get::<_, i64>(1).max(0) as u64;
+            let processing_error = row.get::<_, i64>(2).max(0) as u64;
+            let skipped = row.get::<_, i64>(3).max(0) as u64;
+            let non_success = validation_error + processing_error + skipped;
+            let total = manifest_total.max(non_success);
+            let success = total.saturating_sub(non_success);
+
+            return Ok(EntryCountSummary {
+                total,
+                success,
+                validation_error,
+                processing_error,
+                skipped,
+            });
+        }
+
         let row = client
             .query_one(
                 "SELECT
@@ -1484,34 +1642,146 @@ impl BulkSubmitProvider for PostgresBackend {
         // statement per entry was one pass per entry, measured at 4.8 s each
         // on a 19 M-row manifest, 56 h for 43 k rejected entries (#939).
         let mut affected = 0u64;
-        for slice in entries.chunks(UNINDEXED_MARK_SLICE) {
-            let resource_types: Vec<&str> =
-                slice.iter().map(|e| e.resource_type.as_str()).collect();
-            let resource_ids: Vec<&str> = slice.iter().map(|e| e.resource_id.as_str()).collect();
-            let outcomes: Vec<&serde_json::Value> =
-                slice.iter().map(|e| &e.operation_outcome).collect();
-            let rows = txn
-                .execute(
-                    "UPDATE bulk_entry_results AS r
-                     SET outcome = 'processing-error', operation_outcome = u.operation_outcome
-                     FROM unnest($5::text[], $6::text[], $7::jsonb[])
-                          AS u(resource_type, resource_id, operation_outcome)
-                     WHERE r.tenant_id = $1 AND r.submitter = $2 AND r.submission_id = $3
-                       AND r.manifest_id = $4
-                       AND r.resource_type = u.resource_type AND r.resource_id = u.resource_id",
-                    &[
-                        &tenant_id,
-                        &submission_id.submitter.as_str(),
-                        &submission_id.submission_id.as_str(),
-                        &manifest_id,
-                        &resource_types,
-                        &resource_ids,
-                        &outcomes,
-                    ],
-                )
-                .await
-                .map_err(|e| internal_error(format!("Failed to mark entries unindexed: {}", e)))?;
-            affected += rows;
+        if self.bulk_submit_receipt_mode == BulkSubmitReceiptMode::ErrorsOnly {
+            // In `errors_only` mode, plain success receipts are not stored, so
+            // entries without a matching receipt get a synthetic
+            // `processing-error` receipt keyed by `('unindexed:<type>/<id>', 0)`
+            // gated on the manifest having ingested entries.
+            for slice in entries.chunks(UNINDEXED_MARK_SLICE) {
+                let resource_types: Vec<&str> =
+                    slice.iter().map(|e| e.resource_type.as_str()).collect();
+                let resource_ids: Vec<&str> =
+                    slice.iter().map(|e| e.resource_id.as_str()).collect();
+                let outcomes: Vec<&serde_json::Value> =
+                    slice.iter().map(|e| &e.operation_outcome).collect();
+                let updated_rows = txn
+                    .query(
+                        "UPDATE bulk_entry_results AS r
+                         SET outcome = 'processing-error', operation_outcome = u.operation_outcome
+                         FROM unnest($5::text[], $6::text[], $7::jsonb[])
+                              AS u(resource_type, resource_id, operation_outcome)
+                         WHERE r.tenant_id = $1 AND r.submitter = $2 AND r.submission_id = $3
+                           AND r.manifest_id = $4
+                           AND r.resource_type = u.resource_type AND r.resource_id = u.resource_id
+                         RETURNING r.resource_type, r.resource_id",
+                        &[
+                            &tenant_id,
+                            &submission_id.submitter.as_str(),
+                            &submission_id.submission_id.as_str(),
+                            &manifest_id,
+                            &resource_types,
+                            &resource_ids,
+                            &outcomes,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("Failed to mark entries unindexed: {}", e))
+                    })?;
+                affected += updated_rows.len() as u64;
+
+                let mut matched: HashSet<(String, String)> =
+                    HashSet::with_capacity(updated_rows.len());
+                for row in updated_rows {
+                    matched.insert((row.get::<_, String>(0), row.get::<_, String>(1)));
+                }
+
+                let mut missing_urls: Vec<String> = Vec::new();
+                let mut missing_types: Vec<&str> = Vec::new();
+                let mut missing_ids: Vec<&str> = Vec::new();
+                let mut missing_outcomes: Vec<&serde_json::Value> = Vec::new();
+                let mut seen_missing: HashSet<(&str, &str)> = HashSet::new();
+                for entry in slice {
+                    let key = (entry.resource_type.as_str(), entry.resource_id.as_str());
+                    if !matched.contains(&(entry.resource_type.clone(), entry.resource_id.clone()))
+                        && seen_missing.insert(key)
+                    {
+                        missing_urls.push(format!(
+                            "unindexed:{}/{}",
+                            entry.resource_type, entry.resource_id
+                        ));
+                        missing_types.push(entry.resource_type.as_str());
+                        missing_ids.push(entry.resource_id.as_str());
+                        missing_outcomes.push(&entry.operation_outcome);
+                    }
+                }
+
+                if !missing_urls.is_empty() {
+                    let inserted = txn
+                        .execute(
+                            "INSERT INTO bulk_entry_results
+                             (tenant_id, submitter, submission_id, manifest_id, file_url,
+                              line_number, resource_type, resource_id, created, outcome,
+                              operation_outcome)
+                             SELECT $1, $2, $3, $4, u.file_url, 0, u.resource_type,
+                                    u.resource_id, NULL, 'processing-error', u.operation_outcome
+                             FROM unnest($5::text[], $6::text[], $7::text[], $8::jsonb[])
+                                  AS u(file_url, resource_type, resource_id, operation_outcome)
+                             WHERE EXISTS (
+                                 SELECT 1 FROM bulk_manifests m
+                                 WHERE m.tenant_id = $1 AND m.submitter = $2
+                                   AND m.submission_id = $3 AND m.manifest_id = $4
+                                   AND m.total_entries > 0
+                             )
+                             ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url, line_number)
+                             DO UPDATE SET resource_type = EXCLUDED.resource_type,
+                                           resource_id = EXCLUDED.resource_id,
+                                           outcome = EXCLUDED.outcome,
+                                           operation_outcome = EXCLUDED.operation_outcome",
+                            &[
+                                &tenant_id,
+                                &submission_id.submitter.as_str(),
+                                &submission_id.submission_id.as_str(),
+                                &manifest_id,
+                                &missing_urls,
+                                &missing_types,
+                                &missing_ids,
+                                &missing_outcomes,
+                            ],
+                        )
+                        .await
+                        .map_err(|e| {
+                            internal_error(format!(
+                                "Failed to record unindexed error receipts: {}",
+                                e
+                            ))
+                        })?;
+                    affected += inserted;
+                }
+            }
+        } else {
+            for slice in entries.chunks(UNINDEXED_MARK_SLICE) {
+                let resource_types: Vec<&str> =
+                    slice.iter().map(|e| e.resource_type.as_str()).collect();
+                let resource_ids: Vec<&str> =
+                    slice.iter().map(|e| e.resource_id.as_str()).collect();
+                let outcomes: Vec<&serde_json::Value> =
+                    slice.iter().map(|e| &e.operation_outcome).collect();
+                let rows = txn
+                    .execute(
+                        "UPDATE bulk_entry_results AS r
+                         SET outcome = 'processing-error', operation_outcome = u.operation_outcome
+                         FROM unnest($5::text[], $6::text[], $7::jsonb[])
+                              AS u(resource_type, resource_id, operation_outcome)
+                         WHERE r.tenant_id = $1 AND r.submitter = $2 AND r.submission_id = $3
+                           AND r.manifest_id = $4
+                           AND r.resource_type = u.resource_type AND r.resource_id = u.resource_id",
+                        &[
+                            &tenant_id,
+                            &submission_id.submitter.as_str(),
+                            &submission_id.submission_id.as_str(),
+                            &manifest_id,
+                            &resource_types,
+                            &resource_ids,
+                            &outcomes,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("Failed to mark entries unindexed: {}", e))
+                    })?;
+                affected += rows;
+            }
         }
 
         txn.commit()
@@ -1599,7 +1869,11 @@ impl PostgresBackend {
 
         let want_resources = options.wants_committed_resources();
         let mut results = Vec::with_capacity(entries.len());
-        let mut changes = Vec::with_capacity(entries.len());
+        let mut changes = Vec::with_capacity(if options.record_changes {
+            entries.len()
+        } else {
+            0
+        });
         let mut resources = Vec::new();
         let mut position = 0;
 
@@ -1665,7 +1939,11 @@ impl PostgresBackend {
         let ranges =
             grouped_fresh_create_ranges(entries).map_err(MixedAttemptError::ReplayWholeBatch)?;
         let mut results = Vec::with_capacity(entries.len());
-        let mut changes = Vec::with_capacity(entries.len());
+        let mut changes = Vec::with_capacity(if options.record_changes {
+            entries.len()
+        } else {
+            0
+        });
         let mut resources = Vec::with_capacity(if want_resources { entries.len() } else { 0 });
         for range in ranges {
             for entry in &entries[range] {
@@ -1682,12 +1960,14 @@ impl PostgresBackend {
                     created.id(),
                     true,
                 ));
-                changes.push(SubmissionChange::create(
-                    manifest_id,
-                    &entry.resource_type,
-                    created.id(),
-                    created.version_id(),
-                ));
+                if options.record_changes {
+                    changes.push(SubmissionChange::create(
+                        manifest_id,
+                        &entry.resource_type,
+                        created.id(),
+                        created.version_id(),
+                    ));
+                }
                 if want_resources {
                     resources.push(created);
                 }
@@ -1741,7 +2021,7 @@ impl PostgresBackend {
                             "issue": [{
                                 "severity": "error",
                                 "code": "exception",
-                                "diagnostics": error.to_string()
+                                "diagnostics": error.client_text()
                             }]
                         }),
                     ),
@@ -1765,7 +2045,11 @@ impl PostgresBackend {
     ) -> StorageResult<ProcessedEntryBatch> {
         let mut results = Vec::with_capacity(entries.len());
         let mut unflushed_result_start = 0;
-        let mut pending_changes = Vec::with_capacity(BOOKKEEPING_FLUSH_SIZE);
+        let mut pending_changes = Vec::with_capacity(if options.record_changes {
+            BOOKKEEPING_FLUSH_SIZE
+        } else {
+            0
+        });
         let mut error_count = 0u32;
         let mut aborted_on_max_errors = false;
         let file_url = options.file_url.as_deref().unwrap_or("");
@@ -1786,13 +2070,14 @@ impl PostgresBackend {
                 );
                 results.push(skip_result);
                 if results.len() - unflushed_result_start == BOOKKEEPING_FLUSH_SIZE {
-                    Self::flush_entry_rows_tx(
+                    self.flush_entry_rows_tx(
                         txn,
                         submission_id,
                         manifest_id,
                         file_url,
                         &results[unflushed_result_start..],
                         &pending_changes,
+                        options.receipt_mode,
                     )
                     .await?;
                     unflushed_result_start = results.len();
@@ -1822,13 +2107,14 @@ impl PostgresBackend {
                 committed_resources.push(stored);
             }
             if results.len() - unflushed_result_start == BOOKKEEPING_FLUSH_SIZE {
-                Self::flush_entry_rows_tx(
+                self.flush_entry_rows_tx(
                     txn,
                     submission_id,
                     manifest_id,
                     file_url,
                     &results[unflushed_result_start..],
                     &pending_changes,
+                    options.receipt_mode,
                 )
                 .await?;
                 unflushed_result_start = results.len();
@@ -1836,13 +2122,14 @@ impl PostgresBackend {
             }
         }
 
-        Self::flush_entry_rows_tx(
+        self.flush_entry_rows_tx(
             txn,
             submission_id,
             manifest_id,
             file_url,
             &results[unflushed_result_start..],
             &pending_changes,
+            options.receipt_mode,
         )
         .await?;
 
@@ -1905,14 +2192,16 @@ impl PostgresBackend {
                         ));
                     }
 
-                    let change = SubmissionChange::update(
-                        manifest_id,
-                        &entry.resource_type,
-                        id,
-                        current.version_id(),
-                        (current.version_id().parse::<i32>().unwrap_or(0) + 1).to_string(),
-                        current.content().clone(),
-                    );
+                    let change = options.record_changes.then(|| {
+                        SubmissionChange::update(
+                            manifest_id,
+                            &entry.resource_type,
+                            id,
+                            current.version_id(),
+                            (current.version_id().parse::<i32>().unwrap_or(0) + 1).to_string(),
+                            current.content().clone(),
+                        )
+                    });
                     let updated = txn.update(&current, content).await?;
 
                     Ok((
@@ -1922,7 +2211,7 @@ impl PostgresBackend {
                             updated.id(),
                             false,
                         ),
-                        Some(change),
+                        change,
                         Some(updated),
                     ))
                 }
@@ -1933,12 +2222,14 @@ impl PostgresBackend {
                             options.content_to_write(None, &entry.resource),
                         )
                         .await?;
-                    let change = SubmissionChange::create(
-                        manifest_id,
-                        &entry.resource_type,
-                        created.id(),
-                        created.version_id(),
-                    );
+                    let change = options.record_changes.then(|| {
+                        SubmissionChange::create(
+                            manifest_id,
+                            &entry.resource_type,
+                            created.id(),
+                            created.version_id(),
+                        )
+                    });
 
                     Ok((
                         BulkEntryResult::success(
@@ -1947,7 +2238,7 @@ impl PostgresBackend {
                             created.id(),
                             true,
                         ),
-                        Some(change),
+                        change,
                         Some(created),
                     ))
                 }
@@ -1959,12 +2250,14 @@ impl PostgresBackend {
                     options.content_to_write(None, &entry.resource),
                 )
                 .await?;
-            let change = SubmissionChange::create(
-                manifest_id,
-                &entry.resource_type,
-                created.id(),
-                created.version_id(),
-            );
+            let change = options.record_changes.then(|| {
+                SubmissionChange::create(
+                    manifest_id,
+                    &entry.resource_type,
+                    created.id(),
+                    created.version_id(),
+                )
+            });
 
             Ok((
                 BulkEntryResult::success(
@@ -1973,7 +2266,7 @@ impl PostgresBackend {
                     created.id(),
                     true,
                 ),
-                Some(change),
+                change,
                 Some(created),
             ))
         }
@@ -1981,13 +2274,16 @@ impl PostgresBackend {
 
     /// Flushes rollback records and per-line receipts on the batch transaction's
     /// client, so they commit (or vanish) with the entry writes.
+    #[allow(clippy::too_many_arguments)]
     async fn flush_entry_rows_tx(
+        &self,
         txn: &super::transaction::PostgresTransaction,
         submission_id: &SubmissionId,
         manifest_id: &str,
         file_url: &str,
         results: &[BulkEntryResult],
         changes: &[SubmissionChange],
+        receipt_mode: BulkSubmitReceiptMode,
     ) -> StorageResult<()> {
         use crate::core::Transaction;
 
@@ -2046,13 +2342,48 @@ impl PostgresBackend {
                 )
                 .await
         };
-        let line_numbers: Vec<i32> = results.iter().map(|r| r.line_number as i32).collect();
-        let result_types: Vec<String> = results.iter().map(|r| r.resource_type.clone()).collect();
+
+        let receipts: Vec<&BulkEntryResult> = match receipt_mode {
+            BulkSubmitReceiptMode::All => results.iter().collect(),
+            BulkSubmitReceiptMode::ErrorsOnly => results
+                .iter()
+                .filter(|r| !r.is_success() || r.operation_outcome.is_some())
+                .collect(),
+        };
+        let stale_error_lines: Vec<i32> = if receipt_mode == BulkSubmitReceiptMode::ErrorsOnly {
+            let clean_file = {
+                let guard = self
+                    .clean_errors_only_files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.contains(&(
+                    tenant_id.clone(),
+                    submission_id.submitter.clone(),
+                    submission_id.submission_id.clone(),
+                    manifest_id.to_string(),
+                    file_url.to_string(),
+                ))
+            };
+            if clean_file {
+                Vec::new()
+            } else {
+                results
+                    .iter()
+                    .filter(|r| r.is_success() && r.operation_outcome.is_none())
+                    .map(|r| r.line_number as i32)
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let line_numbers: Vec<i32> = receipts.iter().map(|r| r.line_number as i32).collect();
+        let result_types: Vec<String> = receipts.iter().map(|r| r.resource_type.clone()).collect();
         let resource_ids: Vec<Option<String>> =
-            results.iter().map(|r| r.resource_id.clone()).collect();
-        let created: Vec<bool> = results.iter().map(|r| r.created).collect();
-        let outcome_codes: Vec<String> = results.iter().map(|r| r.outcome.to_string()).collect();
-        let outcome_json: Vec<Option<Value>> = results
+            receipts.iter().map(|r| r.resource_id.clone()).collect();
+        let created: Vec<bool> = receipts.iter().map(|r| r.created).collect();
+        let outcome_codes: Vec<String> = receipts.iter().map(|r| r.outcome.to_string()).collect();
+        let outcome_json: Vec<Option<Value>> = receipts
             .iter()
             .map(|r| r.operation_outcome.clone())
             .collect();
@@ -2069,45 +2400,81 @@ impl PostgresBackend {
             &outcome_codes,
             &outcome_json,
         ];
-        let store_receipt = super::cached::execute_cached(
-            client,
-            // Upsert: the worker re-fetches a whole file after a transient
-            // failure, and the retry must overwrite its own earlier rows
-            // instead of colliding with them (#457).
-            "WITH receipt_rows AS (
-                 SELECT $5::text AS file_url, rows.*
-                 FROM UNNEST(
-                     $6::integer[], $7::text[], $8::text[], $9::boolean[],
-                     $10::text[], $11::jsonb[]
-                 ) WITH ORDINALITY AS rows(
-                     line_number, resource_type, resource_id, created,
-                     outcome, operation_outcome, ordinal
+        let store_receipt = async {
+            if !stale_error_lines.is_empty() {
+                super::cached::execute_cached(
+                    client,
+                    "DELETE FROM bulk_entry_results
+                     WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                       AND manifest_id = $4 AND file_url = $5
+                       AND line_number = ANY($6::integer[])",
+                    &[
+                        &tenant_id,
+                        &submission_id.submitter.as_str(),
+                        &submission_id.submission_id.as_str(),
+                        &manifest_id,
+                        &file_url,
+                        &stale_error_lines,
+                    ],
+                )
+                .await?;
+            }
+            if receipts.is_empty() {
+                return Ok(0);
+            }
+            super::cached::execute_cached(
+                client,
+                // Upsert: the worker re-fetches a whole file after a transient
+                // failure, and the retry must overwrite its own earlier rows
+                // instead of colliding with them (#457).
+                "WITH receipt_rows AS (
+                     SELECT $5::text AS file_url, rows.*
+                     FROM UNNEST(
+                         $6::integer[], $7::text[], $8::text[], $9::boolean[],
+                         $10::text[], $11::jsonb[]
+                     ) WITH ORDINALITY AS rows(
+                         line_number, resource_type, resource_id, created,
+                         outcome, operation_outcome, ordinal
+                     )
+                 ), latest_receipts AS (
+                     SELECT DISTINCT ON (file_url, line_number)
+                         file_url, line_number, resource_type, resource_id,
+                         created, outcome, operation_outcome
+                     FROM receipt_rows
+                     ORDER BY file_url, line_number, ordinal DESC
                  )
-             ), latest_receipts AS (
-                 SELECT DISTINCT ON (file_url, line_number)
-                     file_url, line_number, resource_type, resource_id,
-                     created, outcome, operation_outcome
-                 FROM receipt_rows
-                 ORDER BY file_url, line_number, ordinal DESC
-             )
-             INSERT INTO bulk_entry_results
-             (tenant_id, submitter, submission_id, manifest_id, file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome)
-             SELECT $1, $2, $3, $4, file_url, line_number, resource_type,
-                    resource_id, created, outcome, operation_outcome
-             FROM latest_receipts
-             ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url, line_number)
-             DO UPDATE SET resource_type = EXCLUDED.resource_type,
-                           resource_id = EXCLUDED.resource_id,
-                           created = EXCLUDED.created,
-                           outcome = EXCLUDED.outcome,
-                           operation_outcome = EXCLUDED.operation_outcome",
-            &receipt_params,
-        );
+                 INSERT INTO bulk_entry_results
+                 (tenant_id, submitter, submission_id, manifest_id, file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome)
+                 SELECT $1, $2, $3, $4, file_url, line_number, resource_type,
+                        resource_id, created, outcome, operation_outcome
+                 FROM latest_receipts
+                 ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url, line_number)
+                 DO UPDATE SET resource_type = EXCLUDED.resource_type,
+                               resource_id = EXCLUDED.resource_id,
+                               created = EXCLUDED.created,
+                               outcome = EXCLUDED.outcome,
+                               operation_outcome = EXCLUDED.operation_outcome",
+                &receipt_params,
+            )
+            .await
+        };
         let (change_res, receipt_res) = futures::future::join(record_change, store_receipt).await;
         change_res.map_err(|e| internal_error(format!("Failed to record change: {}", e)))?;
         receipt_res.map_err(|e| internal_error(format!("Failed to store entry result: {}", e)))?;
 
         Ok(())
+    }
+}
+
+struct CleanErrorsOnlyFileGuard {
+    files: super::backend::CleanErrorsOnlyFiles,
+    key: super::backend::CleanErrorsOnlyFileKey,
+}
+
+impl Drop for CleanErrorsOnlyFileGuard {
+    fn drop(&mut self) {
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
     }
 }
 
@@ -2122,6 +2489,59 @@ impl StreamingBulkSubmitProvider for PostgresBackend {
         reader: Box<dyn AsyncBufRead + Send + Unpin>,
         options: &BulkProcessingOptions,
     ) -> StorageResult<StreamProcessingResult> {
+        let _clean_guard = if options.receipt_mode == BulkSubmitReceiptMode::ErrorsOnly
+            && let Some(file_url) = options.file_url.as_deref()
+        {
+            let tenant_id = tenant.tenant_id().as_str();
+            let client = self.get_client().await?;
+            let has_prior_errors: bool = client
+                .query_one(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM bulk_entry_results
+                         WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                           AND manifest_id = $4 AND file_url = $5
+                           AND outcome <> 'success'
+                         LIMIT 1
+                     )",
+                    &[
+                        &tenant_id,
+                        &submission_id.submitter.as_str(),
+                        &submission_id.submission_id.as_str(),
+                        &manifest_id,
+                        &file_url,
+                    ],
+                )
+                .await
+                .map_err(|e| {
+                    internal_error(format!("Failed to probe prior error receipts: {}", e))
+                })?
+                .get(0);
+            if !has_prior_errors {
+                let key = (
+                    tenant_id.to_string(),
+                    submission_id.submitter.clone(),
+                    submission_id.submission_id.clone(),
+                    manifest_id.to_string(),
+                    file_url.to_string(),
+                );
+                {
+                    let mut guard = self
+                        .clean_errors_only_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.insert(key.clone());
+                }
+                Some(CleanErrorsOnlyFileGuard {
+                    files: self.clean_errors_only_files.clone(),
+                    key,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // The shared pipelined driver: the next batch is parsed while this
         // one writes, and — up to `max_batch_writers` — several batches of
         // the file are in flight with their charge step kept in file order.
@@ -2187,11 +2607,19 @@ impl BulkSubmitRollbackProvider for PostgresBackend {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
 
+        self.require_recorded_changes(&client, tenant_id, submission_id)
+            .await?;
+
         let sql = format!(
-            "SELECT change_id, manifest_id, change_type, resource_type, resource_id, previous_version, new_version, previous_content, changed_at
-             FROM bulk_submission_changes
-             WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
-             ORDER BY changed_at DESC
+            "SELECT c.change_id, c.manifest_id, c.change_type, c.resource_type, c.resource_id, c.previous_version, c.new_version, c.previous_content, c.changed_at
+             FROM bulk_submission_changes c
+             INNER JOIN bulk_submissions s
+               ON s.tenant_id = c.tenant_id
+              AND s.submitter = c.submitter
+              AND s.submission_id = c.submission_id
+             WHERE c.tenant_id = $1 AND c.submitter = $2 AND c.submission_id = $3
+               AND s.status <> 'purging'
+             ORDER BY c.changed_at DESC
              LIMIT {} OFFSET {}",
             limit, offset
         );
@@ -2243,9 +2671,88 @@ impl BulkSubmitRollbackProvider for PostgresBackend {
     async fn rollback_change(
         &self,
         tenant: &TenantContext,
-        _submission_id: &SubmissionId,
+        submission_id: &SubmissionId,
         change: &SubmissionChange,
     ) -> StorageResult<bool> {
+        {
+            let client = self.get_client().await?;
+            let tenant_id = tenant.tenant_id().as_str();
+            if self.untracked_changes_table_ready.load(Ordering::Acquire) {
+                let row = client
+                    .query_one(
+                        "SELECT
+                             EXISTS (
+                                 SELECT 1 FROM bulk_submissions
+                                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                                   AND status <> 'purging'
+                             ),
+                             EXISTS (
+                                 SELECT 1 FROM bulk_submissions_untracked_changes
+                                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                             )",
+                        &[
+                            &tenant_id,
+                            &submission_id.submitter.as_str(),
+                            &submission_id.submission_id.as_str(),
+                        ],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("Failed to check submission rollback state: {e}"))
+                    })?;
+                let visible: bool = row.get(0);
+                let untracked: bool = row.get(1);
+                if !visible {
+                    return Err(StorageError::BulkSubmit(
+                        BulkSubmitError::SubmissionNotFound {
+                            submitter: submission_id.submitter.clone(),
+                            submission_id: submission_id.submission_id.clone(),
+                        },
+                    ));
+                }
+                if untracked {
+                    return Err(untracked_changes_error(submission_id));
+                }
+            } else {
+                let row = client
+                    .query_one(
+                        "SELECT
+                             EXISTS (
+                                 SELECT 1 FROM bulk_submissions
+                                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                                   AND status <> 'purging'
+                             ),
+                             to_regclass('bulk_submissions_untracked_changes') IS NOT NULL",
+                        &[
+                            &tenant_id,
+                            &submission_id.submitter.as_str(),
+                            &submission_id.submission_id.as_str(),
+                        ],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("Failed to check submission rollback state: {e}"))
+                    })?;
+                let visible: bool = row.get(0);
+                let untracked_table_exists: bool = row.get(1);
+                if untracked_table_exists {
+                    self.untracked_changes_table_ready
+                        .store(true, Ordering::Release);
+                }
+                if !visible {
+                    return Err(StorageError::BulkSubmit(
+                        BulkSubmitError::SubmissionNotFound {
+                            submitter: submission_id.submitter.clone(),
+                            submission_id: submission_id.submission_id.clone(),
+                        },
+                    ));
+                }
+                if untracked_table_exists {
+                    self.require_recorded_changes(&client, tenant_id, submission_id)
+                        .await?;
+                }
+            }
+        }
         match change.change_type {
             ChangeType::Create => {
                 match self
@@ -2470,6 +2977,15 @@ impl SubmitClaimStrategy for PostgresBackend {
 
 #[async_trait]
 impl SubmitWorkerStorage for PostgresBackend {
+    async fn begin_bulk_ingest(&self, estimated_resources: Option<u64>) -> StorageResult<bool> {
+        self.begin_patient_export_index_defer_pg(estimated_resources)
+            .await
+    }
+
+    async fn end_bulk_ingest(&self) -> StorageResult<()> {
+        self.end_patient_export_index_defer_pg().await
+    }
+
     /// #1125: the marker that says this manifest still owes a search-index
     /// rebuild, with the types it covers (#1283). It lives on the manifest
     /// row, so it survives a restart that loses the in-process job map.
@@ -2561,7 +3077,11 @@ impl SubmitWorkerStorage for PostgresBackend {
             .query(
                 "SELECT manifest_url, fhir_base_url, output_format, file_request_headers,
                         oauth_metadata_urls, file_encryption_key, last_processed_line,
-                        import_directives, submission_metadata
+                        import_directives, submission_metadata,
+                        (SELECT s.owner_subject FROM bulk_submissions s
+                         WHERE s.tenant_id = bulk_manifests.tenant_id
+                           AND s.submitter = bulk_manifests.submitter
+                           AND s.submission_id = bulk_manifests.submission_id)
                 FROM bulk_manifests
                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
                   AND manifest_id = $4 AND status = 'processing'
@@ -2588,18 +3108,19 @@ impl SubmitWorkerStorage for PostgresBackend {
         let last_processed_line: i64 = row.get(6);
         let import_json: Option<String> = row.get(7);
         let metadata_json: Option<String> = row.get(8);
+        let owner_subject: Option<String> = row.get(9);
 
-        let file_request_headers: Vec<(String, String)> = headers_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
+        // Sealed at rest (GHSA-g93p-8hm6-4f25); a value that does not open
+        // fails the manifest rather than fetching without it.
+        let secrets = bulk_submit_secrets::open_fetch_secrets(
+            &fetch_secret_scope(&lease.tenant, &lease.submission_id, &lease.manifest_id),
+            headers_json.as_deref(),
+            encryption_json.as_deref(),
+        );
         let oauth_metadata_urls: Vec<String> = oauth_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
-        let file_encryption_key: Option<Value> = encryption_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
         let import_directives: Vec<(String, String)> = import_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -2640,15 +3161,17 @@ impl SubmitWorkerStorage for PostgresBackend {
             manifest_url,
             fhir_base_url,
             output_format,
-            file_request_headers,
+            file_request_headers: secrets.file_request_headers,
             oauth_metadata_urls,
-            file_encryption_key,
+            file_encryption_key: secrets.file_encryption_key,
             import_directives,
             metadata,
             last_processed_line: last_processed_line.max(0) as u64,
             file_resume_lines,
             completed_output_files,
             fhir_version,
+            owner_subject,
+            fetch_secrets_error: secrets.error,
         })
     }
 
@@ -2827,10 +3350,27 @@ impl SubmitWorkerStorage for PostgresBackend {
                 LeaseError::Storage(internal_error(format!("record completed file: {e}")))
             })?;
         if affected == 0 {
-            Err(lease_lost(lease))
-        } else {
-            Ok(())
+            return Err(lease_lost(lease));
         }
+        client
+            .execute(
+                "UPDATE bulk_manifests SET attempts = 0
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                   AND manifest_id = $4 AND worker_id = $5 AND fencing_token = $6",
+                &[
+                    &lease.tenant.tenant_id().as_str(),
+                    &lease.submission_id.submitter,
+                    &lease.submission_id.submission_id,
+                    &lease.manifest_id,
+                    &lease.worker_id.as_str(),
+                    &(lease.fencing_token as i64),
+                ],
+            )
+            .await
+            .map_err(|e| {
+                LeaseError::Storage(internal_error(format!("refund manifest attempts: {e}")))
+            })?;
+        Ok(())
     }
 
     async fn record_submit_file(
@@ -2932,11 +3472,16 @@ impl SubmitWorkerStorage for PostgresBackend {
         let client = self.get_client().await?;
         let fhir_base_url = fetch.fhir_base_url.map(|s| s.to_string());
         let output_format = fetch.output_format.map(|s| s.to_string());
-        let headers_json = serde_json::to_string(fetch.file_request_headers).ok();
+        // Never stored in the clear (GHSA-g93p-8hm6-4f25).
+        let sealed = bulk_submit_secrets::seal_fetch_secrets(
+            &fetch_secret_scope(tenant, id, manifest_id),
+            fetch.file_request_headers,
+            fetch.file_encryption_key,
+        )
+        .map_err(|e| internal_error(format!("seal manifest fetch credentials: {e}")))?;
+        let headers_json = sealed.file_request_headers;
         let oauth_json = serde_json::to_string(fetch.oauth_metadata_urls).ok();
-        let encryption_json = fetch
-            .file_encryption_key
-            .and_then(|v| serde_json::to_string(v).ok());
+        let encryption_json = sealed.file_encryption_key;
         let import_json = serde_json::to_string(fetch.import_directives).ok();
         let metadata_json = serde_json::to_string(fetch.metadata).ok();
         client
@@ -2986,7 +3531,8 @@ impl SubmitWorkerStorage for PostgresBackend {
         let ids: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
         client
             .execute(
-                "UPDATE bulk_manifests SET status = 'replaced'
+                "UPDATE bulk_manifests SET status = 'replaced',
+                     file_request_headers = NULL, file_encryption_key = NULL
                  WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3 AND manifest_url = $4",
                 &[&tenant_id, &id.submitter, &id.submission_id, &manifest_url],
             )
@@ -3034,7 +3580,8 @@ impl SubmitWorkerStorage for PostgresBackend {
         let rows = client
             .query(
                 "SELECT poll_token FROM bulk_submissions
-                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3",
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                   AND status <> 'purging'",
                 &[&tenant_id, &id.submitter, &id.submission_id],
             )
             .await
@@ -3053,6 +3600,7 @@ impl SubmitWorkerStorage for PostgresBackend {
             .query(
                 "UPDATE bulk_submissions SET poll_token = COALESCE(poll_token, $1)
                  WHERE tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                   AND status <> 'purging'
                  RETURNING poll_token",
                 &[&token, &tenant_id, &id.submitter, &id.submission_id],
             )
@@ -3073,28 +3621,31 @@ impl SubmitWorkerStorage for PostgresBackend {
         let client = self.get_client().await?;
         let cutoff = now
             - chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(86400));
-        // Terminal submissions, plus `in-progress` ones with no unfinished
-        // manifest (abandoned). A submission with a `pending`/`processing`
+        // Aborted submissions, plus `complete` or `in-progress` ones with no
+        // unfinished manifest. A submission with a `pending`/`processing`
         // manifest is live work even when `updated_at` is old (heartbeats do
-        // not bump it), so it is never listed (#2280). Unknown statuses are
-        // excluded in SQL rather than after the LIMIT: a row the sweep cannot
-        // act on would otherwise shorten every page and stop it after one.
-        let rows = client
-            .query(
-                "SELECT s.tenant_id, s.submitter, s.submission_id, s.status
+        // not bump it), so it is never listed (#2280) -- `complete` included:
+        // it only means no further manifests will come. Stale `'purging'` rows
+        // left by an interrupted chunked purge (which keep their original
+        // `updated_at`) are always included so a flag-off restart or mixed
+        // deployment still recovers them cleanly.
+        // Unknown statuses are excluded in SQL rather than after the LIMIT: a
+        // row the sweep cannot act on would otherwise shorten every page and
+        // stop it after one.
+        let sql = "SELECT s.tenant_id, s.submitter, s.submission_id, s.status
                  FROM bulk_submissions s
                  WHERE s.updated_at < $1
-                   AND (s.status IN ('complete', 'aborted')
-                        OR (s.status IN ('in-progress', 'in_progress')
+                   AND (s.status IN ('aborted', 'purging')
+                        OR (s.status IN ('complete', 'in-progress', 'in_progress')
                             AND NOT EXISTS (
                                 SELECT 1 FROM bulk_manifests m
                                 WHERE m.tenant_id = s.tenant_id
                                   AND m.submitter = s.submitter
                                   AND m.submission_id = s.submission_id
                                   AND m.status IN ('pending', 'processing'))))
-                 ORDER BY s.updated_at LIMIT $2",
-                &[&cutoff, &(limit as i64)],
-            )
+                 ORDER BY s.updated_at LIMIT $2";
+        let rows = client
+            .query(sql, &[&cutoff, &(limit as i64)])
             .await
             .map_err(|e| internal_error(format!("list expired: {e}")))?;
         rows.iter()
@@ -3103,15 +3654,20 @@ impl SubmitWorkerStorage for PostgresBackend {
                 let submitter: String = r.get(1);
                 let submission_id: String = r.get(2);
                 let status: String = r.get(3);
+                let parsed_status = if status == "purging" {
+                    SubmissionStatus::Aborted
+                } else {
+                    status
+                        .parse()
+                        .map_err(|e| internal_error(format!("list expired: {e}")))?
+                };
                 Ok(crate::core::bulk_submit_worker::ExpiredSubmission {
                     tenant: TenantContext::new(
                         TenantId::new(tenant_id),
                         TenantPermissions::full_access(),
                     ),
                     id: SubmissionId::new(submitter, submission_id),
-                    status: status
-                        .parse()
-                        .map_err(|e| internal_error(format!("list expired: {e}")))?,
+                    status: parsed_status,
                 })
             })
             .collect()
@@ -3123,25 +3679,45 @@ impl SubmitWorkerStorage for PostgresBackend {
         id: &SubmissionId,
         cutoff: DateTime<Utc>,
     ) -> StorageResult<bool> {
-        let client = self.get_client().await?;
-        // One conditional DELETE re-checks "still terminal and idle" atomically;
-        // manifests, entry receipts, changes, per-file progress and submit
-        // files go with it through ON DELETE CASCADE.
-        let deleted = client
-            .execute(
-                "DELETE FROM bulk_submissions
-                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
-                   AND status IN ('complete', 'aborted') AND updated_at < $4",
-                &[
-                    &tenant.tenant_id().as_str(),
-                    &id.submitter.as_str(),
-                    &id.submission_id.as_str(),
-                    &cutoff,
-                ],
-            )
+        if self.bulk_submit_chunked_purge {
+            return self
+                .purge_submission_with_chunk_size(tenant, id, cutoff, PURGE_SUBMISSION_CHUNK_SIZE)
+                .await;
+        }
+        let deleted = {
+            let client = self.get_client().await?;
+            // One conditional DELETE re-checks "still terminal and idle" atomically
+            // (a complete submission with a manifest still being ingested is not
+            // idle); manifests, entry receipts, changes, per-file progress and
+            // submit files go with it through ON DELETE CASCADE.
+            client
+                .execute(
+                    "DELETE FROM bulk_submissions
+                     WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                       AND status IN ('complete', 'aborted') AND updated_at < $4
+                       AND NOT (status = 'complete' AND EXISTS (
+                           SELECT 1 FROM bulk_manifests m
+                           WHERE m.tenant_id = bulk_submissions.tenant_id
+                             AND m.submitter = bulk_submissions.submitter
+                             AND m.submission_id = bulk_submissions.submission_id
+                             AND m.status IN ('pending', 'processing')))",
+                    &[
+                        &tenant.tenant_id().as_str(),
+                        &id.submitter.as_str(),
+                        &id.submission_id.as_str(),
+                        &cutoff,
+                    ],
+                )
+                .await
+                .map_err(|e| internal_error(format!("purge submission: {e}")))?
+        };
+        if deleted > 0 {
+            return Ok(true);
+        }
+        // Recover stale `'purging'` rows left by an earlier chunked purge even
+        // when `HFS_BULK_SUBMIT_CHUNKED_PURGE` is currently disabled.
+        self.purge_submission_with_chunk_size(tenant, id, cutoff, PURGE_SUBMISSION_CHUNK_SIZE)
             .await
-            .map_err(|e| internal_error(format!("purge submission: {e}")))?;
-        Ok(deleted > 0)
     }
 
     async fn resolve_poll_token(&self, token: &str) -> StorageResult<Option<PollTokenTarget>> {
@@ -3149,7 +3725,7 @@ impl SubmitWorkerStorage for PostgresBackend {
         let rows = client
             .query(
                 "SELECT tenant_id, submitter, submission_id, owner_subject
-                 FROM bulk_submissions WHERE poll_token = $1",
+                 FROM bulk_submissions WHERE poll_token = $1 AND status <> 'purging'",
                 &[&token],
             )
             .await
@@ -3310,21 +3886,70 @@ impl SubmitWorkerStorage for PostgresBackend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
+        // Two terms. The first is the open submissions that hold a place:
+        // no manifests yet, or one still pending or processing. The second is
+        // the `complete` submissions with a manifest still pending or
+        // processing; it starts from those manifests, not from the
+        // submissions, so that completed submissions kept until the TTL sweep
+        // are not each looked up on every kick-off.
         let client = self.get_client().await?;
         let row = client
             .query_one(
-                "SELECT COUNT(*) FROM bulk_submissions s
-                 WHERE s.tenant_id = $1 AND s.status = 'in-progress'
-                   AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
-                                    WHERE m.tenant_id = s.tenant_id
-                                      AND m.submitter = s.submitter
-                                      AND m.submission_id = s.submission_id)
-                        OR EXISTS (SELECT 1 FROM bulk_manifests m
-                                   WHERE m.tenant_id = s.tenant_id
-                                     AND m.submitter = s.submitter
-                                     AND m.submission_id = s.submission_id
-                                     AND m.status IN ('pending', 'processing')))",
+                "SELECT
+                  (SELECT COUNT(*) FROM bulk_submissions s
+                   WHERE s.tenant_id = $1 AND s.status = 'in-progress'
+                     AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                      WHERE m.tenant_id = s.tenant_id
+                                        AND m.submitter = s.submitter
+                                        AND m.submission_id = s.submission_id)
+                          OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                     WHERE m.tenant_id = s.tenant_id
+                                       AND m.submitter = s.submitter
+                                       AND m.submission_id = s.submission_id
+                                       AND m.status IN ('pending', 'processing'))))
+                  + (SELECT COUNT(*) FROM (
+                       SELECT DISTINCT m.tenant_id, m.submitter, m.submission_id
+                       FROM bulk_manifests m
+                       CROSS JOIN bulk_submissions s
+                       WHERE m.tenant_id = $1 AND m.status IN ('pending', 'processing')
+                         AND s.tenant_id = m.tenant_id
+                         AND s.submitter = m.submitter
+                         AND s.submission_id = m.submission_id
+                         AND s.status = 'complete') AS queued_on_complete)",
                 &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        let count: i64 = row.get(0);
+        Ok(count.max(0) as u64)
+    }
+
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_one(
+                "SELECT
+                  (SELECT COUNT(*) FROM bulk_submissions s
+                   WHERE s.status = 'in-progress'
+                     AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                      WHERE m.tenant_id = s.tenant_id
+                                        AND m.submitter = s.submitter
+                                        AND m.submission_id = s.submission_id)
+                          OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                     WHERE m.tenant_id = s.tenant_id
+                                       AND m.submitter = s.submitter
+                                       AND m.submission_id = s.submission_id
+                                       AND m.status IN ('pending', 'processing'))))
+                  + (SELECT COUNT(*) FROM (
+                       SELECT DISTINCT m.tenant_id, m.submitter, m.submission_id
+                       FROM bulk_manifests m
+                       CROSS JOIN bulk_submissions s
+                       WHERE m.status IN ('pending', 'processing')
+                         AND s.tenant_id = m.tenant_id
+                         AND s.submitter = m.submitter
+                         AND s.submission_id = m.submission_id
+                         AND s.status = 'complete') AS queued_on_complete)",
+                &[],
             )
             .await
             .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
@@ -3367,6 +3992,721 @@ impl SubmitWorkerStorage for PostgresBackend {
 }
 
 impl PostgresBackend {
+    /// Lazily creates `bulk_submissions_untracked_changes` once per process
+    /// when a batch opts into `HFS_BULK_SUBMIT_RECORD_CHANGES=false`. Never
+    /// called on the default (`record_changes=true`) path, leaving
+    /// `schema_version` unchanged.
+    async fn ensure_untracked_changes_table(&self) -> StorageResult<()> {
+        let _ddl_guard = self.untracked_changes_ddl_lock.lock().await;
+        if self.untracked_changes_table_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        for attempt in 1..=UNTRACKED_CHANGES_DDL_ATTEMPTS {
+            let mut client = self.get_client().await?;
+            let ddl_res: Result<(), tokio_postgres::Error> = async {
+                let tx = client.transaction().await?;
+                tx.batch_execute(&format!(
+                    "SET LOCAL lock_timeout = '{UNTRACKED_CHANGES_DDL_LOCK_TIMEOUT_MS}ms'"
+                ))
+                .await?;
+                tx.batch_execute(
+                    "CREATE TABLE IF NOT EXISTS bulk_submissions_untracked_changes (
+                         tenant_id TEXT NOT NULL,
+                         submitter TEXT NOT NULL,
+                         submission_id TEXT NOT NULL,
+                         PRIMARY KEY (tenant_id, submitter, submission_id),
+                         FOREIGN KEY (tenant_id, submitter, submission_id)
+                             REFERENCES bulk_submissions(tenant_id, submitter, submission_id)
+                             ON DELETE CASCADE
+                     )",
+                )
+                .await?;
+                tx.commit().await
+            }
+            .await;
+
+            match ddl_res {
+                Ok(()) => {
+                    self.untracked_changes_table_ready
+                        .store(true, Ordering::Release);
+                    return Ok(());
+                }
+                Err(err)
+                    if attempt < UNTRACKED_CHANGES_DDL_ATTEMPTS
+                        && matches!(
+                            err.code(),
+                            Some(
+                                &tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE
+                                    | &tokio_postgres::error::SqlState::QUERY_CANCELED
+                                    | &tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+                                    | &tokio_postgres::error::SqlState::DUPLICATE_TABLE
+                            )
+                        ) =>
+                {
+                    tracing::warn!(
+                        attempt,
+                        %err,
+                        "retrying lazy creation of bulk_submissions_untracked_changes"
+                    );
+                    tokio::time::sleep(StdDuration::from_millis(200)).await;
+                }
+                Err(err) => {
+                    return Err(internal_error(format!(
+                        "Failed to ensure bulk_submissions_untracked_changes table: {err}"
+                    )));
+                }
+            }
+        }
+        unreachable!("UNTRACKED_CHANGES_DDL_ATTEMPTS >= 1")
+    }
+
+    async fn require_recorded_changes(
+        &self,
+        client: &deadpool_postgres::Client,
+        tenant_id: &str,
+        submission_id: &SubmissionId,
+    ) -> StorageResult<()> {
+        if !self.untracked_changes_table_ready.load(Ordering::Acquire) {
+            let exists: bool = client
+                .query_one(
+                    "SELECT to_regclass('bulk_submissions_untracked_changes') IS NOT NULL",
+                    &[],
+                )
+                .await
+                .map_err(|e| {
+                    internal_error(format!(
+                        "Failed to inspect bulk_submissions_untracked_changes: {e}"
+                    ))
+                })?
+                .get(0);
+            if !exists {
+                return Ok(());
+            }
+            self.untracked_changes_table_ready
+                .store(true, Ordering::Release);
+        }
+        let untracked: bool = client
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM bulk_submissions_untracked_changes u
+                     INNER JOIN bulk_submissions s
+                       ON s.tenant_id = u.tenant_id
+                      AND s.submitter = u.submitter
+                      AND s.submission_id = u.submission_id
+                     WHERE u.tenant_id = $1 AND u.submitter = $2 AND u.submission_id = $3
+                       AND s.status <> 'purging'
+                 )",
+                &[
+                    &tenant_id,
+                    &submission_id.submitter.as_str(),
+                    &submission_id.submission_id.as_str(),
+                ],
+            )
+            .await
+            .map_err(|e| {
+                internal_error(format!("Failed to check submission change recording: {e}"))
+            })?
+            .get(0);
+        if untracked {
+            return Err(untracked_changes_error(submission_id));
+        }
+        Ok(())
+    }
+
+    /// Marks an expired terminal submission `'purging'` (hiding it from
+    /// status, change-log, rollback, and poll-token readers and clearing its
+    /// `poll_token`), removes its large child tables
+    /// (`bulk_submission_changes`, `bulk_entry_results`) in bounded
+    /// `chunk_size`-row auto-committed transactions serialized per chunk by a
+    /// 56-bit tagged transaction-scoped `pg_try_advisory_xact_lock` with yields
+    /// between chunks, and finally deletes the parent `bulk_submissions` row.
+    ///
+    /// Claiming `'purging'` and deleting the parent row also use
+    /// `FOR UPDATE SKIP LOCKED` on `bulk_submissions` so an uncommitted child
+    /// `INSERT` holding `FOR KEY SHARE` causes an immediate non-blocking skip
+    /// rather than stalling the sweeper, while child chunks hold no row lock
+    /// on `bulk_submissions` so concurrent `clear_poll_token` calls never
+    /// block. Each child deletion rechecks that the parent row is still
+    /// `'purging'` in its own snapshot so a delayed purger cannot touch a live
+    /// replacement reusing the same key, and holds no session lock across
+    /// transactions. The keyset cursor trails by one chunk so each chunk marks
+    /// the immediately preceding chunk's dead index entries `LP_DEAD` before
+    /// deleting the next `chunk_size` live rows, then stops once a chunk
+    /// selects fewer than `chunk_size` rows and deletes every selected row,
+    /// followed by a single bounded `LIMIT 1` pass over that last chunk's
+    /// range. If a concurrent `UPDATE` (such as resource purge clearing
+    /// `previous_content`) moves a selected `ctid` or a peer deletes a row
+    /// first (`deleted < selected`), the chunk retries from the same cursor
+    /// rather than terminating early. Rows concurrently inserted behind an
+    /// already-advanced cursor (for example by a direct SQL writer or zombie
+    /// ingest) are still removed by the final parent `ON DELETE CASCADE` with
+    /// no orphans. If interrupted midway or skipped due to lock contention,
+    /// the row remains eligible for `list_expired_submissions` and a later
+    /// sweep finishes cleanly (even when `HFS_BULK_SUBMIT_CHUNKED_PURGE` is
+    /// disabled) without losing work.
+    #[doc(hidden)]
+    pub async fn purge_submission_with_chunk_size(
+        &self,
+        tenant: &TenantContext,
+        id: &SubmissionId,
+        cutoff: DateTime<Utc>,
+        chunk_size: i64,
+    ) -> StorageResult<bool> {
+        // 56-bit FNV-1a-64 hash tagged with top byte 0x50 ('P' for Purge),
+        // disjoint from 0x48-prefixed 64-bit schema/identity locks and from
+        // all two-argument (int4, int4) advisory locks.
+        fn purge_lock_key(tenant_id: &str, submitter: &str, submission_id: &str) -> i64 {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for part in [
+                tenant_id.as_bytes(),
+                submitter.as_bytes(),
+                submission_id.as_bytes(),
+            ] {
+                for &b in part {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+                hash ^= 0xff;
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            ((0x50u64 << 56) | (hash & 0x00ff_ffff_ffff_ffff)) as i64
+        }
+
+        let tenant_id = tenant.tenant_id().as_str();
+        let chunk_size = chunk_size.max(1);
+        let lock_key = purge_lock_key(tenant_id, &id.submitter, &id.submission_id);
+
+        {
+            let client = self.get_client().await?;
+            let row = query_one_cached(
+                &client,
+                "WITH gate AS MATERIALIZED (
+                     SELECT pg_try_advisory_xact_lock($1) AS acquired
+                 ),
+                 target AS (
+                     SELECT ctid
+                     FROM bulk_submissions
+                     WHERE (SELECT acquired FROM gate)
+                       AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                       AND ((status IN ('complete', 'aborted') AND updated_at < $5
+                             AND NOT (status = 'complete' AND EXISTS (
+                                 SELECT 1 FROM bulk_manifests m
+                                 WHERE m.tenant_id = bulk_submissions.tenant_id
+                                   AND m.submitter = bulk_submissions.submitter
+                                   AND m.submission_id = bulk_submissions.submission_id
+                                   AND m.status IN ('pending', 'processing'))))
+                            OR status = 'purging')
+                     FOR UPDATE SKIP LOCKED
+                 ),
+                 claimed AS (
+                     UPDATE bulk_submissions
+                     SET status = 'purging', poll_token = NULL
+                     WHERE ctid IN (SELECT ctid FROM target)
+                     RETURNING 1
+                 )
+                 SELECT (SELECT acquired FROM gate),
+                        (SELECT COUNT(*)::BIGINT FROM claimed)",
+                &[
+                    &lock_key,
+                    &tenant_id,
+                    &id.submitter.as_str(),
+                    &id.submission_id.as_str(),
+                    &cutoff,
+                ],
+            )
+            .await
+            .map_err(|e| internal_error(format!("mark submission purging: {e}")))?;
+            let acquired: bool = row.get(0);
+            let claimed: i64 = row.get(1);
+            if !acquired || claimed == 0 {
+                return Ok(false);
+            }
+        }
+
+        // A peer may finish and the same key may be reused between chunks.
+        // Serialize each chunk with a transaction-scoped 64-bit advisory lock
+        // and recheck the parent `'purging'` row in each chunk's own snapshot
+        // (without locking the parent row so concurrent `clear_poll_token`
+        // never blocks). Trailing the cursor by one chunk sets `LP_DEAD` on
+        // the immediately preceding chunk's hot index entries in
+        // `O(chunk_size)` without ever rescanning earlier chunks, so the final
+        // parent `ON DELETE CASCADE` avoids an `O(N)` heap scan.
+        let mut prev_change_id: Option<String> = None;
+        let mut last_change_id: Option<String> = None;
+        loop {
+            let (acquired, parent_ok, selected, deleted, max_change_id) = {
+                let client = self.get_client().await?;
+                let row = if let Some(ref after_id) = prev_change_id {
+                    query_one_cached(
+                        &client,
+                        "WITH gate AS MATERIALIZED (
+                             SELECT pg_try_advisory_xact_lock($1) AS acquired
+                         ),
+                         parent_ok AS MATERIALIZED (
+                             SELECT EXISTS (
+                                 SELECT 1
+                                 FROM bulk_submissions
+                                 WHERE (SELECT acquired FROM gate)
+                                   AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                   AND status = 'purging'
+                             ) AS ok
+                         ),
+                         doomed AS MATERIALIZED (
+                             SELECT ctid
+                             FROM bulk_submission_changes
+                             WHERE (SELECT ok FROM parent_ok)
+                               AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                               AND change_id > $5
+                             ORDER BY change_id
+                             LIMIT $6
+                         ),
+                         removed AS (
+                             DELETE FROM bulk_submission_changes
+                             WHERE ctid IN (SELECT ctid FROM doomed)
+                             RETURNING change_id
+                         )
+                         SELECT (SELECT acquired FROM gate),
+                                (SELECT ok FROM parent_ok),
+                                (SELECT COUNT(*)::BIGINT FROM doomed),
+                                (SELECT COUNT(*)::BIGINT FROM removed),
+                                (SELECT MAX(change_id) FROM removed)",
+                        &[
+                            &lock_key,
+                            &tenant_id,
+                            &id.submitter.as_str(),
+                            &id.submission_id.as_str(),
+                            after_id,
+                            &chunk_size,
+                        ],
+                    )
+                    .await
+                } else {
+                    query_one_cached(
+                        &client,
+                        "WITH gate AS MATERIALIZED (
+                             SELECT pg_try_advisory_xact_lock($1) AS acquired
+                         ),
+                         parent_ok AS MATERIALIZED (
+                             SELECT EXISTS (
+                                 SELECT 1
+                                 FROM bulk_submissions
+                                 WHERE (SELECT acquired FROM gate)
+                                   AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                   AND status = 'purging'
+                             ) AS ok
+                         ),
+                         doomed AS MATERIALIZED (
+                             SELECT ctid
+                             FROM bulk_submission_changes
+                             WHERE (SELECT ok FROM parent_ok)
+                               AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                             ORDER BY change_id
+                             LIMIT $5
+                         ),
+                         removed AS (
+                             DELETE FROM bulk_submission_changes
+                             WHERE ctid IN (SELECT ctid FROM doomed)
+                             RETURNING change_id
+                         )
+                         SELECT (SELECT acquired FROM gate),
+                                (SELECT ok FROM parent_ok),
+                                (SELECT COUNT(*)::BIGINT FROM doomed),
+                                (SELECT COUNT(*)::BIGINT FROM removed),
+                                (SELECT MAX(change_id) FROM removed)",
+                        &[
+                            &lock_key,
+                            &tenant_id,
+                            &id.submitter.as_str(),
+                            &id.submission_id.as_str(),
+                            &chunk_size,
+                        ],
+                    )
+                    .await
+                }
+                .map_err(|e| internal_error(format!("purge bulk_submission_changes chunk: {e}")))?;
+                (
+                    row.get::<_, bool>(0),
+                    row.get::<_, bool>(1),
+                    row.get::<_, i64>(2),
+                    row.get::<_, i64>(3),
+                    row.get::<_, Option<String>>(4),
+                )
+            };
+            if !acquired || !parent_ok {
+                return Ok(false);
+            }
+            if selected < chunk_size && deleted == selected {
+                if deleted > 0 {
+                    tokio::task::yield_now().await;
+                    let (acquired, parent_ok) = {
+                        let client = self.get_client().await?;
+                        let row = if let Some(ref after_id) = last_change_id {
+                            query_one_cached(
+                                &client,
+                                "WITH gate AS MATERIALIZED (
+                                     SELECT pg_try_advisory_xact_lock($1) AS acquired
+                                 ),
+                                 parent_ok AS MATERIALIZED (
+                                     SELECT EXISTS (
+                                         SELECT 1
+                                         FROM bulk_submissions
+                                         WHERE (SELECT acquired FROM gate)
+                                           AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                           AND status = 'purging'
+                                     ) AS ok
+                                 ),
+                                 touched AS (
+                                     SELECT 1
+                                     FROM bulk_submission_changes
+                                     WHERE (SELECT ok FROM parent_ok)
+                                       AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                       AND change_id > $5
+                                     ORDER BY change_id
+                                     LIMIT 1
+                                 )
+                                 SELECT (SELECT acquired FROM gate),
+                                        (SELECT ok FROM parent_ok),
+                                        (SELECT COUNT(*)::BIGINT FROM touched)",
+                                &[
+                                    &lock_key,
+                                    &tenant_id,
+                                    &id.submitter.as_str(),
+                                    &id.submission_id.as_str(),
+                                    after_id,
+                                ],
+                            )
+                            .await
+                        } else {
+                            query_one_cached(
+                                &client,
+                                "WITH gate AS MATERIALIZED (
+                                     SELECT pg_try_advisory_xact_lock($1) AS acquired
+                                 ),
+                                 parent_ok AS MATERIALIZED (
+                                     SELECT EXISTS (
+                                         SELECT 1
+                                         FROM bulk_submissions
+                                         WHERE (SELECT acquired FROM gate)
+                                           AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                           AND status = 'purging'
+                                     ) AS ok
+                                 ),
+                                 touched AS (
+                                     SELECT 1
+                                     FROM bulk_submission_changes
+                                     WHERE (SELECT ok FROM parent_ok)
+                                       AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                     ORDER BY change_id
+                                     LIMIT 1
+                                 )
+                                 SELECT (SELECT acquired FROM gate),
+                                        (SELECT ok FROM parent_ok),
+                                        (SELECT COUNT(*)::BIGINT FROM touched)",
+                                &[
+                                    &lock_key,
+                                    &tenant_id,
+                                    &id.submitter.as_str(),
+                                    &id.submission_id.as_str(),
+                                ],
+                            )
+                            .await
+                        }
+                        .map_err(|e| {
+                            internal_error(format!(
+                                "finalize bulk_submission_changes purge tail: {e}"
+                            ))
+                        })?;
+                        (row.get::<_, bool>(0), row.get::<_, bool>(1))
+                    };
+                    if !acquired || !parent_ok {
+                        return Ok(false);
+                    }
+                }
+                break;
+            }
+            if deleted < selected {
+                // At least one selected ctid moved under a concurrent UPDATE
+                // (e.g., resource purge clearing `previous_content`) or was
+                // deleted by a peer. Retry from the same cursor so the moved
+                // row is deleted in a chunk rather than dumped onto the final
+                // parent cascade.
+                tokio::task::yield_now().await;
+                continue;
+            }
+            prev_change_id = last_change_id;
+            last_change_id = max_change_id;
+            tokio::task::yield_now().await;
+        }
+
+        let mut prev_receipt: Option<(String, String, i32)> = None;
+        let mut last_receipt: Option<(String, String, i32)> = None;
+        loop {
+            let (acquired, parent_ok, selected, deleted, next_cursor) = {
+                let client = self.get_client().await?;
+                let row = if let Some((ref m, ref f, l)) = prev_receipt {
+                    query_one_cached(
+                        &client,
+                        "WITH gate AS MATERIALIZED (
+                             SELECT pg_try_advisory_xact_lock($1) AS acquired
+                         ),
+                         parent_ok AS MATERIALIZED (
+                             SELECT EXISTS (
+                                 SELECT 1
+                                 FROM bulk_submissions
+                                 WHERE (SELECT acquired FROM gate)
+                                   AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                   AND status = 'purging'
+                             ) AS ok
+                         ),
+                         doomed AS MATERIALIZED (
+                             SELECT ctid
+                             FROM bulk_entry_results
+                             WHERE (SELECT ok FROM parent_ok)
+                               AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                               AND (manifest_id, file_url, line_number) > ($5, $6, $7)
+                             ORDER BY manifest_id, file_url, line_number
+                             LIMIT $8
+                         ),
+                         removed AS (
+                             DELETE FROM bulk_entry_results
+                             WHERE ctid IN (SELECT ctid FROM doomed)
+                             RETURNING manifest_id, file_url, line_number
+                         ),
+                         last_key AS (
+                             SELECT manifest_id, file_url, line_number
+                             FROM removed
+                             ORDER BY manifest_id DESC, file_url DESC, line_number DESC
+                             LIMIT 1
+                         )
+                         SELECT (SELECT acquired FROM gate),
+                                (SELECT ok FROM parent_ok),
+                                (SELECT COUNT(*)::BIGINT FROM doomed),
+                                (SELECT COUNT(*)::BIGINT FROM removed),
+                                (SELECT manifest_id FROM last_key),
+                                (SELECT file_url FROM last_key),
+                                (SELECT line_number FROM last_key)",
+                        &[
+                            &lock_key,
+                            &tenant_id,
+                            &id.submitter.as_str(),
+                            &id.submission_id.as_str(),
+                            m,
+                            f,
+                            &l,
+                            &chunk_size,
+                        ],
+                    )
+                    .await
+                } else {
+                    query_one_cached(
+                        &client,
+                        "WITH gate AS MATERIALIZED (
+                             SELECT pg_try_advisory_xact_lock($1) AS acquired
+                         ),
+                         parent_ok AS MATERIALIZED (
+                             SELECT EXISTS (
+                                 SELECT 1
+                                 FROM bulk_submissions
+                                 WHERE (SELECT acquired FROM gate)
+                                   AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                   AND status = 'purging'
+                             ) AS ok
+                         ),
+                         doomed AS MATERIALIZED (
+                             SELECT ctid
+                             FROM bulk_entry_results
+                             WHERE (SELECT ok FROM parent_ok)
+                               AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                               AND (manifest_id, file_url, line_number) >= ('', '', -2147483648)
+                             ORDER BY manifest_id, file_url, line_number
+                             LIMIT $5
+                         ),
+                         removed AS (
+                             DELETE FROM bulk_entry_results
+                             WHERE ctid IN (SELECT ctid FROM doomed)
+                             RETURNING manifest_id, file_url, line_number
+                         ),
+                         last_key AS (
+                             SELECT manifest_id, file_url, line_number
+                             FROM removed
+                             ORDER BY manifest_id DESC, file_url DESC, line_number DESC
+                             LIMIT 1
+                         )
+                         SELECT (SELECT acquired FROM gate),
+                                (SELECT ok FROM parent_ok),
+                                (SELECT COUNT(*)::BIGINT FROM doomed),
+                                (SELECT COUNT(*)::BIGINT FROM removed),
+                                (SELECT manifest_id FROM last_key),
+                                (SELECT file_url FROM last_key),
+                                (SELECT line_number FROM last_key)",
+                        &[
+                            &lock_key,
+                            &tenant_id,
+                            &id.submitter.as_str(),
+                            &id.submission_id.as_str(),
+                            &chunk_size,
+                        ],
+                    )
+                    .await
+                }
+                .map_err(|e| internal_error(format!("purge bulk_entry_results chunk: {e}")))?;
+                let acquired: bool = row.get(0);
+                let parent_ok: bool = row.get(1);
+                let selected: i64 = row.get(2);
+                let deleted: i64 = row.get(3);
+                let cursor = match (
+                    row.get::<_, Option<String>>(4),
+                    row.get::<_, Option<String>>(5),
+                    row.get::<_, Option<i32>>(6),
+                ) {
+                    (Some(m), Some(f), Some(l)) => Some((m, f, l)),
+                    _ => None,
+                };
+                (acquired, parent_ok, selected, deleted, cursor)
+            };
+            if !acquired || !parent_ok {
+                return Ok(false);
+            }
+            if selected < chunk_size && deleted == selected {
+                if deleted > 0 {
+                    tokio::task::yield_now().await;
+                    let (acquired, parent_ok) = {
+                        let client = self.get_client().await?;
+                        let row = if let Some((ref m, ref f, l)) = last_receipt {
+                            query_one_cached(
+                                &client,
+                                "WITH gate AS MATERIALIZED (
+                                     SELECT pg_try_advisory_xact_lock($1) AS acquired
+                                 ),
+                                 parent_ok AS MATERIALIZED (
+                                     SELECT EXISTS (
+                                         SELECT 1
+                                         FROM bulk_submissions
+                                         WHERE (SELECT acquired FROM gate)
+                                           AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                           AND status = 'purging'
+                                     ) AS ok
+                                 ),
+                                 touched AS (
+                                     SELECT 1
+                                     FROM bulk_entry_results
+                                     WHERE (SELECT ok FROM parent_ok)
+                                       AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                       AND (manifest_id, file_url, line_number) > ($5, $6, $7)
+                                     ORDER BY manifest_id, file_url, line_number
+                                     LIMIT 1
+                                 )
+                                 SELECT (SELECT acquired FROM gate),
+                                        (SELECT ok FROM parent_ok),
+                                        (SELECT COUNT(*)::BIGINT FROM touched)",
+                                &[
+                                    &lock_key,
+                                    &tenant_id,
+                                    &id.submitter.as_str(),
+                                    &id.submission_id.as_str(),
+                                    m,
+                                    f,
+                                    &l,
+                                ],
+                            )
+                            .await
+                        } else {
+                            query_one_cached(
+                                &client,
+                                "WITH gate AS MATERIALIZED (
+                                     SELECT pg_try_advisory_xact_lock($1) AS acquired
+                                 ),
+                                 parent_ok AS MATERIALIZED (
+                                     SELECT EXISTS (
+                                         SELECT 1
+                                         FROM bulk_submissions
+                                         WHERE (SELECT acquired FROM gate)
+                                           AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                           AND status = 'purging'
+                                     ) AS ok
+                                 ),
+                                 touched AS (
+                                     SELECT 1
+                                     FROM bulk_entry_results
+                                     WHERE (SELECT ok FROM parent_ok)
+                                       AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                                       AND (manifest_id, file_url, line_number) >= ('', '', -2147483648)
+                                     ORDER BY manifest_id, file_url, line_number
+                                     LIMIT 1
+                                 )
+                                 SELECT (SELECT acquired FROM gate),
+                                        (SELECT ok FROM parent_ok),
+                                        (SELECT COUNT(*)::BIGINT FROM touched)",
+                                &[
+                                    &lock_key,
+                                    &tenant_id,
+                                    &id.submitter.as_str(),
+                                    &id.submission_id.as_str(),
+                                ],
+                            )
+                            .await
+                        }
+                        .map_err(|e| {
+                            internal_error(format!("finalize bulk_entry_results purge tail: {e}"))
+                        })?;
+                        (row.get::<_, bool>(0), row.get::<_, bool>(1))
+                    };
+                    if !acquired || !parent_ok {
+                        return Ok(false);
+                    }
+                }
+                break;
+            }
+            if deleted < selected {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let Some(cursor) = next_cursor else {
+                break;
+            };
+            prev_receipt = last_receipt;
+            last_receipt = Some(cursor);
+            tokio::task::yield_now().await;
+        }
+
+        let (acquired, deleted) = {
+            let client = self.get_client().await?;
+            let row = query_one_cached(
+                &client,
+                "WITH gate AS MATERIALIZED (
+                     SELECT pg_try_advisory_xact_lock($1) AS acquired
+                 ),
+                 target AS (
+                     SELECT ctid
+                     FROM bulk_submissions
+                     WHERE (SELECT acquired FROM gate)
+                       AND tenant_id = $2 AND submitter = $3 AND submission_id = $4
+                       AND status = 'purging'
+                     FOR UPDATE SKIP LOCKED
+                 ),
+                 removed AS (
+                     DELETE FROM bulk_submissions
+                     WHERE ctid IN (SELECT ctid FROM target)
+                     RETURNING 1
+                 )
+                 SELECT (SELECT acquired FROM gate),
+                        (SELECT COUNT(*)::BIGINT FROM removed)",
+                &[
+                    &lock_key,
+                    &tenant_id,
+                    &id.submitter.as_str(),
+                    &id.submission_id.as_str(),
+                ],
+            )
+            .await
+            .map_err(|e| internal_error(format!("purge submission: {e}")))?;
+            (row.get::<_, bool>(0), row.get::<_, i64>(1))
+        };
+        Ok(acquired && deleted > 0)
+    }
+
     /// Atomically replaces and publishes the complete artifact set for a lease.
     ///
     /// State selection, staged-row replacement, and the terminal fencing update
@@ -3730,7 +5070,8 @@ async fn publish_manifest_artifacts_in_tx(
             "UPDATE bulk_manifests
              SET status = $5, published_token = $6, publication_status = $7,
                  publication_error_message = $8, publication_worker_id = $9,
-                 worker_id = NULL, lease_expiry = NULL
+                 worker_id = NULL, lease_expiry = NULL,
+                 file_request_headers = NULL, file_encryption_key = NULL
              WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
                AND manifest_id = $4 AND status = 'processing'
                AND worker_id = $10 AND fencing_token = $11",

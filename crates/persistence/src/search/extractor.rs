@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use helios_fhir::FhirVersion;
 use helios_fhir::search::ABSTRACT_BASE_TYPES;
@@ -183,6 +184,63 @@ fn is_composite_representable(value: &IndexValue) -> bool {
     }
 }
 
+/// Returns `true` when a resource's selective clinical code fields (`code` or
+/// `vaccineCode`, matching `sof::prefilter::selective_code_param`) contain a
+/// non-string, non-null JSON value (e.g. a JSON number, boolean, array, or
+/// object) or a non-array `coding` element that token indexing does not record.
+fn resource_has_unindexed_selective_code(resource: &Value) -> bool {
+    const SELECTIVE_FIELDS: [&str; 2] = ["code", "vaccineCode"];
+    SELECTIVE_FIELDS
+        .iter()
+        .any(|field| resource.get(*field).is_some_and(value_has_unindexed_code))
+}
+
+fn value_has_unindexed_code(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::String(_) => false,
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Array(items) => items.iter().any(value_has_unindexed_code),
+        Value::Object(obj) => {
+            if obj.contains_key("code") && obj.contains_key("coding") {
+                return true;
+            }
+            if obj
+                .get("code")
+                .is_some_and(|v| !v.is_string() && !v.is_null())
+            {
+                return true;
+            }
+            if obj
+                .get("system")
+                .is_some_and(|v| !v.is_string() && !v.is_null())
+            {
+                return true;
+            }
+            if let Some(coding) = obj.get("coding") {
+                match coding {
+                    Value::Null => {}
+                    Value::Array(codings) => {
+                        if codings.iter().any(|c| {
+                            c.as_object().is_some_and(|c_obj| {
+                                c_obj
+                                    .get("code")
+                                    .is_some_and(|v| !v.is_string() && !v.is_null())
+                                    || c_obj
+                                        .get("system")
+                                        .is_some_and(|v| !v.is_string() && !v.is_null())
+                            })
+                        }) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            false
+        }
+    }
+}
+
 /// Removes the composite groups that can never match a composite search.
 ///
 /// A composite search matches only when every component matches, so an
@@ -263,10 +321,12 @@ pub fn drop_incomplete_composites(values: Vec<ExtractedValue>) -> Vec<ExtractedV
 /// costs one parse for the process instead of one per resource; the
 /// per-resource warning it produces is unchanged.
 ///
-/// Bounded by the number of distinct `(expression, resource_type)` pairs the
-/// registry can produce. A parameter is only ever prepared against a type in
-/// its own `base`, so for the 1,375-parameter R4 spec file the live set is a
-/// few thousand entries — the same order as the registry itself.
+/// A parameter is only ever prepared against a type in its own `base`, so for
+/// the 1,375-parameter R4 spec file the live set is a few thousand entries —
+/// the same order as the registry itself. Tenant-defined SearchParameters add
+/// to that set without limit, so the cache holding these is an
+/// [`ExpressionCache`]: bounded in entries and in bytes, and an expression
+/// longer than [`MAX_CACHED_EXPRESSION_BYTES`] is prepared per use instead.
 struct PreparedExpression {
     /// `filter_expression_for_resource(rewrite_choice_types(expression), rt)`.
     /// Kept as text because it appears verbatim in `ExtractionError` messages.
@@ -326,22 +386,159 @@ struct PreparedComponent {
     ast: Result<Arc<FhirPathExpression>, String>,
 }
 
-/// Keyed resource type first, then expression, so a lookup borrows both keys
-/// as `&str` and a cache hit allocates nothing.
-type PreparedMap = HashMap<String, HashMap<String, Arc<PreparedExpression>>>;
+/// Longest expression, in bytes, whose preparation is cached. A longer one is
+/// prepared on every use. The longest expression in the R4–R6 spec files is
+/// about 3 KiB.
+const MAX_CACHED_EXPRESSION_BYTES: usize = 16 * 1024;
 
-/// One [`PreparedMap`] per FHIR version: which members of an expression reach
-/// an `instant` depends on the version's element types (R6 made
+/// Ceilings of the prepared-expression cache of one FHIR version. The spec
+/// parameters of one version need a few thousand entries and under 2 MiB.
+const MAX_PREPARED_ENTRIES: usize = 16_384;
+const MAX_PREPARED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Ceilings of the composite-component cache. The spec files define fewer
+/// than a hundred distinct component expressions.
+const MAX_COMPONENT_ENTRIES: usize = 4_096;
+const MAX_COMPONENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// The single scope of the component cache, which is keyed by expression
+/// alone.
+const COMPONENT_SCOPE: &str = "";
+
+struct CachedPreparation<V> {
+    value: Arc<V>,
+    weight: usize,
+}
+
+/// A cache of prepared expressions with a ceiling on its entry count and on
+/// the summed weight of its entries.
+///
+/// Keyed scope first (the resource type), then expression, so a lookup
+/// borrows both keys as `&str` and a hit allocates nothing and takes only a
+/// read lock. An insert that would pass either ceiling first evicts entries
+/// chosen uniformly at random, so the cache always admits the newest entry
+/// and no set of entries can hold its slots permanently.
+///
+/// The weight of an entry is the byte length of the texts it keeps. The
+/// parsed AST is not measured; it grows with the text, whose length is capped
+/// by [`MAX_CACHED_EXPRESSION_BYTES`].
+struct ExpressionCache<V> {
+    scopes: HashMap<String, HashMap<String, CachedPreparation<V>>>,
+    entries: usize,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    pick: u64,
+}
+
+impl<V> ExpressionCache<V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        use std::hash::{BuildHasher, Hasher};
+
+        let seed = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        Self {
+            scopes: HashMap::new(),
+            entries: 0,
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            pick: seed | 1,
+        }
+    }
+
+    fn get(&self, scope: &str, expression: &str) -> Option<&Arc<V>> {
+        self.scopes
+            .get(scope)
+            .and_then(|by_expr| by_expr.get(expression))
+            .map(|cached| &cached.value)
+    }
+
+    /// Caches `value` under `(scope, expression)`, evicting other entries as
+    /// needed. An entry that could never fit is not cached.
+    fn insert(&mut self, scope: &str, expression: &str, value: Arc<V>, weight: usize) {
+        if self.max_entries == 0 || weight > self.max_bytes {
+            return;
+        }
+        self.remove(scope, expression);
+        while self.entries >= self.max_entries || self.bytes + weight > self.max_bytes {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.scopes
+            .entry(scope.to_string())
+            .or_default()
+            .insert(expression.to_string(), CachedPreparation { value, weight });
+        self.entries += 1;
+        self.bytes += weight;
+    }
+
+    fn remove(&mut self, scope: &str, expression: &str) {
+        let Some(by_expr) = self.scopes.get_mut(scope) else {
+            return;
+        };
+        if let Some(removed) = by_expr.remove(expression) {
+            self.entries -= 1;
+            self.bytes -= removed.weight;
+        }
+        if by_expr.is_empty() {
+            self.scopes.remove(scope);
+        }
+    }
+
+    /// Removes one entry chosen uniformly at random. `false` when the cache
+    /// is empty.
+    fn evict_one(&mut self) -> bool {
+        if self.entries == 0 {
+            return false;
+        }
+        self.pick ^= self.pick << 13;
+        self.pick ^= self.pick >> 7;
+        self.pick ^= self.pick << 17;
+        let mut index = (self.pick % self.entries as u64) as usize;
+        let mut victim = None;
+        for (scope, by_expr) in &self.scopes {
+            if index < by_expr.len() {
+                victim = by_expr
+                    .keys()
+                    .nth(index)
+                    .map(|expression| (scope.clone(), expression.clone()));
+                break;
+            }
+            index -= by_expr.len();
+        }
+        match victim {
+            Some((scope, expression)) => {
+                self.remove(&scope, &expression);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// One cache per FHIR version: which members of an expression reach an
+/// `instant` depends on the version's element types (R6 made
 /// `DiagnosticReport.issued` a `dateTime`), so the same expression and
-/// resource type can prepare differently (#2962).
-fn prepared_cache() -> &'static RwLock<HashMap<FhirVersion, PreparedMap>> {
-    static CACHE: OnceLock<RwLock<HashMap<FhirVersion, PreparedMap>>> = OnceLock::new();
+/// resource type can prepare differently (#2962). Each version's cache has
+/// its own ceilings.
+type PreparedCaches = HashMap<FhirVersion, ExpressionCache<PreparedExpression>>;
+
+fn prepared_cache() -> &'static RwLock<PreparedCaches> {
+    static CACHE: OnceLock<RwLock<PreparedCaches>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn component_cache() -> &'static RwLock<HashMap<String, Arc<PreparedComponent>>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Arc<PreparedComponent>>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn component_cache() -> &'static RwLock<ExpressionCache<PreparedComponent>> {
+    static CACHE: OnceLock<RwLock<ExpressionCache<PreparedComponent>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        RwLock::new(ExpressionCache::new(
+            MAX_COMPONENT_ENTRIES,
+            MAX_COMPONENT_BYTES,
+        ))
+    })
 }
 
 /// Longest error text logged per failed extraction. The error embeds the
@@ -358,6 +555,12 @@ fn truncate_for_log(error: &impl std::fmt::Display) -> String {
         None => text,
     }
 }
+
+/// How long the extraction of one resource may run before the parameters not
+/// yet evaluated are given up. Indexing a resource takes milliseconds; a
+/// resource that reaches this is held by a parameter whose expression is
+/// slow, and every further parameter would hold the write longer.
+pub const DEFAULT_EXTRACTION_TIME_BUDGET: Duration = Duration::from_secs(10);
 
 /// Parses `expr` into a shareable AST, keeping the exact error text
 /// `helios_fhirpath::parse_expression` produces so a cached failure reads
@@ -382,6 +585,9 @@ pub struct SearchParameterExtractor {
     /// The FHIR version of the resources indexed, whose element types decide
     /// which values are `instant`s (#2962).
     fhir_version: FhirVersion,
+    /// How long one resource's extraction may run before its remaining
+    /// parameters are skipped.
+    time_budget: Duration,
 }
 
 impl SearchParameterExtractor {
@@ -396,6 +602,37 @@ impl SearchParameterExtractor {
         Self {
             registry,
             fhir_version,
+            time_budget: DEFAULT_EXTRACTION_TIME_BUDGET,
+        }
+    }
+
+    /// Replaces [`DEFAULT_EXTRACTION_TIME_BUDGET`] for this extractor.
+    ///
+    /// The budget is checked before each parameter: once a resource's
+    /// extraction has run for this long, every parameter not yet evaluated is
+    /// recorded as an [`ExtractionFailure`] and left out of the values. A
+    /// parameter already being evaluated is not interrupted.
+    pub fn with_time_budget(mut self, time_budget: Duration) -> Self {
+        self.time_budget = time_budget;
+        self
+    }
+
+    /// Records `param` as not extracted because the resource's time budget
+    /// ran out before it was reached.
+    fn record_over_budget(
+        &self,
+        param: &SearchParameterDefinition,
+        extraction: Option<&mut ExtractionWithMissing>,
+    ) {
+        if let Some(extraction) = extraction {
+            extraction.failures.push(ExtractionFailure {
+                code: param.code.clone(),
+                error: format!(
+                    "not extracted: indexing this resource ran past its {} ms limit before \
+                     this parameter was evaluated",
+                    self.time_budget.as_millis()
+                ),
+            });
         }
     }
 
@@ -407,7 +644,24 @@ impl SearchParameterExtractor {
         resource: &Value,
         resource_type: &str,
     ) -> Result<Vec<ExtractedValue>, ExtractionError> {
-        self.extract_internal(resource, resource_type, None)
+        self.extract_internal(resource, resource_type, None, None)
+    }
+
+    /// Like [`Self::extract`], and also reports whether any search parameter
+    /// was skipped due to an evaluation error, conversion failure, or the
+    /// per-resource extraction time budget (`incomplete == true`).
+    ///
+    /// Zero extra allocations on the hot path; callers use the `incomplete`
+    /// flag to record a `search_index_dirty` marker so SQL-on-FHIR prefiltering
+    /// never trusts a partially-extracted index.
+    pub fn extract_checked(
+        &self,
+        resource: &Value,
+        resource_type: &str,
+    ) -> Result<(Vec<ExtractedValue>, bool), ExtractionError> {
+        let mut incomplete = false;
+        let values = self.extract_internal(resource, resource_type, None, Some(&mut incomplete))?;
+        Ok((values, incomplete))
     }
 
     /// The definitions `missing_params` of `resource_type` is computed from:
@@ -483,7 +737,7 @@ impl SearchParameterExtractor {
             failures: Vec::new(),
         };
         extraction.values =
-            self.extract_internal(resource, resource_type, Some(&mut extraction))?;
+            self.extract_internal(resource, resource_type, Some(&mut extraction), None)?;
         Ok(extraction)
     }
 
@@ -492,6 +746,7 @@ impl SearchParameterExtractor {
         resource: &Value,
         resource_type: &str,
         mut extraction: Option<&mut ExtractionWithMissing>,
+        mut incomplete: Option<&mut bool>,
     ) -> Result<Vec<ExtractedValue>, ExtractionError> {
         // Validate resource
         let obj = resource
@@ -535,6 +790,9 @@ impl SearchParameterExtractor {
                 if extraction.is_some() {
                     return Err(e);
                 }
+                if let Some(flag) = incomplete.as_deref_mut() {
+                    *flag = true;
+                }
                 return Ok(Vec::new());
             }
         };
@@ -544,6 +802,8 @@ impl SearchParameterExtractor {
         let mut composite_bases: HashMap<String, Vec<BaseContext>> = HashMap::new();
 
         let mut results = Vec::new();
+        let started = Instant::now();
+        let mut over_budget = 0usize;
 
         // Get active parameters for this resource type
         let params = {
@@ -552,6 +812,14 @@ impl SearchParameterExtractor {
         };
 
         for param in &params {
+            if started.elapsed() >= self.time_budget {
+                self.record_over_budget(param, extraction.as_deref_mut());
+                if let Some(flag) = incomplete.as_deref_mut() {
+                    *flag = true;
+                }
+                over_budget += 1;
+                continue;
+            }
             match self.extract_for_param_in(resource, &context, &mut composite_bases, param) {
                 Ok(values) => {
                     self.record_absence(
@@ -563,6 +831,9 @@ impl SearchParameterExtractor {
                     results.extend(values);
                 }
                 Err(e) => {
+                    if let Some(flag) = incomplete.as_deref_mut() {
+                        *flag = true;
+                    }
                     if let Some(extraction) = extraction.as_deref_mut() {
                         extraction.failures.push(ExtractionFailure {
                             code: param.code.clone(),
@@ -595,6 +866,14 @@ impl SearchParameterExtractor {
                 if !seen.insert(param.code.clone()) {
                     continue;
                 }
+                if started.elapsed() >= self.time_budget {
+                    self.record_over_budget(param, extraction.as_deref_mut());
+                    if let Some(flag) = incomplete.as_deref_mut() {
+                        *flag = true;
+                    }
+                    over_budget += 1;
+                    continue;
+                }
                 match self.extract_for_param_in(resource, &context, &mut composite_bases, param) {
                     Ok(values) => {
                         self.record_absence(
@@ -606,6 +885,9 @@ impl SearchParameterExtractor {
                         results.extend(values);
                     }
                     Err(e) => {
+                        if let Some(flag) = incomplete.as_deref_mut() {
+                            *flag = true;
+                        }
                         if let Some(extraction) = extraction.as_deref_mut() {
                             extraction.failures.push(ExtractionFailure {
                                 code: param.code.clone(),
@@ -620,6 +902,36 @@ impl SearchParameterExtractor {
                     }
                 }
             }
+        }
+
+        if over_budget > 0 {
+            tracing::warn!(
+                resource_type,
+                skipped_parameters = over_budget,
+                limit_ms = self.time_budget.as_millis() as u64,
+                "Search value extraction ran past its time limit; the remaining parameters \
+                 of this resource are not indexed"
+            );
+        }
+
+        // Token indexing only records string codes (`Value::String`). When a
+        // resource stores a non-string JSON value in one of the selective
+        // clinical code fields (`code` or `vaccineCode`, matching
+        // `sof::prefilter::selective_code_param`), SQL-on-FHIR JSON text
+        // projections still match that row while `search_index` does not.
+        // Mark `incomplete` so the caller records `search_index_dirty` and
+        // SQL-on-FHIR falls back to a full scan on this type, without changing
+        // extracted index rows, HTTP write status, `$reindex` error counts, or
+        // emitting per-write warnings.
+        if let Some(flag) = incomplete
+            && resource_has_unindexed_selective_code(resource)
+        {
+            tracing::debug!(
+                resource_type,
+                "Resource carries a non-string selective clinical code value; \
+                 marking search_index_dirty for SQL-on-FHIR prefilter fallback"
+            );
+            *flag = true;
         }
 
         Ok(results)
@@ -1299,11 +1611,12 @@ impl SearchParameterExtractor {
     /// See the [`PreparedExpression`] note for why this is sound and why it
     /// matters.
     fn prepared(&self, expression: &str, resource_type: &str) -> Arc<PreparedExpression> {
-        if let Some(hit) = prepared_cache()
-            .read()
-            .get(&self.fhir_version)
-            .and_then(|by_type| by_type.get(resource_type))
-            .and_then(|by_expr| by_expr.get(expression))
+        let cacheable = expression.len() <= MAX_CACHED_EXPRESSION_BYTES;
+        if cacheable
+            && let Some(hit) = prepared_cache()
+                .read()
+                .get(&self.fhir_version)
+                .and_then(|cache| cache.get(resource_type, expression))
         {
             return Arc::clone(hit);
         }
@@ -1328,13 +1641,14 @@ impl SearchParameterExtractor {
             root_keys,
             instant_split,
         });
-        prepared_cache()
-            .write()
-            .entry(self.fhir_version)
-            .or_default()
-            .entry(resource_type.to_string())
-            .or_default()
-            .insert(expression.to_string(), Arc::clone(&entry));
+        if cacheable {
+            let weight = expression.len() + entry.filtered.len();
+            prepared_cache()
+                .write()
+                .entry(self.fhir_version)
+                .or_insert_with(|| ExpressionCache::new(MAX_PREPARED_ENTRIES, MAX_PREPARED_BYTES))
+                .insert(resource_type, expression, Arc::clone(&entry), weight);
+        }
         entry
     }
 
@@ -1344,16 +1658,23 @@ impl SearchParameterExtractor {
     /// the resource root, so they are rewritten but never resource-type
     /// filtered — hence a cache keyed by the expression alone.
     fn prepared_component(&self, expression: &str) -> Arc<PreparedComponent> {
-        if let Some(hit) = component_cache().read().get(expression) {
+        let cacheable = expression.len() <= MAX_CACHED_EXPRESSION_BYTES;
+        if cacheable && let Some(hit) = component_cache().read().get(COMPONENT_SCOPE, expression) {
             return Arc::clone(hit);
         }
 
         let rewritten = rewrite_choice_types(expression);
         let ast = parse_prepared(&rewritten);
         let entry = Arc::new(PreparedComponent { rewritten, ast });
-        component_cache()
-            .write()
-            .insert(expression.to_string(), Arc::clone(&entry));
+        if cacheable {
+            let weight = expression.len() + entry.rewritten.len();
+            component_cache().write().insert(
+                COMPONENT_SCOPE,
+                expression,
+                Arc::clone(&entry),
+                weight,
+            );
+        }
         entry
     }
 }
@@ -1905,11 +2226,16 @@ fn json_to_evaluation_result(value: &Value) -> Result<EvaluationResult, Extracti
             if let Some(i) = n.as_i64() {
                 Ok(EvaluationResult::integer(i))
             } else if let Some(f) = n.as_f64() {
-                Ok(EvaluationResult::decimal(Decimal::try_from(f).map_err(
-                    |e| ExtractionError::ConversionError {
+                // From the number's text: `Decimal::try_from(f64)` keeps only about 15 digits.
+                let text = n.to_string();
+                let decimal = text
+                    .parse::<Decimal>()
+                    .or_else(|_| Decimal::from_scientific(&text))
+                    .or_else(|_| Decimal::try_from(f))
+                    .map_err(|e| ExtractionError::ConversionError {
                         message: format!("Invalid decimal: {}", e),
-                    },
-                )?))
+                    })?;
+                Ok(EvaluationResult::decimal(decimal))
             } else {
                 Err(ExtractionError::ConversionError {
                     message: "Invalid number".to_string(),
@@ -1935,6 +2261,12 @@ fn json_to_evaluation_result(value: &Value) -> Result<EvaluationResult, Extracti
     }
 }
 
+/// The `f64` nearest to `d`. Parsing the decimal's text rounds correctly;
+/// `Decimal`'s own conversion can land on a neighbouring `f64`.
+fn decimal_to_f64(d: &Decimal) -> f64 {
+    d.to_string().parse().unwrap_or(0.0)
+}
+
 /// Converts an EvaluationResult back to JSON values for the converter.
 fn evaluation_result_to_json_values(
     result: &EvaluationResult,
@@ -1946,8 +2278,7 @@ fn evaluation_result_to_json_values(
         EvaluationResult::Integer(i, _, _) => Ok(vec![Value::Number((*i).into())]),
         EvaluationResult::Integer64(i, _, _) => Ok(vec![Value::Number((*i).into())]),
         EvaluationResult::Decimal(d, _, _) => {
-            // Convert decimal to JSON number
-            let f: f64 = (*d).try_into().unwrap_or(0.0);
+            let f = decimal_to_f64(d);
             Ok(vec![Value::Number(
                 serde_json::Number::from_f64(f).unwrap_or_else(|| serde_json::Number::from(0)),
             )])
@@ -1959,8 +2290,7 @@ fn evaluation_result_to_json_values(
         EvaluationResult::DateTime(s, _, _) => Ok(vec![Value::String(s.clone())]),
         EvaluationResult::Time(s, _, _) => Ok(vec![Value::String(s.clone())]),
         EvaluationResult::Quantity(value, unit, _, _) => {
-            // Convert Quantity to JSON object
-            let f: f64 = (*value).try_into().unwrap_or(0.0);
+            let f = decimal_to_f64(value);
             Ok(vec![serde_json::json!({
                 "value": f,
                 "unit": unit
@@ -2679,6 +3009,66 @@ mod tests {
         );
     }
 
+    /// Once a resource's extraction has used its time budget, the parameters
+    /// not yet evaluated are recorded as failures (not as missing), nothing
+    /// is extracted for them, and the call still succeeds.
+    #[test]
+    fn parameters_past_the_time_budget_are_failures_not_values() {
+        let extractor = create_test_extractor().with_time_budget(Duration::ZERO);
+        let resource = json!({
+            "resourceType": "Patient", "id": "p", "name": [{"family": "Late"}]
+        });
+
+        let extraction = extractor
+            .extract_with_missing(&resource, "Patient")
+            .unwrap();
+        assert!(extraction.values.is_empty());
+        assert!(extraction.missing.is_empty());
+        assert!(extraction.present.is_empty());
+        let family = extraction
+            .failures
+            .iter()
+            .find(|failure| failure.code == "family")
+            .unwrap_or_else(|| panic!("no failure recorded: {:?}", extraction.failures));
+        assert!(family.error.contains("limit"), "{}", family.error);
+        assert!(
+            extraction
+                .failures
+                .iter()
+                .any(|failure| failure.code == "_id"),
+            "parameters of the abstract bases are skipped as well: {:?}",
+            extraction.failures
+        );
+
+        assert!(extractor.extract(&resource, "Patient").unwrap().is_empty());
+    }
+
+    /// The default budget leaves an ordinary resource's extraction whole.
+    #[test]
+    fn the_default_time_budget_does_not_touch_an_ordinary_resource() {
+        let extractor = create_test_extractor();
+        let resource = json!({
+            "resourceType": "Patient", "id": "p", "name": [{"family": "Kept"}]
+        });
+        let extraction = extractor
+            .extract_with_missing(&resource, "Patient")
+            .unwrap();
+        assert!(
+            !extraction
+                .failures
+                .iter()
+                .any(|failure| failure.error.contains("limit")),
+            "{:?}",
+            extraction.failures
+        );
+        assert!(
+            extraction
+                .values
+                .iter()
+                .any(|value| value.param_name == "family")
+        );
+    }
+
     /// An expression `extract_for_param_unguarded` panics on, in tests only.
     pub(super) const PANICKING_EXPRESSION: &str = "'helios-test: panic while extracting'";
 
@@ -3189,6 +3579,25 @@ mod tests {
             if let IndexValue::Token { code, .. } = &first_id.value {
                 assert_eq!(code, "p1", "_id should be 'p1'");
             }
+        }
+    }
+
+    /// A decimal reaches the index as the same `f64` the resource holds, even
+    /// with 16 or 17 significant digits.
+    #[test]
+    fn decimal_round_trips_to_the_same_f64() {
+        for f in [
+            63.502931800000006,
+            0.30000000000000004,
+            117.54621790330661,
+            105.09263222938701,
+            -5.4,
+            1e-7,
+            70.5,
+        ] {
+            let result = json_to_evaluation_result(&json!(f)).unwrap();
+            let back = evaluation_result_to_json_values(&result).unwrap();
+            assert_eq!(back, vec![json!(f)], "{f:?}");
         }
     }
 
@@ -3859,5 +4268,272 @@ mod import_profile {
                 s * 1e6 / *n as f64
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod expression_cache_tests {
+    use super::*;
+
+    fn cached_weight(cache: &ExpressionCache<u32>) -> usize {
+        cache
+            .scopes
+            .values()
+            .flat_map(|by_expr| by_expr.values())
+            .map(|cached| cached.weight)
+            .sum()
+    }
+
+    fn cached_entries(cache: &ExpressionCache<u32>) -> usize {
+        cache.scopes.values().map(HashMap::len).sum()
+    }
+
+    #[test]
+    fn entry_ceiling_holds_and_the_newest_entry_is_admitted() {
+        let mut cache: ExpressionCache<u32> = ExpressionCache::new(8, usize::MAX);
+        for i in 0..500u32 {
+            let scope = format!("Type{}", i % 5);
+            let expression = format!("Type{}.field{}", i % 5, i);
+            cache.insert(&scope, &expression, Arc::new(i), expression.len());
+
+            assert!(cache.entries <= 8);
+            assert_eq!(cache.entries, cached_entries(&cache));
+            assert_eq!(cache.bytes, cached_weight(&cache));
+            assert_eq!(cache.get(&scope, &expression).map(|v| **v), Some(i));
+        }
+        assert_eq!(cache.entries, 8);
+        assert!(cache.scopes.values().all(|by_expr| !by_expr.is_empty()));
+    }
+
+    #[test]
+    fn byte_ceiling_holds() {
+        let mut cache: ExpressionCache<u32> = ExpressionCache::new(usize::MAX, 1_000);
+        for i in 0..200u32 {
+            let expression = format!("Patient.field{i}");
+            cache.insert("Patient", &expression, Arc::new(i), 300);
+
+            assert!(cache.bytes <= 1_000);
+            assert_eq!(cache.bytes, cached_weight(&cache));
+            assert!(cache.get("Patient", &expression).is_some());
+        }
+        assert_eq!(cache.entries, 3);
+    }
+
+    #[test]
+    fn an_entry_heavier_than_the_byte_ceiling_is_not_cached() {
+        let mut cache: ExpressionCache<u32> = ExpressionCache::new(10, 1_000);
+        cache.insert("Patient", "Patient.name", Arc::new(1), 100);
+        cache.insert("Patient", "Patient.huge", Arc::new(2), 1_001);
+
+        assert!(cache.get("Patient", "Patient.huge").is_none());
+        assert_eq!(cache.get("Patient", "Patient.name").map(|v| **v), Some(1));
+        assert_eq!(cache.entries, 1);
+        assert_eq!(cache.bytes, 100);
+    }
+
+    #[test]
+    fn reinserting_a_key_replaces_it_without_evicting() {
+        let mut cache: ExpressionCache<u32> = ExpressionCache::new(2, 1_000);
+        cache.insert("Patient", "Patient.name", Arc::new(1), 100);
+        cache.insert("Patient", "Patient.birthDate", Arc::new(2), 100);
+        cache.insert("Patient", "Patient.name", Arc::new(3), 250);
+
+        assert_eq!(cache.entries, 2);
+        assert_eq!(cache.bytes, 350);
+        assert_eq!(cache.get("Patient", "Patient.name").map(|v| **v), Some(3));
+        assert_eq!(
+            cache.get("Patient", "Patient.birthDate").map(|v| **v),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_full_cache_still_admits_and_evicts_across_scopes() {
+        let mut cache: ExpressionCache<u32> = ExpressionCache::new(64, usize::MAX);
+        for i in 0..64u32 {
+            cache.insert("Patient", &format!("Patient.junk{i}"), Arc::new(i), 16);
+        }
+        for i in 0..2_000u32 {
+            let expression = format!("Observation.field{i}");
+            cache.insert("Observation", &expression, Arc::new(i), 16);
+            assert!(cache.get("Observation", &expression).is_some());
+        }
+
+        assert_eq!(cache.entries, 64);
+        let junk_left = cache.scopes.get("Patient").map_or(0, HashMap::len);
+        assert!(
+            junk_left < 64,
+            "entries of another scope must be evictable, {junk_left} of 64 remain"
+        );
+    }
+
+    #[test]
+    fn a_zero_entry_ceiling_caches_nothing() {
+        let mut cache: ExpressionCache<u32> = ExpressionCache::new(0, usize::MAX);
+        cache.insert("Patient", "Patient.name", Arc::new(1), 10);
+        assert!(cache.get("Patient", "Patient.name").is_none());
+        assert_eq!(cache.entries, 0);
+    }
+
+    fn extractor() -> SearchParameterExtractor {
+        SearchParameterExtractor::new(
+            Arc::new(RwLock::new(SearchParameterRegistry::new())),
+            FhirVersion::R4,
+        )
+    }
+
+    fn oversized(prefix: &str) -> String {
+        format!(
+            "{prefix}.where(value = '{}')",
+            "a".repeat(MAX_CACHED_EXPRESSION_BYTES)
+        )
+    }
+
+    #[test]
+    fn an_oversized_expression_is_prepared_per_use_and_not_cached() {
+        let extractor = extractor();
+        let long = oversized("Patient.identifier");
+
+        let first = extractor.prepared(&long, "Patient");
+        let second = extractor.prepared(&long, "Patient");
+
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.filtered, second.filtered);
+        assert!(
+            prepared_cache()
+                .read()
+                .get(&FhirVersion::R4)
+                .and_then(|cache| cache.get("Patient", &long))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_ordinary_expression_is_prepared_once() {
+        let extractor = extractor();
+        let expression = "Patient.identifier.where(system = 'urn:test:expression-cache')";
+
+        let first = extractor.prepared(expression, "Patient");
+        let second = extractor.prepared(expression, "Patient");
+
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn an_oversized_component_expression_is_not_cached() {
+        let extractor = extractor();
+        let long = oversized("code");
+
+        let first = extractor.prepared_component(&long);
+        let second = extractor.prepared_component(&long);
+
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(
+            component_cache()
+                .read()
+                .get(COMPONENT_SCOPE, &long)
+                .is_none()
+        );
+
+        let short = "code.where(system = 'urn:test:expression-cache')";
+        let first = extractor.prepared_component(short);
+        let second = extractor.prepared_component(short);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn extract_checked_marks_incomplete_for_non_string_selective_codes_without_failures() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tracing::Level;
+
+        #[derive(Clone, Default)]
+        struct WarnSubscriber(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for WarnSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() <= Level::WARN {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", event.metadata()));
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let warns = WarnSubscriber::default();
+        let _guard = tracing::subscriber::set_default(warns.clone());
+
+        let extractor = extractor();
+        let malformed_cases = [
+            json!({"resourceType": "Observation", "id": "o1", "code": {"coding": [{"system": "http://loinc.org", "code": 123}]}}),
+            serde_json::from_str::<Value>(r#"{"resourceType":"Observation","id":"o2","code":{"coding":[{"system":"http://loinc.org","code":1.00}]}}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"resourceType":"Observation","id":"o3","code":{"coding":[{"system":"http://loinc.org","code":1e2}]}}"#).unwrap(),
+            json!({"resourceType": "Observation", "id": "o4", "code": {"coding": [{"system": "http://loinc.org", "code": true}]}}),
+            json!({"resourceType": "Observation", "id": "o5", "code": {"coding": [{"system": "http://loinc.org", "code": [1]}]}}),
+            json!({"resourceType": "Observation", "id": "o6", "code": {"coding": [{"system": "http://loinc.org", "code": {}}]}}),
+            json!({"resourceType": "Observation", "id": "o7", "code": {"coding": [{"system": 123, "code": "A"}]}}),
+            json!({"resourceType": "Observation", "id": "o8", "code": {"coding": {"code": "A"}}}),
+            json!({"resourceType": "Observation", "id": "o9", "code": {"code": 123}}),
+            json!({"resourceType": "Observation", "id": "o10", "code": true}),
+            json!({"resourceType": "Observation", "id": "o11", "code": {"code": "X", "coding": []}}),
+            json!({"resourceType": "Immunization", "id": "i1", "vaccineCode": {"coding": [{"code": 140}]}}),
+        ];
+        for resource in &malformed_cases {
+            let rt = resource["resourceType"].as_str().unwrap();
+            let (checked_vals, incomplete) = extractor
+                .extract_checked(resource, rt)
+                .expect("extract_checked must succeed");
+            let plain_vals = extractor.extract(resource, rt).expect("extract");
+            assert!(
+                incomplete,
+                "expected incomplete=true for non-string code in {resource}"
+            );
+            assert_eq!(
+                checked_vals.len(),
+                plain_vals.len(),
+                "extracted search_index values must be unchanged for {resource}"
+            );
+            let with_missing = extractor
+                .extract_with_missing(resource, rt)
+                .expect("extract_with_missing");
+            assert!(
+                with_missing.failures.is_empty(),
+                "non-string code must not record an extraction failure: {:?}",
+                with_missing.failures
+            );
+        }
+
+        let valid_cases = [
+            json!({"resourceType": "Observation", "id": "v1", "code": {"coding": [{"system": "http://loinc.org", "code": "123"}]}}),
+            json!({"resourceType": "Observation", "id": "v2", "code": {"coding": [{"system": "http://loinc.org", "code": null}]}}),
+            json!({"resourceType": "Immunization", "id": "v3", "vaccineCode": {"coding": [{"code": "140"}]}}),
+            json!({"resourceType": "SearchParameter", "id": "v4", "code": "patient"}),
+        ];
+        for resource in &valid_cases {
+            let rt = resource["resourceType"].as_str().unwrap();
+            let (_, incomplete) = extractor
+                .extract_checked(resource, rt)
+                .expect("extract_checked");
+            assert!(
+                !incomplete,
+                "valid string/null code must not mark incomplete: {resource}"
+            );
+        }
+        assert!(
+            warns.0.lock().unwrap().is_empty(),
+            "non-string selective codes must not emit WARN logs: {:?}",
+            warns.0.lock().unwrap()
+        );
     }
 }

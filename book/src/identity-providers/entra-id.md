@@ -62,7 +62,10 @@ Create app role**:
 | FHIR user full access | Users/Groups | `user/*.cruds` |
 
 Use any SMART v2 scope as the value, for example `system/Patient.rs`.
-App Role values accept `/` and `*`.
+App Role values accept `/` and `*`. As in SMART App Launch 2.2, `r` grants
+read, vread and instance history, and `s` grants search and type and system
+history: a role that syncs through `GET [type]/_history` or `GET /_history`
+needs `.rs`, not `.r`.
 
 The cross-tenant admin API (`/admin/tenants`, `/console/metrics/tenants`,
 `/console/metrics/traffic`) needs a `system/*` scope carrying the bit the
@@ -119,7 +122,7 @@ export HFS_SMART_JWKS_URL=https://login.microsoftonline.com/{tenant-id}/discover
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_AUTH_ENABLED` | `false` | Require a bearer token on the FHIR API. |
-| `HFS_AUTH_JWKS_URL` | *(unset)* | Entra ID's signing keys, `.../discovery/v2.0/keys`. |
+| `HFS_AUTH_JWKS_URL` | *(unset)* | Entra ID's signing keys, `.../discovery/v2.0/keys`. HFS follows no redirect from this URL: a `3xx` answer fails the key fetch. A key set over 1 MiB fails the key fetch too. |
 | `HFS_AUTH_ISSUER` | *(unset)* | Expected `iss`, compared exactly: `https://login.microsoftonline.com/{tenant-id}/v2.0`. |
 | `HFS_AUTH_AUDIENCE` | *(unset)* | Expected `aud`. A v2 token carries the client id, `{client-id}`. |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | Claim read as the HFS tenant. Leave it: Entra ID's `tid` is the Entra tenant, not an HFS tenant. |
@@ -207,6 +210,40 @@ Observed: `GET Patient: 200`. The POST returns `403 Forbidden` with an
 OperationOutcome whose `issue[0].code` is `forbidden` and whose
 `details.text` is `Forbidden: insufficient scope for create on Patient`.
 
+The read-only role must also be refused everywhere a destructive or
+administrative action is possible, while it can still list tenants:
+
+```bash
+for req in "POST /Patient/\$purge" "POST /\$reindex" "POST /\$bulk-submit" \
+           "POST /admin/tenants" "DELETE /admin/tenants/probe?purge=true"; do
+  set -- $req
+  curl -s -o /dev/null -w "$req: %{http_code}\n" -X "$1" \
+    -H "Authorization: Bearer $READONLY_TOKEN" "$HFS$2"
+done
+
+curl -s -o /dev/null -w 'GET /admin/tenants: %{http_code}\n' \
+  -H "Authorization: Bearer $READONLY_TOKEN" "$HFS/admin/tenants"
+```
+
+Expected: `403` on each of the five lines, and `GET /admin/tenants: 200`.
+This block was **not run** against an Entra ID tenant; the answers are the
+ones HFS gives a token whose only scope is `system/*.rs`. Each refusal is an
+OperationOutcome whose `issue[0].code` is `forbidden` and whose
+`details.text` names what is missing:
+
+| Request | `details.text` |
+|---|---|
+| `POST /Patient/$purge` | ``the `system/purge` scope (or a `system/*` scope with `d`) is required`` |
+| `POST /$reindex` | ``the `system/reindex` scope (or a `system/*` scope with `u`) is required`` |
+| `POST /$bulk-submit` | ``the `system/bulk-submit` scope (or a `system/*` scope with `c`) is required`` |
+| `POST /admin/tenants` | ``This endpoint requires a system-level scope with the `c` permission (system/*.c)`` |
+| `DELETE /admin/tenants/probe?purge=true` | ``This endpoint requires a system-level scope with the `d` permission (system/*.d)`` |
+
+`POST /$bulk-submit` answers `501` instead of `403` where Bulk Data Submit is
+not served: with `HFS_BULK_SUBMIT_ENABLED=false`, or on a storage backend
+that cannot run it. That check comes before the scope check, so the read-only
+token is not admitted there either.
+
 ### Bad tokens
 
 Change one character in the middle of the signature:
@@ -288,6 +325,13 @@ The setup was verified on an Entra ID Free tenant, with the `sqlite` storage
 backend and an R4 build only.
 
 - **Other storage backends and multi-version builds.**
+- **The read-only token on the administrative routes.** The loop in step 8
+  that sends `$purge`, `$reindex`, `$bulk-submit` and the `/admin/tenants`
+  writes with the read-only token was not run against an Entra ID tenant.
+  Its expected answers come from the HFS code and are covered by the
+  integration test
+  `crates/rest/tests/read_only_system_role_refusals.rs`, which uses a
+  stand-in token with the scope `system/*.rs`.
 - **Sign-out.** `HFS_SMART_END_SESSION_ENDPOINT` was set, but the **Sign
   out** round trip through Entra ID was not checked.
 - **Client authentication with a certificate.** Only client secrets were

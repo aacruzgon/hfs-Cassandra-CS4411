@@ -24,6 +24,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -35,13 +37,42 @@ use sha2::{Digest, Sha256};
 
 use crate::config::redact_url;
 use crate::error::AuthError;
+use crate::response_body::{ReadError, read_limited, read_prefix};
 
-/// Name of the cookie carrying the session id.
+/// Largest OpenID Connect discovery document read, in bytes.
+const MAX_DISCOVERY_BYTES: u64 = 1024 * 1024;
+
+/// Largest 2xx token endpoint response read, in bytes.
+const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// How much of a non-2xx token endpoint response is read, in bytes. The rest
+/// is not read.
+const MAX_TOKEN_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Longest the login client waits for a connection to the IdP, TLS handshake
+/// included.
+const LOGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest one discovery or token endpoint call may take, from connecting to
+/// the last byte of the response body. The same as the JWKS fetch.
+const LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Name of the cookie carrying the session id when the cookie is not
+/// `Secure` (plain-HTTP local development).
 pub const SESSION_COOKIE: &str = "hfs_session";
 
 /// Name of the short-lived cookie tying a browser to its pending login
-/// (the `state` + PKCE verifier waiting for the IdP to call back).
+/// (the `state` + PKCE verifier waiting for the IdP to call back) when the
+/// cookie is not `Secure`.
 pub const PENDING_COOKIE: &str = "hfs_login";
+
+/// Name of the session cookie when it is `Secure`. A browser accepts a
+/// `__Host-` cookie only from the host itself, over HTTPS, with `Path=/` and
+/// no `Domain`, so another host under the same parent domain cannot set one.
+pub const HOST_SESSION_COOKIE: &str = "__Host-hfs_session";
+
+/// Name of the pending-login cookie when it is `Secure`.
+pub const HOST_PENDING_COOKIE: &str = "__Host-hfs_login";
 
 /// How long a login may stay pending between the redirect to the IdP and the
 /// callback before it is discarded.
@@ -83,6 +114,31 @@ pub struct LoginConfig {
     /// Whether the session cookie is marked `Secure`. Off only for plain-HTTP
     /// local development.
     pub cookie_secure: bool,
+}
+
+impl LoginConfig {
+    /// The name the session cookie is set and read under:
+    /// [`HOST_SESSION_COOKIE`] when the cookie is `Secure`, else
+    /// [`SESSION_COOKIE`], since a browser rejects a `__Host-` cookie that is
+    /// not `Secure`.
+    pub fn session_cookie(&self) -> &'static str {
+        if self.cookie_secure {
+            HOST_SESSION_COOKIE
+        } else {
+            SESSION_COOKIE
+        }
+    }
+
+    /// The name the pending-login cookie is set and read under:
+    /// [`HOST_PENDING_COOKIE`] when the cookie is `Secure`, else
+    /// [`PENDING_COOKIE`].
+    pub fn pending_cookie(&self) -> &'static str {
+        if self.cookie_secure {
+            HOST_PENDING_COOKIE
+        } else {
+            PENDING_COOKIE
+        }
+    }
 }
 
 /// The identity a session was established for, from the ID token's claims.
@@ -183,24 +239,28 @@ struct TokenResponse {
 
 /// A [`Session`] as it is kept outside the process: wall-clock instants in
 /// place of [`Instant`], so another node, or this one after a restart, can
-/// read it back. The tokens are stored as they are — they never leave the
-/// server, and the IdP's own lifetimes bound them.
+/// read it back.
 ///
-/// `Debug` prints the session id (the cookie value) and every token as
-/// `[redacted]` (#2149).
+/// Nothing in it lets a reader of the store act as the user
+/// (GHSA-2h6r-mgq9-fq5g). `id` is a hash of the cookie value, so a row cannot
+/// be replayed as a cookie, and every token is encrypted under a key derived
+/// from the cookie value, which the store never holds: see [`Seal`].
+///
+/// `Debug` prints the store key and every token as `[redacted]` (#2149).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedSession {
-    /// The session id — the cookie value.
+    /// The key the row is stored under: a hash of the session id (the cookie
+    /// value), never the id itself.
     pub id: String,
     /// Who is logged in.
     pub principal: SessionPrincipal,
-    /// The bearer used for FHIR calls on this user's behalf.
+    /// The bearer used for FHIR calls on this user's behalf, encrypted.
     pub access_token: String,
     /// When `access_token` expires.
     pub access_expires_at: DateTime<Utc>,
-    /// The refresh token, when the IdP issued one.
+    /// The refresh token, when the IdP issued one, encrypted.
     pub refresh_token: Option<String>,
-    /// The ID token, kept for RP-initiated logout.
+    /// The ID token, kept for RP-initiated logout, encrypted.
     pub id_token: Option<String>,
     /// Last time the session was used; the idle expiry counts from here.
     pub last_seen: DateTime<Utc>,
@@ -215,33 +275,40 @@ pub struct PersistedSession {
 
 impl PersistedSession {
     /// Snapshots `session` for the store, tagged with the row version the
-    /// caller last saw.
-    pub fn from_session(session: &Session, version: i64) -> Self {
-        Self {
-            id: session.id.clone(),
+    /// caller last saw: keyed by the hash of its id, tokens encrypted.
+    pub fn from_session(session: &Session, version: i64) -> Result<Self, AuthError> {
+        let seal = Seal::new(SealKind::Session, &session.id);
+        Ok(Self {
             principal: session.principal.clone(),
-            access_token: session.access_token.clone(),
+            access_token: seal.seal(FIELD_ACCESS_TOKEN, &session.access_token)?,
             access_expires_at: wall_clock(session.access_expires_at),
-            refresh_token: session.refresh_token.clone(),
-            id_token: session.id_token.clone(),
+            refresh_token: seal.seal_opt(FIELD_REFRESH_TOKEN, session.refresh_token.as_deref())?,
+            id_token: seal.seal_opt(FIELD_ID_TOKEN, session.id_token.as_deref())?,
             last_seen: wall_clock(session.last_seen),
             created_at: session.created_at,
             version,
-        }
+            id: seal.store_key,
+        })
     }
 
-    /// Rebuilds the in-process [`Session`].
-    pub fn into_session(self) -> Session {
-        Session {
-            id: self.id,
+    /// Rebuilds the in-process [`Session`] for `session_id`, the cookie value
+    /// the row was looked up with. Fails when the row is not the one that
+    /// cookie value sealed: read under another key, or altered in the store.
+    pub fn into_session(self, session_id: &str) -> Result<Session, AuthError> {
+        let seal = Seal::new(SealKind::Session, session_id);
+        if self.id != seal.store_key {
+            return Err(unreadable_row());
+        }
+        Ok(Session {
+            id: session_id.to_string(),
             principal: self.principal,
-            access_token: self.access_token,
+            access_token: seal.open(FIELD_ACCESS_TOKEN, &self.access_token)?,
             access_expires_at: monotonic(self.access_expires_at),
-            refresh_token: self.refresh_token,
-            id_token: self.id_token,
+            refresh_token: seal.open_opt(FIELD_REFRESH_TOKEN, self.refresh_token.as_deref())?,
+            id_token: seal.open_opt(FIELD_ID_TOKEN, self.id_token.as_deref())?,
             last_seen: monotonic(self.last_seen),
             created_at: self.created_at,
-        }
+        })
     }
 
     /// When the store may discard this row: the idle expiry, counted from
@@ -254,15 +321,20 @@ impl PersistedSession {
 /// A pending login as it is kept outside the process, so the IdP's callback
 /// may land on a node other than the one that started the login.
 ///
-/// `Debug` prints the pending id (the cookie value), the `state` and the PKCE
-/// verifier as `[redacted]` (#2149).
+/// Like a [`PersistedSession`], keyed by a hash of the cookie value with its
+/// secrets encrypted under a key derived from that value.
+///
+/// `Debug` prints the store key, the `state` and the PKCE verifier as
+/// `[redacted]` (#2149).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedPending {
-    /// The pending id — the [`PENDING_COOKIE`] value.
+    /// The key the row is stored under: a hash of the pending id (the
+    /// [`PENDING_COOKIE`] value), never the id itself.
     pub id: String,
-    /// CSRF `state` the IdP must echo back.
+    /// CSRF `state` the IdP must echo back, encrypted.
     pub state: String,
-    /// PKCE verifier whose S256 challenge went out with the authorize request.
+    /// PKCE verifier whose S256 challenge went out with the authorize
+    /// request, encrypted.
     pub code_verifier: String,
     /// Where to land after login.
     pub next: String,
@@ -294,10 +366,14 @@ pub enum SaveOutcome {
 /// process — a table in the primary store. Implemented per storage backend;
 /// attached to the store with [`SessionStore::attach_persistence`].
 ///
-/// A row is one JSON document plus a monotonic `version`, keyed by the opaque
-/// session or pending id, with an `expires_at` for the sweep. Sessions and
-/// pending logins never share an id (both are 32 random bytes), but an
-/// implementation keeps them apart so a pending id is never read as a session.
+/// A row is one JSON document plus a monotonic `version`, keyed by an opaque
+/// store key, with an `expires_at` for the sweep. Sessions and pending logins
+/// never share a key, but an implementation keeps them apart so a pending
+/// login is never read as a session.
+///
+/// Every `id` an implementation is given is a store key: a hash of the cookie
+/// value, starting with [`STORE_KEY_PREFIX`]. It never sees a cookie value or
+/// a token in the clear (GHSA-2h6r-mgq9-fq5g).
 #[async_trait]
 pub trait SessionPersistence: Send + Sync {
     /// The session stored under `id`, with its current `version`.
@@ -326,7 +402,10 @@ pub trait SessionPersistence: Send + Sync {
     /// across nodes: only the callback whose delete removed the row proceeds.
     async fn delete_pending(&self, id: &str) -> Result<bool, AuthError>;
 
-    /// Drops every row whose `expires_at` is before `now`. Returns how many.
+    /// Drops every row whose `expires_at` is before `now`, and every row
+    /// whose key is not a current store key ([`is_store_key`]): those were
+    /// written before keys were hashed and tokens encrypted, and nothing
+    /// reads them any more. Returns how many.
     async fn sweep(&self, now: DateTime<Utc>) -> Result<u64, AuthError>;
 }
 
@@ -361,9 +440,13 @@ pub struct SessionStore {
 impl SessionStore {
     /// Creates an empty, in-process store for `config`.
     pub fn new(config: LoginConfig) -> Self {
+        Self::with_client(config, no_redirect_client())
+    }
+
+    fn with_client(config: LoginConfig, http: reqwest::Client) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http,
             pending: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             persistence: RwLock::new(None),
@@ -380,11 +463,22 @@ impl SessionStore {
     /// session established on another node — or before a restart — resolves
     /// here. Attached late because the store exists before any storage
     /// backend does; every handle to the store sees the attachment.
+    ///
+    /// Sweeps the store once in the background when called on a Tokio
+    /// runtime, so the rows an earlier version left there in the clear are
+    /// gone at startup instead of at the next login.
     pub fn attach_persistence(&self, persistence: Arc<dyn SessionPersistence>) {
-        *write(&self.persistence) = Some(persistence);
+        *write(&self.persistence) = Some(persistence.clone());
         tracing::info!(
             "web login sessions are store-backed: shared across nodes, kept over restarts"
         );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(err) = persistence.sweep(Utc::now()).await {
+                    tracing::warn!(error = %err, "could not sweep the login session store at startup");
+                }
+            });
+        }
     }
 
     /// Whether a persistence is attached.
@@ -429,14 +523,11 @@ impl SessionStore {
             persisted: false,
         };
         if let Some(persistence) = self.persistence() {
-            let persisted = PersistedPending {
-                id: pending_id.clone(),
-                state: pending.state.clone(),
-                code_verifier: pending.code_verifier.clone(),
-                next: pending.next.clone(),
-                started_at: wall_clock(pending.started_at),
+            let saved = match seal_pending(&pending_id, &pending) {
+                Ok(persisted) => persistence.save_pending(&persisted).await,
+                Err(err) => Err(err),
             };
-            match persistence.save_pending(&persisted).await {
+            match saved {
                 Ok(()) => pending.persisted = true,
                 Err(err) => tracing::warn!(
                     error = %err,
@@ -597,7 +688,10 @@ impl SessionStore {
             return Some(session);
         }
         let persistence = self.persistence()?;
-        let persisted = match persistence.load_session(session_id).await {
+        let persisted = match persistence
+            .load_session(&session_store_key(session_id))
+            .await
+        {
             Ok(persisted) => persisted?,
             Err(err) => {
                 tracing::warn!(error = %err, "could not read the session store; treating the cookie as unknown");
@@ -607,7 +701,13 @@ impl SessionStore {
         if persisted.expires_at() <= Utc::now() {
             return None;
         }
-        Some(self.adopt(persisted))
+        match self.adopt(session_id, persisted) {
+            Ok(session) => Some(session),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not read the stored session; treating the cookie as unknown");
+                None
+            }
+        }
     }
 
     /// Takes the pending login for `pending_id` out of wherever it is —
@@ -623,14 +723,15 @@ impl SessionStore {
         if let Some(local) = local.as_ref().filter(|local| !local.persisted) {
             return Ok(local.clone());
         }
-        let remote = match persistence.load_pending(pending_id).await {
+        let store_key = Seal::new(SealKind::Pending, pending_id).store_key;
+        let remote = match persistence.load_pending(&store_key).await {
             Ok(remote) => remote,
             Err(err) => {
                 tracing::warn!(error = %err, "could not read the pending login from the store");
                 None
             }
         };
-        match persistence.delete_pending(pending_id).await {
+        match persistence.delete_pending(&store_key).await {
             Ok(true) => {}
             Ok(false) => {
                 if remote.is_none() && local.is_none() {
@@ -645,22 +746,18 @@ impl SessionStore {
                 return local.ok_or_else(not_pending);
             }
         }
-        Ok(local.unwrap_or_else(|| {
-            let remote = remote.expect("a deleted row was loaded first");
-            PendingLogin {
-                state: remote.state,
-                code_verifier: remote.code_verifier,
-                next: remote.next,
-                started_at: monotonic(remote.started_at),
-                persisted: true,
-            }
-        }))
+        match local {
+            Some(local) => Ok(local),
+            None => open_pending(pending_id, remote.expect("a deleted row was loaded first")),
+        }
     }
 
-    /// Holds `persisted` on this node, replacing whatever copy it had.
-    fn adopt(&self, persisted: PersistedSession) -> Session {
+    /// Holds `persisted`, the store's row for `session_id`, on this node,
+    /// replacing whatever copy it had. Fails, holding nothing new, when the
+    /// row cannot be read with that session id.
+    fn adopt(&self, session_id: &str, persisted: PersistedSession) -> Result<Session, AuthError> {
         let version = persisted.version;
-        let session = persisted.into_session();
+        let session = persisted.into_session(session_id)?;
         write(&self.sessions).insert(
             session.id.clone(),
             Held {
@@ -669,7 +766,7 @@ impl SessionStore {
                 last_written: Instant::now(),
             },
         );
-        session
+        Ok(session)
     }
 
     /// Writes a brand-new session through; returns the version it landed at
@@ -679,10 +776,11 @@ impl SessionStore {
         let Some(persistence) = self.persistence() else {
             return 0;
         };
-        match persistence
-            .save_session(&PersistedSession::from_session(session, 0), Some(0))
-            .await
-        {
+        let saved = match PersistedSession::from_session(session, 0) {
+            Ok(persisted) => persistence.save_session(&persisted, Some(0)).await,
+            Err(err) => Err(err),
+        };
+        match saved {
             Ok(SaveOutcome::Saved(version)) => version,
             Ok(SaveOutcome::Conflict { current }) => {
                 tracing::warn!(current, "a fresh session id already exists in the store");
@@ -711,6 +809,13 @@ impl SessionStore {
             };
             PersistedSession::from_session(&held.session, held.version)
         };
+        let persisted = match persisted {
+            Ok(persisted) => persisted,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not write the session through to the store");
+                return WriteThrough::Kept;
+            }
+        };
         match persistence
             .save_session(&persisted, Some(persisted.version))
             .await
@@ -722,8 +827,15 @@ impl SessionStore {
                 }
                 WriteThrough::Kept
             }
-            Ok(SaveOutcome::Conflict { .. }) => match persistence.load_session(session_id).await {
-                Ok(Some(theirs)) => WriteThrough::Superseded(self.adopt(theirs)),
+            Ok(SaveOutcome::Conflict { .. }) => match persistence.load_session(&persisted.id).await
+            {
+                Ok(Some(theirs)) => match self.adopt(session_id, theirs) {
+                    Ok(theirs) => WriteThrough::Superseded(theirs),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not read the session after a write conflict");
+                        WriteThrough::Kept
+                    }
+                },
                 Ok(None) => {
                     write(&self.sessions).remove(session_id);
                     WriteThrough::Gone
@@ -750,9 +862,11 @@ impl SessionStore {
         // token it may have rotated away.
         let mut refresh_token = refresh_token.map(str::to_string);
         if let Some(persistence) = self.persistence()
-            && let Ok(Some(theirs)) = persistence.load_session(session_id).await
+            && let Ok(Some(theirs)) = persistence
+                .load_session(&session_store_key(session_id))
+                .await
+            && let Ok(theirs) = self.adopt(session_id, theirs)
         {
-            let theirs = self.adopt(theirs);
             if is_fresh(&theirs) {
                 return Ok(theirs.access_token);
             }
@@ -811,22 +925,48 @@ impl SessionStore {
                 AuthError::InternalError(format!("token endpoint unreachable: {}", e.without_url()))
             })?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            let detail = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v.get("error_description")
-                        .or_else(|| v.get("error"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| body.chars().take(200).collect());
+            let body = read_prefix(response, MAX_TOKEN_ERROR_BODY_BYTES).await;
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let oauth_error = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+                v.get("error_description")
+                    .or_else(|| v.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            let Some(detail) = oauth_error else {
+                let excerpt: String = body.chars().take(200).collect();
+                tracing::warn!(
+                    status = %status,
+                    body = %excerpt,
+                    "token endpoint answered an error that is not an OAuth error response"
+                );
+                return Err(AuthError::ValidationError(format!(
+                    "token endpoint answered {status}"
+                )));
+            };
             return Err(AuthError::ValidationError(format!(
                 "token endpoint answered {status}: {detail}"
             )));
         }
-        serde_json::from_str(&body).map_err(|e| {
+        let body = read_limited(response, MAX_TOKEN_RESPONSE_BYTES)
+            .await
+            .map_err(|e| match e {
+                ReadError::TooLarge { limit } => AuthError::ValidationError(format!(
+                    "token endpoint sent a response larger than the {limit}-byte limit"
+                )),
+                // The request timeout covers the body: a response that does
+                // not finish in time is an endpoint out of reach (#3820).
+                ReadError::Transfer(e) if e.is_timeout() => AuthError::InternalError(format!(
+                    "token endpoint unreachable: the response did not finish in time: {}",
+                    e.without_url()
+                )),
+                ReadError::Transfer(e) => AuthError::ValidationError(format!(
+                    "token endpoint sent an unreadable response: {}",
+                    e.without_url()
+                )),
+            })?;
+        serde_json::from_slice(&body).map_err(|e| {
             AuthError::ValidationError(format!("token endpoint sent an unreadable response: {e}"))
         })
     }
@@ -857,17 +997,18 @@ impl SessionStore {
         let Some(persistence) = self.persistence() else {
             return local;
         };
+        let store_key = session_store_key(session_id);
         let remote = if local.is_none() {
             persistence
-                .load_session(session_id)
+                .load_session(&store_key)
                 .await
                 .ok()
                 .flatten()
-                .map(PersistedSession::into_session)
+                .and_then(|persisted| persisted.into_session(session_id).ok())
         } else {
             None
         };
-        if let Err(err) = persistence.delete_session(session_id).await {
+        if let Err(err) = persistence.delete_session(&store_key).await {
             tracing::warn!(error = %err, "could not remove the session from the store");
         }
         local.or(remote)
@@ -919,6 +1060,174 @@ fn monotonic(at: DateTime<Utc>) -> Instant {
 
 fn chrono_duration(duration: Duration) -> chrono::TimeDelta {
     chrono::TimeDelta::from_std(duration).unwrap_or(chrono::TimeDelta::MAX)
+}
+
+/// What every store key, and every encrypted field, starts with. It names
+/// the format: a key without it is a row from before keys were hashed
+/// (GHSA-2h6r-mgq9-fq5g), which [`SessionPersistence::sweep`] removes.
+pub const STORE_KEY_PREFIX: &str = "v2.";
+
+/// Whether `id` is a store key of the current format, as opposed to the raw
+/// cookie value earlier versions stored rows under.
+pub fn is_store_key(id: &str) -> bool {
+    id.starts_with(STORE_KEY_PREFIX)
+}
+
+const FIELD_ACCESS_TOKEN: &str = "access_token";
+const FIELD_REFRESH_TOKEN: &str = "refresh_token";
+const FIELD_ID_TOKEN: &str = "id_token";
+const FIELD_STATE: &str = "state";
+const FIELD_CODE_VERIFIER: &str = "code_verifier";
+
+/// AES-GCM nonce length, in bytes.
+const NONCE_LEN: usize = 12;
+
+/// Which kind of row a [`Seal`] is for. The two derive unrelated keys, so a
+/// pending login's row is no use as a session's.
+#[derive(Clone, Copy)]
+enum SealKind {
+    Session,
+    Pending,
+}
+
+impl SealKind {
+    fn label(self) -> &'static str {
+        match self {
+            SealKind::Session => "session",
+            SealKind::Pending => "pending",
+        }
+    }
+}
+
+/// How one session or pending login is kept in the store without the store
+/// learning anything that lets its reader act as the user
+/// (GHSA-2h6r-mgq9-fq5g).
+///
+/// Both halves come from the cookie value, which is 32 random bytes that the
+/// server never stores:
+///
+/// - the **store key**, a SHA-256 of it. The row is found by it, and it
+///   cannot be turned back into the cookie value.
+/// - the **encryption key**, another SHA-256 of it under a different label,
+///   so neither can be computed from the other. Each secret field is sealed
+///   with AES-256-GCM under a fresh random nonce, bound to its row and field
+///   name, so a ciphertext moved to another row or field does not open.
+///
+/// So a node that receives the cookie can read the row, with no key to
+/// configure or share, and a reader of the store alone can do neither.
+struct Seal {
+    store_key: String,
+    cipher: Aes256Gcm,
+}
+
+impl Seal {
+    fn new(kind: SealKind, secret: &str) -> Self {
+        let derive = |purpose: &str| {
+            let mut hasher = Sha256::new();
+            hasher.update(format!("hfs-login/v2/{}/{purpose}\0", kind.label()));
+            hasher.update(secret.as_bytes());
+            hasher.finalize()
+        };
+        let store_key = format!(
+            "{STORE_KEY_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(derive("store-key"))
+        );
+        let cipher = Aes256Gcm::new_from_slice(&derive("encryption-key"))
+            .expect("a SHA-256 digest is an AES-256 key");
+        Self { store_key, cipher }
+    }
+
+    fn aad(&self, field: &str) -> Vec<u8> {
+        format!("{}/{field}", self.store_key).into_bytes()
+    }
+
+    fn seal(&self, field: &str, plaintext: &str) -> Result<String, AuthError> {
+        let mut nonce = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: &self.aad(field),
+                },
+            )
+            .map_err(|_| AuthError::InternalError(format!("could not encrypt the {field}")))?;
+        let mut sealed = nonce.to_vec();
+        sealed.extend_from_slice(&ciphertext);
+        Ok(format!(
+            "{STORE_KEY_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(sealed)
+        ))
+    }
+
+    fn seal_opt(&self, field: &str, plaintext: Option<&str>) -> Result<Option<String>, AuthError> {
+        plaintext.map(|value| self.seal(field, value)).transpose()
+    }
+
+    fn open(&self, field: &str, sealed: &str) -> Result<String, AuthError> {
+        let bytes = sealed
+            .strip_prefix(STORE_KEY_PREFIX)
+            .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
+            .filter(|bytes| bytes.len() > NONCE_LEN)
+            .ok_or_else(unreadable_row)?;
+        let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
+        let plaintext = self
+            .cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &self.aad(field),
+                },
+            )
+            .map_err(|_| unreadable_row())?;
+        String::from_utf8(plaintext).map_err(|_| unreadable_row())
+    }
+
+    fn open_opt(&self, field: &str, sealed: Option<&str>) -> Result<Option<String>, AuthError> {
+        sealed.map(|value| self.open(field, value)).transpose()
+    }
+}
+
+/// The key the store holds the session `session_id` (a cookie value) under.
+fn session_store_key(session_id: &str) -> String {
+    Seal::new(SealKind::Session, session_id).store_key
+}
+
+/// A stored row that the cookie value it was looked up with does not open.
+/// Says nothing of the row: the detail would be a key or a ciphertext.
+fn unreadable_row() -> AuthError {
+    AuthError::InternalError("a stored login row could not be decrypted".to_string())
+}
+
+/// `pending`, the login started under the cookie value `pending_id`, as the
+/// store keeps it.
+fn seal_pending(pending_id: &str, pending: &PendingLogin) -> Result<PersistedPending, AuthError> {
+    let seal = Seal::new(SealKind::Pending, pending_id);
+    Ok(PersistedPending {
+        state: seal.seal(FIELD_STATE, &pending.state)?,
+        code_verifier: seal.seal(FIELD_CODE_VERIFIER, &pending.code_verifier)?,
+        next: pending.next.clone(),
+        started_at: wall_clock(pending.started_at),
+        id: seal.store_key,
+    })
+}
+
+/// The pending login the store kept for the cookie value `pending_id`.
+fn open_pending(pending_id: &str, stored: PersistedPending) -> Result<PendingLogin, AuthError> {
+    let seal = Seal::new(SealKind::Pending, pending_id);
+    if stored.id != seal.store_key {
+        return Err(unreadable_row());
+    }
+    Ok(PendingLogin {
+        state: seal.open(FIELD_STATE, &stored.state)?,
+        code_verifier: seal.open(FIELD_CODE_VERIFIER, &stored.code_verifier)?,
+        next: stored.next,
+        started_at: monotonic(stored.started_at),
+        persisted: true,
+    })
 }
 
 /// A store's fixed-width RFC 3339 rendering of `at` (millisecond precision,
@@ -1103,6 +1412,9 @@ impl std::fmt::Debug for SessionStore {
 /// only clears HFS's cookie and the IdP's own SSO session signs the user
 /// straight back in on the next page.
 ///
+/// A document larger than 1 MiB is not read past that size and counts as one
+/// that cannot be fetched.
+///
 /// When the document cannot be fetched but authorize + token are explicit,
 /// login is still possible, so that degrades to a warning with no end-session
 /// endpoint rather than a startup failure; with nothing explicit there is
@@ -1124,7 +1436,7 @@ pub async fn discover_endpoints(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
     );
-    let doc = match fetch_discovery(&url).await {
+    let doc = match fetch_discovery(&no_redirect_client(), &url).await {
         Ok(doc) => doc,
         Err(err) => {
             if let (Some(auth), Some(token)) = (&authorization_endpoint, &token_endpoint) {
@@ -1155,7 +1467,26 @@ pub async fn discover_endpoints(
     Ok((auth, token, end_session))
 }
 
-async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
+/// The HTTP client of the login flow. It follows no redirect: the discovery
+/// document and the tokens are read only from the configured URLs, and the
+/// client secret and authorization code are sent only there. A call that does
+/// not connect within [`LOGIN_CONNECT_TIMEOUT`], or is not complete, body
+/// included, within [`LOGIN_REQUEST_TIMEOUT`], fails (#3820).
+fn no_redirect_client() -> reqwest::Client {
+    login_client(LOGIN_CONNECT_TIMEOUT, LOGIN_REQUEST_TIMEOUT)
+}
+
+/// [`no_redirect_client`] with the given connect and whole-request timeouts.
+fn login_client(connect: Duration, request: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .timeout(request)
+        .build()
+        .expect("failed to build the login HTTP client")
+}
+
+async fn fetch_discovery(client: &reqwest::Client, url: &str) -> Result<Value, AuthError> {
     // The URL is printed redacted, and stripped from reqwest's own error
     // text, which would otherwise repeat it whole (#2149).
     let shown = redact_url(url);
@@ -1165,35 +1496,53 @@ async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
             e.without_url()
         ))
     };
-    reqwest::Client::new()
+    let response = client
         .get(url)
         .send()
         .await
         .map_err(failed)?
         .error_for_status()
-        .map_err(failed)?
-        .json()
+        .map_err(failed)?;
+    // `error_for_status` passes a 3xx, which this client does not follow.
+    if !response.status().is_success() {
+        return Err(AuthError::InternalError(format!(
+            "OIDC discovery at {shown} failed: HTTP status {}",
+            response.status()
+        )));
+    }
+    let body = read_limited(response, MAX_DISCOVERY_BYTES)
         .await
         .map_err(|e| {
-            AuthError::InternalError(format!(
-                "OIDC discovery at {shown} unreadable: {}",
-                e.without_url()
-            ))
-        })
+            AuthError::InternalError(match e {
+                ReadError::TooLarge { limit } => format!(
+                    "OIDC discovery at {shown} unreadable: the document is larger than the \
+                     {limit}-byte limit"
+                ),
+                ReadError::Transfer(e) => {
+                    format!("OIDC discovery at {shown} unreadable: {}", e.without_url())
+                }
+            })
+        })?;
+    serde_json::from_slice(&body)
+        .map_err(|e| AuthError::InternalError(format!("OIDC discovery at {shown} unreadable: {e}")))
 }
 
-/// The value of `cookie_name` in a request's `Cookie` header(s), if present.
+/// The value of `cookie_name` in a request's `Cookie` header(s), when the
+/// request carries exactly one cookie of that name. `None` when it carries
+/// none, and also when it carries more than one: which of them the server
+/// set cannot be told from the header.
 pub fn cookie_value(headers: &http::HeaderMap, cookie_name: &str) -> Option<String> {
-    headers
+    let mut values = headers
         .get_all(http::header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .find_map(|pair| {
-            let pair = pair.trim();
-            let value = pair.strip_prefix(cookie_name)?.strip_prefix('=')?;
-            Some(value.to_string())
-        })
+        .filter_map(|pair| pair.trim().strip_prefix(cookie_name)?.strip_prefix('='));
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(value.to_string())
 }
 
 /// Whether the browser says this request is cross-site. Browsers send
@@ -1265,6 +1614,39 @@ pub fn is_foreign_write(
     public_base_url: &str,
 ) -> bool {
     !method.is_safe() && is_cross_origin(headers, public_base_url)
+}
+
+/// The longest `Origin` or `Sec-Fetch-Site` value [`RequestOrigin`] keeps.
+const REQUEST_ORIGIN_MAX_LEN: usize = 256;
+
+/// What a request said about where it came from: the two headers
+/// [`is_cross_origin`] decides on, kept for the log line and the audit event
+/// that record a refusal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestOrigin {
+    /// The `Origin` header, when the request sent a readable one.
+    pub origin: Option<String>,
+    /// The `Sec-Fetch-Site` header, when the request sent a readable one.
+    pub sec_fetch_site: Option<String>,
+}
+
+impl RequestOrigin {
+    /// Reads both headers. A value is trimmed and cut to 256 characters, so
+    /// a hostile request cannot bloat the audit trail.
+    pub fn from_headers(headers: &http::HeaderMap) -> Self {
+        let text = |name: &str| {
+            headers.get(name).and_then(|v| v.to_str().ok()).map(|v| {
+                v.trim()
+                    .chars()
+                    .take(REQUEST_ORIGIN_MAX_LEN)
+                    .collect::<String>()
+            })
+        };
+        Self {
+            origin: text("origin"),
+            sec_fetch_site: text("sec-fetch-site"),
+        }
+    }
 }
 
 /// A URL-safe random token of `bytes` random bytes.
@@ -1503,6 +1885,59 @@ mod tests {
     }
 
     #[test]
+    fn cookie_value_refuses_a_name_sent_twice() {
+        let mut one_header = http::HeaderMap::new();
+        one_header.insert(
+            http::header::COOKIE,
+            "hfs_session=planted; hfs_lang=es; hfs_session=real"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(cookie_value(&one_header, SESSION_COOKIE), None);
+
+        let mut two_headers = http::HeaderMap::new();
+        two_headers.append(http::header::COOKIE, "hfs_session=planted".parse().unwrap());
+        two_headers.append(http::header::COOKIE, "hfs_session=real".parse().unwrap());
+        assert_eq!(cookie_value(&two_headers, SESSION_COOKIE), None);
+
+        let mut same_value = http::HeaderMap::new();
+        same_value.insert(
+            http::header::COOKIE,
+            "hfs_session=real; hfs_session=real".parse().unwrap(),
+        );
+        assert_eq!(cookie_value(&same_value, SESSION_COOKIE), None);
+    }
+
+    #[test]
+    fn cookie_value_does_not_match_a_name_that_only_ends_alike() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::COOKIE,
+            "__Host-hfs_session=host; hfs_session=plain"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            cookie_value(&headers, SESSION_COOKIE).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            cookie_value(&headers, HOST_SESSION_COOKIE).as_deref(),
+            Some("host")
+        );
+    }
+
+    #[test]
+    fn cookie_names_carry_the_host_prefix_only_when_secure() {
+        let mut config = config();
+        assert_eq!(config.session_cookie(), "__Host-hfs_session");
+        assert_eq!(config.pending_cookie(), "__Host-hfs_login");
+        config.cookie_secure = false;
+        assert_eq!(config.session_cookie(), "hfs_session");
+        assert_eq!(config.pending_cookie(), "hfs_login");
+    }
+
+    #[test]
     fn a_write_is_foreign_unless_it_comes_from_this_origin() {
         use http::Method;
         const PUBLIC: &str = "https://fhir.example/fhir";
@@ -1624,13 +2059,17 @@ mod token_endpoint_tests {
     use super::*;
 
     fn config_for(server: &MockServer) -> LoginConfig {
+        config_at(&server.uri())
+    }
+
+    fn config_at(base: &str) -> LoginConfig {
         LoginConfig {
             client_id: "hfs-web".to_string(),
             client_secret: None,
             redirect_uri: "http://localhost:8080/ui/callback".to_string(),
             scopes: "openid profile email".to_string(),
-            authorization_endpoint: format!("{}/auth", server.uri()),
-            token_endpoint: format!("{}/token", server.uri()),
+            authorization_endpoint: format!("{base}/auth"),
+            token_endpoint: format!("{base}/token"),
             end_session_endpoint: None,
             cookie_secure: true,
         }
@@ -1731,6 +2170,30 @@ mod token_endpoint_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Code not valid"), "{err}");
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejection_that_is_not_an_oauth_error_keeps_its_body_out_of_the_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_string("<html>upstream idp-internal-7.corp:8443 is down</html>"),
+            )
+            .mount(&server)
+            .await;
+        let store = SessionStore::new(config_for(&server));
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+        let err = store
+            .complete(&pending_id, &state, "the-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(err.to_string().contains("503"), "{err}");
+        assert!(!err.to_string().contains("idp-internal-7"), "{err}");
         assert!(store.is_empty());
     }
 
@@ -1881,6 +2344,379 @@ mod token_endpoint_tests {
                 .is_err()
         );
     }
+
+    /// A server answering every request with `status` and a `Location` on
+    /// the second server, which answers 200 with `body`.
+    async fn redirect_to_another_origin(status: u16, body: Value) -> (MockServer, MockServer) {
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&other)
+            .await;
+        let location = format!("{}/elsewhere", other.uri());
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+            )
+            .mount(&server)
+            .await;
+        (server, other)
+    }
+
+    #[tokio::test]
+    async fn a_token_endpoint_redirect_is_not_followed() {
+        for status in [302u16, 307, 308] {
+            let (server, other) = redirect_to_another_origin(
+                status,
+                json!({"access_token": "at-1", "expires_in": 300, "token_type": "Bearer"}),
+            )
+            .await;
+            let store = SessionStore::new(config_for(&server));
+            let (pending_id, authorize_url) = store.begin("/ui").await;
+            let state = state_of(&authorize_url);
+
+            let err = store
+                .complete(&pending_id, &state, "the-code")
+                .await
+                .unwrap_err();
+
+            assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+            assert!(err.to_string().contains(&status.to_string()), "{err}");
+            assert!(store.is_empty());
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+        }
+    }
+
+    const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    fn grant() -> [(&'static str, String); 1] {
+        [("grant_type", "authorization_code".to_string())]
+    }
+
+    #[tokio::test]
+    async fn a_token_response_declared_above_the_limit_fails_the_exchange() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_TOKEN_RESPONSE_BYTES as usize;
+        let tokens = json!({"access_token": "at-1", "expires_in": 300});
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&tokens, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+            let store = SessionStore::new(config_for(&server));
+
+            let result = store.post_token(&grant()).await;
+
+            if accepted {
+                assert_eq!(result.unwrap().access_token, "at-1");
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+                assert!(
+                    err.to_string()
+                        .contains(&format!("larger than the {limit}-byte limit")),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_token_response_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let store = SessionStore::new(config_at(&uri));
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = store
+            .complete(&pending_id, &state, "the-code")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(
+            err.to_string().contains(&format!(
+                "larger than the {MAX_TOKEN_RESPONSE_BYTES}-byte limit"
+            )),
+            "{err}"
+        );
+        assert!(store.is_empty());
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_a_token_error_body_is_read() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) =
+            chunked_body_server("503 Service Unavailable", STREAMED_BODY_BYTES).await;
+        let store = SessionStore::new(config_at(&uri));
+
+        let err = store.post_token(&grant()).await.unwrap_err();
+
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(err.to_string().contains("503"), "{err}");
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn an_oauth_error_within_the_read_limit_is_still_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "invalid_grant",
+                "error_description": "Code not valid",
+                "padding": "x".repeat(MAX_TOKEN_ERROR_BODY_BYTES / 2)
+            })))
+            .mount(&server)
+            .await;
+        let store = SessionStore::new(config_for(&server));
+
+        let err = store.post_token(&grant()).await.unwrap_err();
+
+        assert!(err.to_string().contains("Code not valid"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_discovery_document_declared_above_the_limit_fails_discovery() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_DISCOVERY_BYTES as usize;
+        let document = json!({
+            "authorization_endpoint": "https://idp/auth",
+            "token_endpoint": "https://idp/token"
+        });
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/.well-known/openid-configuration"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&document, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+
+            let result = discover_endpoints(&server.uri(), None, None, None).await;
+
+            if accepted {
+                let (auth, token, end) = result.unwrap();
+                assert_eq!(auth, "https://idp/auth");
+                assert_eq!(token, "https://idp/token");
+                assert!(end.is_none());
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(err, AuthError::InternalError(_)), "{err}");
+                assert!(
+                    err.to_string()
+                        .contains(&format!("larger than the {limit}-byte limit")),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_discovery_document_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let err = discover_endpoints(&uri, None, None, None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AuthError::InternalError(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains(&format!("larger than the {MAX_DISCOVERY_BYTES}-byte limit")),
+            "{err}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+
+        // With explicit endpoints the oversized document only costs the
+        // end-session endpoint.
+        let (uri, _served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let (auth, token, end) = discover_endpoints(
+            &uri,
+            Some("https://explicit/auth".to_string()),
+            Some("https://explicit/token".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(auth, "https://explicit/auth");
+        assert_eq!(token, "https://explicit/token");
+        assert!(end.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_discovery_redirect_is_not_followed() {
+        for status in [302u16, 307] {
+            let (server, other) = redirect_to_another_origin(
+                status,
+                json!({
+                    "authorization_endpoint": "https://elsewhere/auth",
+                    "token_endpoint": "https://elsewhere/token"
+                }),
+            )
+            .await;
+
+            let err = discover_endpoints(&server.uri(), None, None, None)
+                .await
+                .unwrap_err();
+
+            assert!(matches!(err, AuthError::InternalError(_)), "{err}");
+            assert!(err.to_string().contains(&status.to_string()), "{err}");
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+        }
+    }
+
+    /// The whole-request timeout the stalled-endpoint tests run with.
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(300);
+
+    /// How long a stalled-endpoint test waits before it counts the call as
+    /// unbounded.
+    const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// A response head and the first byte of a chunked JSON body.
+    const HEAD_THEN_ONE_BYTE: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                      Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n";
+
+    fn short_timeout_client() -> reqwest::Client {
+        login_client(SHORT_TIMEOUT, SHORT_TIMEOUT)
+    }
+
+    /// Serves one connection: reads the request head, writes `answer`, then
+    /// keeps the connection open and writes nothing more. Returns the base
+    /// URL.
+    async fn stalling_server(answer: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match socket.read(&mut buffer).await {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                    _ => return,
+                }
+            }
+            if socket.write_all(answer.as_bytes()).await.is_err() {
+                return;
+            }
+            while matches!(socket.read(&mut buffer).await, Ok(read) if read > 0) {}
+        });
+        uri
+    }
+
+    fn assert_token_endpoint_unreachable(err: &AuthError) {
+        let AuthError::InternalError(detail) = err else {
+            panic!("expected an internal error, got {err}");
+        };
+        assert!(detail.starts_with("token endpoint unreachable"), "{detail}");
+        assert!(!detail.contains("127.0.0.1"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_token_endpoint_that_never_answers_fails_the_exchange_as_unreachable() {
+        let uri = stalling_server("").await;
+        let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = tokio::time::timeout(
+            TEST_DEADLINE,
+            store.complete(&pending_id, &state, "the-code"),
+        )
+        .await
+        .expect("the code exchange is bounded in time")
+        .unwrap_err();
+
+        assert_token_endpoint_unreachable(&err);
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_token_response_whose_body_stalls_fails_the_exchange_as_unreachable() {
+        let uri = stalling_server(HEAD_THEN_ONE_BYTE).await;
+        let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = tokio::time::timeout(
+            TEST_DEADLINE,
+            store.complete(&pending_id, &state, "the-code"),
+        )
+        .await
+        .expect("the code exchange is bounded in time")
+        .unwrap_err();
+
+        assert_token_endpoint_unreachable(&err);
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_against_a_stalled_token_endpoint_ends_in_bounded_time() {
+        for answer in ["", HEAD_THEN_ONE_BYTE] {
+            let uri = stalling_server(answer).await;
+            let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+            let mut session = seeded("stalled");
+            session.access_expires_at = Instant::now();
+            store.insert(session);
+
+            let outcome = tokio::time::timeout(TEST_DEADLINE, store.access_token("stalled"))
+                .await
+                .expect("the refresh is bounded in time");
+
+            assert!(matches!(outcome, AccessOutcome::NoSession), "{outcome:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discovery_endpoint_that_stalls_fails_discovery_as_unreachable() {
+        for answer in ["", HEAD_THEN_ONE_BYTE] {
+            let uri = stalling_server(answer).await;
+            let url = format!("{uri}/.well-known/openid-configuration");
+
+            let err = tokio::time::timeout(
+                TEST_DEADLINE,
+                fetch_discovery(&short_timeout_client(), &url),
+            )
+            .await
+            .expect("discovery is bounded in time")
+            .unwrap_err();
+
+            let AuthError::InternalError(detail) = &err else {
+                panic!("expected an internal error, got {err}");
+            };
+            assert!(detail.starts_with("OIDC discovery at "), "{detail}");
+        }
+    }
 }
 
 /// Tests with a [`SessionPersistence`] attached: what another node, or this
@@ -1959,13 +2795,13 @@ mod persistence_tests {
 
         async fn sweep(&self, now: DateTime<Utc>) -> Result<u64, AuthError> {
             let mut removed = 0;
-            Self::lock(&self.sessions).retain(|_, s| {
-                let keep = s.expires_at() >= now;
+            Self::lock(&self.sessions).retain(|id, s| {
+                let keep = s.expires_at() >= now && is_store_key(id);
                 removed += u64::from(!keep);
                 keep
             });
-            Self::lock(&self.pending).retain(|_, p| {
-                let keep = p.expires_at() >= now;
+            Self::lock(&self.pending).retain(|id, p| {
+                let keep = p.expires_at() >= now && is_store_key(id);
                 removed += u64::from(!keep);
                 keep
             });
@@ -1992,9 +2828,10 @@ mod persistence_tests {
             if_version: Option<i64>,
         ) -> Result<SaveOutcome, AuthError> {
             if self.armed.swap(false, Ordering::SeqCst) {
+                let seal = Seal::new(SealKind::Session, "s1");
                 let mut theirs = session.clone();
-                theirs.access_token = "at-theirs".to_string();
-                theirs.refresh_token = Some("rt-theirs".to_string());
+                theirs.access_token = seal.seal(FIELD_ACCESS_TOKEN, "at-theirs")?;
+                theirs.refresh_token = Some(seal.seal(FIELD_REFRESH_TOKEN, "rt-theirs")?);
                 theirs.access_expires_at = Utc::now() + chrono::TimeDelta::minutes(5);
                 self.inner.save_session(&theirs, None).await?;
             }
@@ -2096,9 +2933,9 @@ mod persistence_tests {
             .to_string()
     }
 
+    /// The row another node would have written for the session `id`.
     fn stored(id: &str, access_token: &str, expires_in: Duration) -> PersistedSession {
-        let now = Utc::now();
-        PersistedSession {
+        let session = Session {
             id: id.to_string(),
             principal: SessionPrincipal {
                 subject: "demo-sub".to_string(),
@@ -2109,13 +2946,27 @@ mod persistence_tests {
                 picture: None,
             },
             access_token: access_token.to_string(),
-            access_expires_at: now + chrono_duration(expires_in),
+            access_expires_at: Instant::now() + expires_in,
             refresh_token: Some("rt-1".to_string()),
             id_token: Some("id-1".to_string()),
-            last_seen: now,
-            created_at: now,
-            version: 0,
-        }
+            last_seen: Instant::now(),
+            created_at: Utc::now(),
+        };
+        PersistedSession::from_session(&session, 0).unwrap()
+    }
+
+    /// The store's row for the session `id`, as that session reads it back.
+    async fn row(persistence: &Memory, id: &str) -> Option<(Session, i64)> {
+        let row = persistence
+            .load_session(&session_store_key(id))
+            .await
+            .unwrap()?;
+        let version = row.version;
+        Some((row.into_session(id).expect("opens with its id"), version))
+    }
+
+    fn pending_store_key(pending_id: &str) -> String {
+        Seal::new(SealKind::Pending, pending_id).store_key
     }
 
     async fn mount_code_exchange(server: &MockServer, access_token: &str) {
@@ -2145,7 +2996,7 @@ mod persistence_tests {
         let state = state_of(&authorize_url);
         assert!(
             persistence
-                .load_pending(&pending_id)
+                .load_pending(&pending_store_key(&pending_id))
                 .await
                 .unwrap()
                 .is_some()
@@ -2159,7 +3010,7 @@ mod persistence_tests {
         assert_eq!(session.access_token, "at-1");
         assert!(
             persistence
-                .load_pending(&pending_id)
+                .load_pending(&pending_store_key(&pending_id))
                 .await
                 .unwrap()
                 .is_none()
@@ -2173,15 +3024,7 @@ mod persistence_tests {
             .unwrap_err();
         assert!(err.to_string().contains("already completed"), "{err}");
         assert!(a.get(&session.id).is_none(), "not on A yet");
-        assert_eq!(
-            persistence
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .version,
-            1
-        );
+        assert_eq!(row(&persistence, &session.id).await.unwrap().1, 1);
     }
 
     #[tokio::test]
@@ -2299,12 +3142,7 @@ mod persistence_tests {
         assert_eq!(held.access_token, "at-theirs");
         assert_eq!(held.refresh_token.as_deref(), Some("rt-theirs"));
         assert_eq!(
-            memory
-                .load_session("s1")
-                .await
-                .unwrap()
-                .unwrap()
-                .access_token,
+            row(&memory, "s1").await.unwrap().0.access_token,
             "at-theirs",
             "the loser's tokens never reached the store"
         );
@@ -2332,10 +3170,10 @@ mod persistence_tests {
             AccessOutcome::Token(token) => assert_eq!(token, "at-2"),
             other => panic!("{other:?}"),
         }
-        let row = persistence.load_session("s1").await.unwrap().unwrap();
-        assert_eq!(row.version, 2);
-        assert_eq!(row.access_token, "at-2");
-        assert_eq!(row.refresh_token.as_deref(), Some("rt-2"));
+        let (session, version) = row(&persistence, "s1").await.unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(session.access_token, "at-2");
+        assert_eq!(session.refresh_token.as_deref(), Some("rt-2"));
     }
 
     #[tokio::test]
@@ -2350,7 +3188,7 @@ mod persistence_tests {
         let (endpoint, hint) = here.logout("s1").await.expect("end-session configured");
         assert!(endpoint.ends_with("/logout"));
         assert_eq!(hint.as_deref(), Some("id-1"));
-        assert!(persistence.load_session("s1").await.unwrap().is_none());
+        assert!(row(&persistence, "s1").await.is_none());
         let elsewhere = node(&server, persistence);
         assert!(matches!(
             elsewhere.access_token("s1").await,
@@ -2377,7 +3215,10 @@ mod persistence_tests {
         let _ = here.resolve("s1").await.expect("read through");
         // The user signs out on another node; this node still holds a copy
         // and, its token about to lapse, tries to refresh.
-        persistence.delete_session("s1").await.unwrap();
+        persistence
+            .delete_session(&session_store_key("s1"))
+            .await
+            .unwrap();
         assert!(matches!(
             here.access_token("s1").await,
             AccessOutcome::NoSession
@@ -2403,7 +3244,7 @@ mod persistence_tests {
             .await
             .expect("completes from this node's copy");
         assert_eq!(session.access_token, "at-1");
-        assert!(memory.load_session(&session.id).await.unwrap().is_some());
+        assert!(row(&memory, &session.id).await.is_some());
     }
 
     #[tokio::test]
@@ -2430,7 +3271,7 @@ mod persistence_tests {
         let server = MockServer::start().await;
         let persistence = Arc::new(Memory::default());
         let mut old = PersistedPending {
-            id: "old".to_string(),
+            id: pending_store_key("old"),
             state: "s".to_string(),
             code_verifier: "v".to_string(),
             next: "/ui".to_string(),
@@ -2440,7 +3281,118 @@ mod persistence_tests {
         persistence.save_pending(&old).await.unwrap();
         let here = node(&server, persistence.clone());
         here.begin("/ui").await;
-        assert!(persistence.load_pending("old").await.unwrap().is_none());
+        assert!(
+            persistence
+                .load_pending(&pending_store_key("old"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// GHSA-2h6r-mgq9-fq5g: what a reader of the store sees of a login. No
+    /// row is keyed by a cookie value, and no row holds a token, the `state`
+    /// or the PKCE verifier in the clear.
+    #[tokio::test]
+    async fn the_store_holds_no_cookie_value_and_no_token_in_the_clear() {
+        let server = MockServer::start().await;
+        mount_code_exchange(&server, "at-s3cret").await;
+        let persistence = Arc::new(Memory::default());
+        let here = node(&server, persistence.clone());
+
+        let (pending_id, authorize_url) = here.begin("/ui").await;
+        let state = state_of(&authorize_url);
+        let pending_dump = serde_json::to_string(&*Memory::lock(&persistence.pending)).unwrap();
+        assert!(!pending_dump.contains(&pending_id), "{pending_dump}");
+        assert!(!pending_dump.contains(&state), "{pending_dump}");
+        let verifier = read(&here.pending)[&pending_id].code_verifier.clone();
+        assert!(!pending_dump.contains(&verifier), "{pending_dump}");
+
+        let (session, _) = here
+            .complete(&pending_id, &state, "the-code")
+            .await
+            .unwrap();
+        let dump = serde_json::to_string(&*Memory::lock(&persistence.sessions)).unwrap();
+        assert!(dump.contains("demo-sub"), "the row is there: {dump}");
+        for secret in [
+            session.id.as_str(),
+            "at-s3cret",
+            "rt-1",
+            session.id_token.as_deref().unwrap(),
+        ] {
+            assert!(!dump.contains(secret), "{secret} is in the store: {dump}");
+        }
+        assert!(
+            Memory::lock(&persistence.sessions)
+                .keys()
+                .all(|key| is_store_key(key))
+        );
+
+        // The row still serves the cookie's owner, on any node.
+        let elsewhere = node(&server, persistence.clone());
+        match elsewhere.access_token(&session.id).await {
+            AccessOutcome::Token(token) => assert_eq!(token, "at-s3cret"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A row read out of the store is no cookie: presenting its key, or
+    /// another session's id, resolves nothing and opens nothing.
+    #[tokio::test]
+    async fn a_stored_row_does_not_resolve_as_a_cookie_or_open_for_another_session() {
+        let server = MockServer::start().await;
+        let persistence = Arc::new(Memory::default());
+        let row = stored("s1", "at-1", Duration::from_secs(300));
+        persistence.save_session(&row, None).await.unwrap();
+        let here = node(&server, persistence.clone());
+        assert!(matches!(
+            here.access_token(&row.id).await,
+            AccessOutcome::NoSession
+        ));
+
+        // The same row filed under another session's key: the tokens were
+        // sealed for `s1`, so `s2` does not get them.
+        let mut moved = row.clone();
+        moved.id = session_store_key("s2");
+        persistence.save_session(&moved, None).await.unwrap();
+        assert!(matches!(
+            here.access_token("s2").await,
+            AccessOutcome::NoSession
+        ));
+        assert!(row.clone().into_session("s2").is_err());
+
+        // Ciphertexts do not move between fields either.
+        let mut swapped = row.clone();
+        swapped.access_token = row.refresh_token.clone().unwrap();
+        assert!(swapped.into_session("s1").is_err());
+        assert_eq!(row.into_session("s1").unwrap().access_token, "at-1");
+    }
+
+    /// Rows from before the fix, keyed by the raw cookie value with tokens in
+    /// the clear, are neither served nor kept.
+    #[tokio::test]
+    async fn rows_from_before_the_fix_are_not_served_and_are_swept() {
+        let server = MockServer::start().await;
+        let persistence = Arc::new(Memory::default());
+        let mut legacy = stored("s1", "at-1", Duration::from_secs(300));
+        legacy.id = "raw-cookie-value".to_string();
+        legacy.access_token = "at-plain".to_string();
+        persistence.save_session(&legacy, None).await.unwrap();
+        persistence
+            .save_session(&stored("s1", "at-1", Duration::from_secs(300)), None)
+            .await
+            .unwrap();
+        let here = node(&server, persistence.clone());
+        assert!(matches!(
+            here.access_token("raw-cookie-value").await,
+            AccessOutcome::NoSession
+        ));
+        here.sweep().await;
+        let keys: Vec<String> = Memory::lock(&persistence.sessions)
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys, vec![session_store_key("s1")]);
     }
 
     #[test]
@@ -2462,7 +3414,7 @@ mod persistence_tests {
             last_seen: Instant::now() - Duration::from_secs(60),
             created_at: Utc::now(),
         };
-        let persisted = PersistedSession::from_session(&session, 3);
+        let persisted = PersistedSession::from_session(&session, 3).unwrap();
         let json = serde_json::to_string(&persisted).unwrap();
         assert!(
             !json.contains("\"version\""),
@@ -2471,12 +3423,33 @@ mod persistence_tests {
         let back: PersistedSession = serde_json::from_str(&json).unwrap();
         assert_eq!(back.version, 0);
         assert_eq!(back.principal, session.principal);
-        let restored = back.into_session();
+        let restored = back.into_session("s1").unwrap();
+        assert_eq!(restored.id, "s1");
+        assert_eq!(restored.access_token, "at");
         let expires_in = restored
             .access_expires_at
             .saturating_duration_since(Instant::now());
         assert!(expires_in > Duration::from_secs(298) && expires_in <= Duration::from_secs(300));
         assert!(restored.last_seen.elapsed() >= Duration::from_secs(59));
         assert_eq!(restored.refresh_token.as_deref(), Some("rt"));
+    }
+
+    #[test]
+    fn request_origin_keeps_the_two_headers_trimmed_and_bounded() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(
+            RequestOrigin::from_headers(&headers),
+            RequestOrigin::default()
+        );
+
+        headers.insert("origin", " https://evil.example ".parse().unwrap());
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        let read = RequestOrigin::from_headers(&headers);
+        assert_eq!(read.origin.as_deref(), Some("https://evil.example"));
+        assert_eq!(read.sec_fetch_site.as_deref(), Some("cross-site"));
+
+        headers.insert("origin", "a".repeat(1000).parse().unwrap());
+        let long = RequestOrigin::from_headers(&headers);
+        assert_eq!(long.origin.map(|o| o.len()), Some(256));
     }
 }

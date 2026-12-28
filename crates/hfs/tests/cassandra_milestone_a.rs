@@ -579,10 +579,11 @@ async fn step3_crud_through_rest() {
 /// refused by the backend's validation, in its order. The served
 /// controls show that a query Cassandra can serve answers 200. Past
 /// validation, a cursor the backend did not mint is 400 (#129), and a search
-/// over the candidate cap is 422 (G27). Its last rows start their own `hfs`
-/// with the cap at 5: with `_total`, a count past the cap serves the page
-/// without `Bundle.total` (ADR-aacruzgon-0108). Before them, row 6a's
-/// system-only token rows run on the first `hfs` (ADR-aacruzgon-0091).
+/// over the candidate cap is 422 (G27), on an `hfs` of its own with the cap at
+/// 500. Its last rows start their own `hfs` with the cap at 5: with `_total`,
+/// a count past the cap serves the page without `Bundle.total`
+/// (ADR-aacruzgon-0108). Before both, row 6a's system-only token rows run on
+/// the first `hfs` (ADR-aacruzgon-0091).
 #[tokio::test]
 async fn step6_search_rejections_through_rest() {
     let _lock;
@@ -606,6 +607,7 @@ async fn step6_search_rejections_through_rest() {
     system_only_tokens_through_rest(&rest).await;
     drop(rest);
     drop(hfs);
+    id_list_over_the_cap_through_rest(&contact_point).await;
     total_past_the_cap_serves_the_page_through_rest(&contact_point).await;
 }
 
@@ -918,17 +920,31 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
         lenient.details_containing("unsupported search parameter type: string"),
         hfs,
     );
+}
 
-    // Over the candidate cap: 422 `TooManyResults`, issue `processing`, never
-    // a partial page (`coverage.md`, "candidate cap exceeded"; G27). The cap is
-    // 100,000 distinct candidates point-read (ADR-anastasiabryz-0002), and
-    // every distinct `_id` value counts against it, so 100,001 absent ids
-    // exceed it. Since #143's `a8272fb49`, an `_id` list over the cap is
-    // refused before any read, so this row pins that early refusal, with the
-    // budget's message. The budget itself is tested at backend level
-    // (`past_the_cap_a_search_or_count_is_too_many_results`, `search.rs`).
-    // They go as a `POST _search` form body (about 0.69 MB), which no URL holds.
-    let over_cap = (0..100_001)
+/// Over the candidate cap: 422 `TooManyResults`, issue `processing`, never a
+/// partial page (`coverage.md`, "candidate cap exceeded"; G27). Every distinct
+/// `_id` value counts against the cap, and since #143's `a8272fb49` an `_id`
+/// list over the cap is refused before any read, so these rows pin that early
+/// refusal, with the budget's message. The budget itself is tested at backend
+/// level (`past_the_cap_a_search_or_count_is_too_many_results`, `search.rs`).
+///
+/// REST refuses a search with more than 512 values with a 400 before the
+/// backend runs (`MAX_SEARCH_VALUES`, HeliosSoftware/hfs#3287, in the fork
+/// since the sync of 2026-12-28), so no `_id` list reaches the default cap of
+/// 100,000 (ADR-anastasiabryz-0002). This `hfs` runs with the cap at 500, and
+/// 501 absent ids exceed it.
+async fn id_list_over_the_cap_through_rest(contact_point: &str) {
+    let mut capped = Hfs::start_with(
+        contact_point,
+        &unique_tenant("step6-id-cap"),
+        false,
+        &[("HFS_CASSANDRA_SEARCH_MAX_CANDIDATES", "500".to_owned())],
+    );
+    capped.wait_until_serving().await;
+    let rest = Rest::new(&capped);
+    let hfs = rest.hfs;
+    let over_cap = (0..501)
         .map(|i| format!("x{i}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -951,7 +967,7 @@ async fn search_rejections_through_rest(rest: &Rest<'_>) {
     // the 422 is the cap's and not another refusal's.
     spec(
         "S6.1-over-the-cap-details",
-        "Search returned 100001 results, maximum is 100000",
+        "Search returned 501 results, maximum is 500",
         too_many.body["issue"][0]["details"]["text"]
             .as_str()
             .unwrap_or("-"),

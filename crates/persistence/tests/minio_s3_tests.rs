@@ -51,6 +51,13 @@ mod tenant_existence_suite;
 #[path = "common/sof_terminology_suite.rs"]
 mod sof_terminology_suite;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_peek.rs"]
+mod sof_peek;
+
+#[path = "common/subscription_authority_suite.rs"]
+mod subscription_authority_suite;
+
 const DEFAULT_MINIO_IMAGE: &str = "ghcr.io/coollabsio/minio";
 const DEFAULT_MINIO_TAG: &str = "RELEASE.2025-10-15T17-29-55Z";
 const DEFAULT_MINIO_ROOT_USER: &str = "minioadmin";
@@ -1609,7 +1616,7 @@ async fn test_minio_login_session_round_trip_and_conflict() {
     }
     let harness = make_prefix_backend("login-session").await;
     let backend = &harness.backend;
-    let id = format!("s-{}", Uuid::new_v4().simple());
+    let id = format!("v2.s-{}", Uuid::new_v4().simple());
     assert!(backend.load_session(&id).await.unwrap().is_none());
 
     assert_eq!(
@@ -1634,7 +1641,7 @@ async fn test_minio_login_session_round_trip_and_conflict() {
         backend.save_session(&stale, Some(7)).await.unwrap(),
         SaveOutcome::Conflict { current: 1 }
     );
-    let missing = format!("s-{}", Uuid::new_v4().simple());
+    let missing = format!("v2.s-{}", Uuid::new_v4().simple());
     assert_eq!(
         backend
             .save_session(&login_session(&missing), Some(1))
@@ -1663,9 +1670,17 @@ async fn test_minio_login_session_round_trip_and_conflict() {
         "at-2"
     );
 
-    // A fresh object survives the sweep.
+    // A fresh object survives the sweep. One named by a raw cookie value
+    // does not, fresh or not: it is from before ids were hashed and tokens
+    // encrypted (GHSA-2h6r-mgq9-fq5g).
+    let legacy_id = format!("s-{}", Uuid::new_v4().simple());
+    backend
+        .save_session(&login_session(&legacy_id), None)
+        .await
+        .unwrap();
     backend.sweep(chrono::Utc::now()).await.unwrap();
     assert!(backend.load_session(&id).await.unwrap().is_some());
+    assert!(backend.load_session(&legacy_id).await.unwrap().is_none());
 
     backend.delete_session(&id).await.unwrap();
     assert!(backend.load_session(&id).await.unwrap().is_none());
@@ -1680,7 +1695,7 @@ async fn test_minio_pending_login_is_consumed_exactly_once() {
     }
     let harness = make_prefix_backend("login-pending").await;
     let backend = &harness.backend;
-    let id = format!("p-{}", Uuid::new_v4().simple());
+    let id = format!("v2.p-{}", Uuid::new_v4().simple());
     assert!(!backend.delete_pending(&id).await.unwrap());
 
     backend.save_pending(&pending_login(&id)).await.unwrap();
@@ -2569,6 +2584,17 @@ async fn test_minio_sof_terminology_store_suite() {
     sof_terminology_suite::run_all(&harness.backend, "sof-term", Some(&residue)).await;
 }
 
+/// #3021: the Subscription writer-authority store contract on the real SDK
+/// path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_minio_subscription_authority_store_suite() {
+    if skip_if_disabled("test_minio_subscription_authority_store_suite") {
+        return;
+    }
+    let harness = make_prefix_backend("subscription-authority").await;
+    subscription_authority_suite::run_all(&harness.backend, "sub-auth").await;
+}
+
 /// #1912: on the real SDK path, the tenant-scoped `MaxKeys=1` probe answers as
 /// `count_by_tenant` did — delete tombstones included, as S3 counts them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3213,4 +3239,75 @@ async fn test_minio_perf_compare_v1_v2_sweep_and_write_cost() {
         o2 < o1,
         "v2 writes fewer objects per resource: {o1} vs {o2}"
     );
+}
+
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn test_minio_sof_peek_slice_contract_v1() {
+    if skip_if_disabled("test_minio_sof_peek_slice_contract_v1") {
+        return;
+    }
+    let harness = make_prefix_backend_with_layout("sof-peek-v1", KeyspaceLayout::V1).await;
+    let runner = harness
+        .backend
+        .sof_runner()
+        .expect("S3 backend provides a SOF runner");
+    sof_peek::run_suite(
+        &harness.backend,
+        runner.clone(),
+        "minio-peek-v1",
+        sof_peek::PeekSuiteOptions {
+            tombstones_counted_in_bounds: true,
+            supports_compartment_filter: true,
+            can_force_timeout: true,
+        },
+    )
+    .await;
+    sof_peek::run_cohort_suite(&harness.backend, runner.clone(), "minio-peek-v1", false).await;
+    sof_peek::run_g1_flatness_standin(&harness.backend, runner, "minio-peek-v1", 2_048).await;
+}
+
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn test_minio_sof_peek_slice_contract_v2() {
+    if skip_if_disabled("test_minio_sof_peek_slice_contract_v2") {
+        return;
+    }
+    let harness = make_prefix_backend_with_layout("sof-peek-v2", KeyspaceLayout::V2).await;
+    let runner = harness
+        .backend
+        .sof_runner()
+        .expect("S3 backend provides a SOF runner");
+    sof_peek::run_suite(
+        &harness.backend,
+        runner.clone(),
+        "minio-peek-v2",
+        sof_peek::PeekSuiteOptions {
+            tombstones_counted_in_bounds: true,
+            supports_compartment_filter: true,
+            can_force_timeout: true,
+        },
+    )
+    .await;
+    sof_peek::run_cohort_suite(&harness.backend, runner.clone(), "minio-peek-v2", false).await;
+    sof_peek::run_g1_flatness_standin(&harness.backend, runner, "minio-peek-v2", 2_048).await;
+}
+
+#[cfg(all(feature = "R4", feature = "R5"))]
+#[tokio::test]
+async fn test_minio_sof_peek_slice_fhir_version_contract() {
+    if skip_if_disabled("test_minio_sof_peek_slice_fhir_version_contract") {
+        return;
+    }
+    for (scope, layout) in [
+        ("sof-peek-ver-v1", KeyspaceLayout::V1),
+        ("sof-peek-ver-v2", KeyspaceLayout::V2),
+    ] {
+        let harness = make_prefix_backend_with_layout(scope, layout).await;
+        let runner = harness
+            .backend
+            .sof_runner()
+            .expect("S3 backend provides a SOF runner");
+        sof_peek::run_fhir_version_slice_suite(&harness.backend, runner, scope).await;
+    }
 }

@@ -78,6 +78,44 @@ async fn enforce_mode_rejects_invalid_writes_with_outcome() {
     response.assert_status_unprocessable_entity();
 }
 
+/// A reference names its target type, and `Observation.subject` does not
+/// allow an Appointment (#3612). Whether the target exists is not checked.
+#[tokio::test]
+async fn enforce_mode_rejects_a_reference_to_a_disallowed_type() {
+    let server = create_test_server("enforce").await;
+    let observation = |subject: &str| {
+        json!({
+            "resourceType": "Observation", "status": "final", "code": {"text": "demo"},
+            "subject": {"reference": subject}
+        })
+    };
+
+    let response = server
+        .post("/Observation")
+        .json(&observation("Appointment/x"))
+        .await;
+    response.assert_status_unprocessable_entity();
+    let outcome: Value = response.json();
+    assert!(
+        outcome["issue"].as_array().unwrap().iter().any(|i| {
+            i["severity"] == "error"
+                && i["code"] == "invalid"
+                && i["expression"][0] == "Observation.subject"
+                && i["diagnostics"]
+                    .as_str()
+                    .or(i["details"]["text"].as_str())
+                    .is_some_and(|text| text.contains("Appointment"))
+        }),
+        "expected the reference-target issue in the 422 body: {outcome:#}"
+    );
+
+    let response = server
+        .post("/Observation")
+        .json(&observation("Patient/does-not-exist"))
+        .await;
+    assert_eq!(response.status_code(), 201, "{}", response.text());
+}
+
 #[tokio::test]
 async fn enforce_mode_allows_valid_writes() {
     let server = create_test_server("enforce").await;
@@ -426,14 +464,14 @@ async fn off_and_log_store_the_body_without_empty_elements() {
 }
 
 /// #2554: `enforce` validates the body as sent, so an empty element the
-/// validator flags (`ele-1` on `name[0]`, or an empty string) is still a 422,
+/// validator flags (an empty object, or an empty string) is still a 422,
 /// and nothing is stored.
 #[tokio::test]
 async fn enforce_mode_validates_the_body_before_dropping_empty_elements() {
     let server = create_test_server("enforce").await;
     for body in [
-        json!({"resourceType": "Patient", "active": true, "name": [{}]}),
-        json!({"resourceType": "Patient", "active": true, "gender": ""}),
+        json!({"resourceType": "Patient", "id": "strict-2554", "active": true, "name": [{}]}),
+        json!({"resourceType": "Patient", "id": "strict-2554", "active": true, "gender": ""}),
     ] {
         let response = server.put("/Patient/strict-2554").json(&body).await;
         assert_eq!(response.status_code(), 422, "{body}: {}", response.text());
@@ -444,8 +482,32 @@ async fn enforce_mode_validates_the_body_before_dropping_empty_elements() {
         .assert_status_not_found();
 }
 
+/// #3973: `enforce` rejects an empty array and names it in the outcome.
+#[tokio::test]
+async fn enforce_mode_rejects_an_empty_array() {
+    let server = create_test_server("enforce").await;
+    let response = server
+        .post("/Patient")
+        .json(&json!({
+            "resourceType": "Patient",
+            "active": true,
+            "telecom": []
+        }))
+        .await;
+    assert_eq!(response.status_code(), 422, "{}", response.text());
+    let outcome: Value = response.json();
+    assert!(
+        outcome["issue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "structure" && i["expression"][0] == "Patient.telecom"),
+        "{outcome}"
+    );
+}
+
 /// #2554: what passes `enforce` is still cleaned before it is stored: the
-/// validator does not flag an empty array or a `null` member.
+/// validator does not flag a `null` member.
 #[tokio::test]
 async fn enforce_mode_stores_a_passing_body_without_empty_elements() {
     let server = create_test_server("enforce").await;
@@ -455,7 +517,6 @@ async fn enforce_mode_stores_a_passing_body_without_empty_elements() {
         .json(&json!({
             "resourceType": "Patient",
             "active": true,
-            "telecom": [],
             "gender": null
         }))
         .await;

@@ -27,6 +27,8 @@ fn registry() -> SchemaRegistry {
     reg.insert_named(
         "Patient",
         serde_json::from_value::<FhirSchema>(json!({
+            "kind": "resource",
+            "type": "Patient",
             "constraints": {
                 "pat-x": {
                     "expression": "name.exists()",
@@ -289,6 +291,51 @@ async fn constraints_suppressed_and_not_evaluable() {
         errors[0].message,
         "FHIRPath constraint pat-x could not be evaluated: parse error: boom"
     );
+}
+
+#[tokio::test]
+async fn evaluation_failure_takes_the_constraint_severity() {
+    let evaluator = ScriptedConstraints {
+        outcome: |_| {
+            ConstraintOutcome::EvaluationFailed(
+                "evaluation error: length requires a singleton input".to_string(),
+            )
+        },
+        seen: Mutex::new(Vec::new()),
+    };
+    let handlers = EffectHandlers {
+        constraints: Some(&evaluator),
+        ..Default::default()
+    };
+    let resource = json!({ "resourceType": "Patient" });
+    let errors = validator()
+        .validate(
+            &resource,
+            FhirVersion::R4,
+            &ValidationOptions::default(),
+            &handlers,
+        )
+        .await;
+
+    assert_eq!(
+        serde_json::to_value(&errors).unwrap(),
+        json!([
+            {
+                "type": "fhirpath-constraint",
+                "path": "Patient",
+                "message": "FHIRPath constraint pat-x could not be evaluated: evaluation error: length requires a singleton input",
+                "constraint": "pat-x"
+            },
+            {
+                "type": "fhirpath-constraint",
+                "path": "Patient",
+                "message": "FHIRPath constraint pat-w could not be evaluated: evaluation error: length requires a singleton input",
+                "constraint": "pat-w"
+            }
+        ])
+    );
+    assert_eq!(errors[0].severity, Severity::Error);
+    assert_eq!(errors[1].severity, Severity::Warning);
 }
 
 #[tokio::test]

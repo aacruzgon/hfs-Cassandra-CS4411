@@ -15,6 +15,8 @@ use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::backends::RequestedProperties;
+use crate::backends::response_cache::{lookup_cache_key, recall, remember};
 use crate::error::HtsError;
 use crate::traits::{
     CodeSystemOperations, ConceptDesignation, ConceptExpansionFlags, SupplementInfo,
@@ -26,8 +28,8 @@ use crate::types::{
 };
 
 use super::{
-    BoolMap, LookupResponseMap, PropCodesMap, ResolvedMetaMap, SqliteTerminologyBackend,
-    StringOptionMap, ValidateCodeResponseMap,
+    BoolMap, PropCodesMap, ResolvedMetaMap, SqliteTerminologyBackend, StringOptionMap,
+    ValidateCodeResponseMap,
 };
 
 // ─── Process-wide CodeSystem URL → language cache ──────────────────────────
@@ -76,8 +78,12 @@ pub(super) fn lookup_property_codes(
     }
     let codes = Arc::new(cs_property_local_codes(conn, system_url, canonical));
     if let Ok(mut w) = cache.write() {
-        w.entry(system_url.to_owned())
-            .or_insert_with(|| codes.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_owned(),
+            codes.clone(),
+            CS_URL_CACHE_MAX,
+        );
     }
     codes
 }
@@ -124,15 +130,14 @@ pub(crate) fn invalidate_cs_language_cache() {
     }
 }
 
-// ─── Per-instance $lookup response cache ────────────────────────────────────
-//
-// See [`SqliteTerminologyBackend::lookup_response_cache`] for shape/eviction
-// policy. Only the bound is global; the data lives on the backend instance.
-const LOOKUP_RESPONSE_CACHE_MAX: usize = 4096;
+/// Entry bound of [`SqliteTerminologyBackend::lookup_response_cache`].
+pub(super) const LOOKUP_RESPONSE_CACHE_MAX: usize = 4096;
 
-pub(super) fn lookup_response_cache_max() -> usize {
-    LOOKUP_RESPONSE_CACHE_MAX
-}
+/// Entry bound for the caches keyed by a CodeSystem or ValueSet URL the
+/// caller names (version, existence, language, content, property codes). A
+/// URL that names nothing is cached too, so without a bound these grow with
+/// every distinct URL asked for.
+pub(super) const CS_URL_CACHE_MAX: usize = 4096;
 
 // ─── Per-instance ValueSet/$validate-code response cache ────────────────────
 //
@@ -176,10 +181,6 @@ impl SqliteTerminologyBackend {
         &self.cs_resolved_meta_cache
     }
 
-    pub(super) fn lookup_response_cache(&self) -> &Arc<RwLock<LookupResponseMap>> {
-        &self.lookup_response_cache
-    }
-
     pub(super) fn validate_code_response_cache(&self) -> &Arc<RwLock<ValidateCodeResponseMap>> {
         &self.validate_code_response_cache
     }
@@ -190,6 +191,66 @@ impl SqliteTerminologyBackend {
 
     pub(super) fn cs_exists_cache(&self) -> &Arc<RwLock<BoolMap>> {
         &self.cs_exists_cache
+    }
+}
+
+impl SqliteTerminologyBackend {
+    /// The reserved code spaces of version `version` of the code system
+    /// `url` (see [`CodeSystemOperations::reserved_code_spaces`]), read on
+    /// `conn`: for callers that already hold a connection. Remembered until
+    /// the next write.
+    pub(crate) fn reserved_code_spaces_on(
+        &self,
+        conn: &rusqlite::Connection,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<std::sync::Arc<crate::traits::ReservedCodeSpaces>>, HtsError> {
+        if let Some(remembered) = self.reserved_code_spaces_cache.get(url, version) {
+            return Ok(remembered);
+        }
+        // The version is chosen as `$lookup` chooses it, so the code spaces
+        // are those of the code system the code was looked for in.
+        let found =
+            match resolve_code_system(conn, self.cs_resolved_meta_cache(), url, version, None) {
+                Ok((system_id, name, version)) => {
+                    // Only the three parts that are needed leave SQLite, not the
+                    // resource with its concepts.
+                    let parts: Option<(
+                        Option<String>,
+                        Option<rusqlite::types::Value>,
+                        Option<String>,
+                    )> = conn
+                        .query_row(
+                            "SELECT json_extract(resource_json, '$.language'), \
+                                json_extract(resource_json, '$.caseSensitive'), \
+                                json_extract(resource_json, '$.extension') \
+                         FROM code_systems WHERE id = ?1",
+                            rusqlite::params![system_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+                    parts.map(|(language, case_sensitive, extensions)| {
+                        let case_sensitive = match case_sensitive {
+                            Some(rusqlite::types::Value::Integer(flag)) => Some(flag != 0),
+                            _ => None,
+                        };
+                        let extensions: Option<serde_json::Value> =
+                            extensions.and_then(|text| serde_json::from_str(&text).ok());
+                        std::sync::Arc::new(crate::traits::ReservedCodeSpaces::from_parts(
+                            version,
+                            Some(name),
+                            language,
+                            case_sensitive,
+                            extensions.as_ref(),
+                        ))
+                    })
+                }
+                Err(HtsError::NotFound(_)) => None,
+                Err(other) => return Err(other),
+            };
+        self.reserved_code_spaces_cache.put(url, version, &found);
+        Ok(found)
     }
 }
 
@@ -219,38 +280,18 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         // four SQLite round-trips entirely. Bounded to LOOKUP_RESPONSE_CACHE_MAX
         // entries; cleared on bundle import. The key folds in every input that
         // affects output so distinct callers do not alias.
-        let cache_key: Option<String> = if req.use_supplements.is_empty() {
-            // useSupplements changes result; when present, skip the cache to
-            // avoid the extra normalisation work of folding it into the key.
-            let mut props = req.properties.clone();
-            props.sort();
-            Some(format!(
-                "{}|{}|{}|{}|{}|{}|{}",
-                req.selected_code_system_id.as_deref().unwrap_or(""),
-                req.system,
-                req.code,
-                req.version.as_deref().unwrap_or(""),
-                req.display_language.as_deref().unwrap_or(""),
-                req.date.as_deref().unwrap_or(""),
-                props.join(","),
-            ))
-        } else {
-            None
-        };
-        if let Some(ref k) = cache_key {
-            if let Ok(read) = self.lookup_response_cache().read() {
-                if let Some(arc) = read.get(k) {
-                    return Ok((**arc).clone());
-                }
-            }
+        let cache_key = lookup_cache_key(&req);
+        if let Some(ref k) = cache_key
+            && let Some(answer) = recall(&self.lookup_response_cache, k)
+        {
+            return Ok((*answer).clone());
         }
 
         let pool = self.pool().clone();
-        let cache_key_owned = cache_key.clone();
-        let lookup_cache = self.lookup_response_cache().clone();
+        let lookup_cache = self.lookup_response_cache.clone();
         let resolved_cache = self.cs_resolved_meta_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -277,51 +318,46 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     )?
                 };
 
-            let (concept_id, display, definition) = find_concept(&conn, &system_id, &req.code)?;
+            // The code as the code system stores it: `req.code` unless the code
+            // system is not case sensitive and writes it in another case.
+            let (concept_id, display, definition, stored_code) =
+                find_concept_any_case(&conn, &system_id, &req.code)?;
+            let code: &str = stored_code.as_deref().unwrap_or(&req.code);
 
-            let stored_props = fetch_properties(&conn, concept_id)?;
-            // Per FHIR spec, property="*" is the wildcard meaning "include
-            // every property the concept has". Treat any "*" entry as
-            // equivalent to omitting the filter.
-            let want_all = req.properties.is_empty() || req.properties.iter().any(|p| p == "*");
-
+            let requested = RequestedProperties::new(&req.properties);
+            let mut properties = fetch_properties(&conn, concept_id)?;
             // Synthesised properties (parent/child/inactive) are derived from
             // the hierarchy and status tables rather than concept_properties.
-            // Most callers (and the tx-ecosystem IG fixtures) expect these to
+            // Callers (and the tx-ecosystem IG fixtures) expect these to
             // appear alongside the stored properties when property=* or any
-            // explicit filter names them.
-            //
-            // Skip the work entirely when the caller passed a `property=` list
-            // that names none of the synthesised codes — common on the LK01-04
-            // hot path which doesn't request properties at all (so `want_all`
-            // is set), but cheap to short-circuit when explicit filters miss.
-            let needs_synth = want_all
-                || req
-                    .properties
-                    .iter()
-                    .any(|p| p == "parent" || p == "child" || p == "inactive");
-            let synth_props = if needs_synth {
-                fetch_synthesised_properties(&conn, &system_id, &req.code, &stored_props)?
-            } else {
-                Vec::new()
-            };
-
-            let properties = if want_all {
-                let mut out = stored_props;
-                out.extend(synth_props);
-                out
-            } else {
-                let mut out: Vec<PropertyValue> = stored_props
-                    .into_iter()
-                    .filter(|p| req.properties.contains(&p.code))
-                    .collect();
-                out.extend(
-                    synth_props
-                        .into_iter()
-                        .filter(|p| req.properties.contains(&p.code)),
-                );
-                out
-            };
+            // explicit filter names them, and only then are they read.
+            let mut synthesised =
+                fetch_synthesised_properties(&conn, &system_id, code, &properties, &requested)?;
+            // The description of a parent or child is that code's display, so it
+            // follows `displayLanguage` as the display itself does. Only the ones
+            // asked for are here, so the rest costs nothing.
+            if let Some(lang) = req.display_language.as_deref()
+                && synthesised.iter().any(crate::language::names_related_code)
+            {
+                let languages = crate::language::requested_languages(Some(lang));
+                let related = fetch_related_designations(&conn, &system_id, code)?;
+                for property in &mut synthesised {
+                    if let Some(rows) = related.get(&property.value) {
+                        crate::language::localise_related_descriptions(
+                            std::slice::from_mut(property),
+                            &languages,
+                            rows,
+                        );
+                    }
+                }
+            }
+            // Read before `property` narrows what is returned: a concept that
+            // is not selectable is always reported as such.
+            let not_selectable = properties
+                .iter()
+                .any(|p| p.code == "notSelectable" && p.value == "true");
+            properties.retain(|p| requested.wants(&p.code));
+            properties.extend(synthesised);
 
             let mut all_designations = fetch_designations(&conn, concept_id)?;
 
@@ -345,7 +381,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     all_designations.extend(fetch_designations_cross_version(
                         &conn,
                         &req.system,
-                        &req.code,
+                        code,
                         &system_id,
                         lang,
                     )?);
@@ -358,6 +394,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // BCP-47-aware (RFC 4647 Lookup): an exact tag wins, then a
             // stored dialect of the requested tag (`de` → `de-CH`), then
             // truncations of the requested tag (`de-DE` → `de`).
+            let default_display = display.clone();
             let display = if let Some(lang) = req.display_language.as_deref() {
                 crate::language::best_lang_match_index(
                     lang,
@@ -387,9 +424,11 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 name: cs_name,
                 version: cs_version,
                 display,
+                default_display,
                 definition,
                 properties,
                 designations,
+                not_selectable,
             };
             // Populate the response cache. Bounded to avoid unbounded growth
             // when a fuzzed client probes many distinct codes. We clone once
@@ -397,11 +436,8 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // cached `Arc<LookupResponse>` is then cloned on every subsequent
             // hit; callers receive an owned `LookupResponse` so the trait
             // contract stays untouched.
-            if let Some(k) = cache_key_owned {
-                let arc = std::sync::Arc::new(response.clone());
-                if let Ok(mut w) = lookup_cache.write() {
-                    super::bounded_cache_insert(&mut *w, k, arc, lookup_response_cache_max());
-                }
+            if let Some(k) = cache_key {
+                remember(&lookup_cache, k, Arc::new(response.clone()));
             }
             Ok(response)
         })
@@ -428,7 +464,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let resolved_cache = self.cs_resolved_meta_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -443,6 +479,72 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             ) {
                 Ok((id, _, version)) => (id, version),
                 Err(HtsError::NotFound(_)) => {
+                    // The code system is stored, but not in the version asked
+                    // for: `UNKNOWN_CODESYSTEM_VERSION` and the canonical that
+                    // could not be used, as on PostgreSQL. A code system that
+                    // is not stored at all falls through.
+                    let (version_loc, system_loc) = match req.input_form.as_deref() {
+                        Some("code") => ("version", "system"),
+                        Some("codeableConcept") => (
+                            "CodeableConcept.coding[0].version",
+                            "CodeableConcept.coding[0].system",
+                        ),
+                        _ => ("Coding.version", "Coding.system"),
+                    };
+                    let exact_version = req
+                        .version
+                        .as_deref()
+                        .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x");
+                    if let Some((issues, caused_by, echo_version)) =
+                        exact_version.and_then(|version| {
+                            super::value_set::detect_cs_version_mismatch(
+                                &conn,
+                                &system,
+                                version,
+                                None,
+                                None,
+                                version_loc,
+                                system_loc,
+                            )
+                        })
+                    {
+                        // The display the code has in the version the server
+                        // would use: only the version is wrong.
+                        let sql = format!(
+                            "SELECT c.display FROM concepts c \
+                             JOIN code_systems s ON s.id = c.system_id \
+                             WHERE s.url = ?1 AND c.code = ?2 \
+                             ORDER BY {} LIMIT 1",
+                            crate::backends::cs_precedence_order_by("s")
+                        );
+                        let display = conn
+                            .query_row(&sql, rusqlite::params![system, req.code], |row| {
+                                row.get::<_, Option<String>>(0)
+                            })
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .flatten();
+                        let mut texts: Vec<&str> = issues
+                            .iter()
+                            .filter(|i| i.severity == "error")
+                            .map(|i| i.text.as_str())
+                            .collect();
+                        texts.sort_unstable();
+                        let message = texts.join("; ");
+                        return Ok(ValidateCodeResponse {
+                            result: false,
+                            message: Some(message),
+                            display,
+                            system: Some(system.clone()),
+                            cs_version: echo_version,
+                            inactive: None,
+                            issues,
+                            caused_by_unknown_system: caused_by,
+                            concept_status: None,
+                            normalized_code: None,
+                        });
+                    }
                     let text = format!(
                         "A definition for CodeSystem {system} could not be found, so the code cannot be validated"
                     );
@@ -471,8 +573,12 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             };
 
             // Unknown code is also a "false" result, not an error.
-            let display = match find_concept(&conn, &system_id, &req.code) {
-                Ok((_, display, _)) => display,
+            let (display, normalized_code) = match find_concept_any_case(
+                &conn,
+                &system_id,
+                &req.code,
+            ) {
+                Ok((_, display, _, stored_code)) => (display, stored_code),
                 Err(HtsError::NotFound(_)) => {
                     // Match the IG `validation/cs-code-bad-code` text format
                     // exactly: "Unknown code 'X' in the CodeSystem 'url'
@@ -554,6 +660,11 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             req.code, system
                         ),
                     };
+                    // The message id says whether the text names a version.
+                    let unknown_code_id = match cs_version_str {
+                        Some(_) => "Unknown_Code_in_Version",
+                        None => "Unknown_Code_in",
+                    };
                     return Ok(ValidateCodeResponse {
                         result: false,
                         message: Some(text.clone()),
@@ -568,7 +679,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             text,
                             expression: Some("Coding.code".into()),
                             location: None,
-                            message_id: Some("Unknown_Code_in_Version".into()),
+                            message_id: Some(unknown_code_id.into()),
                         }],
                         caused_by_unknown_system: None,
                         concept_status: None,
@@ -609,6 +720,26 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 }
             });
 
+            // A code written in another case than the code system has it is
+            // valid in a code system that is not case sensitive; the answer
+            // says how the code system writes it.
+            if let Some(stored) = normalized_code.as_deref() {
+                issues.push(crate::types::ValidationIssue {
+                    severity: "information".into(),
+                    fhir_code: "business-rule".into(),
+                    tx_code: "code-rule".into(),
+                    text: crate::backends::code_case::case_difference_text(
+                        &req.code,
+                        stored,
+                        &system,
+                        resolved_cs_version.as_deref(),
+                    ),
+                    expression: Some("Coding.code".into()),
+                    location: Some("Coding.code".into()),
+                    message_id: Some("CODE_CASE_DIFFERENCE".into()),
+                });
+            }
+
             Ok(ValidateCodeResponse {
                 result: message.is_none() || lenient,
                 message,
@@ -619,7 +750,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 issues,
                 caused_by_unknown_system: None,
                 concept_status: None,
-                normalized_code: None,
+                normalized_code,
             })
         })
         .await
@@ -644,11 +775,15 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
     ) -> Result<SubsumesResponse, HtsError> {
         let pool = self.pool().clone();
         let resolved_cache = self.cs_resolved_meta_cache().clone();
+        let meaning_cache = self.cs_hierarchy_meaning_cache.clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+
+            // Whatever the two codes are, and before they are looked at.
+            ensure_subsumption_is_stated(&conn, &resolved_cache, &meaning_cache, &req)?;
 
             let (system_id, _, _) = resolve_code_system(
                 &conn,
@@ -658,26 +793,40 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 None,
             )?;
 
-            // Both codes must exist in this system.
-            find_concept(&conn, &system_id, &req.code_a)?;
-            find_concept(&conn, &system_id, &req.code_b)?;
+            // One read transaction for all the lookups: the closure read is the
+            // one the refusal check was about, also while an import commits,
+            // and the shared read lock is taken once instead of per statement,
+            // which pays for the check (#3994).
+            let conn = conn
+                .unchecked_transaction()
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+
+            // Both codes must exist in this system. From here on they are
+            // compared the way the code system writes them, so that a code
+            // system that is not case sensitive takes them in any case.
+            let (_, _, _, stored_a) = find_concept_any_case(&conn, &system_id, &req.code_a)?;
+            let (_, _, _, stored_b) = find_concept_any_case(&conn, &system_id, &req.code_b)?;
+            let code_a: &str = stored_a.as_deref().unwrap_or(&req.code_a);
+            let code_b: &str = stored_b.as_deref().unwrap_or(&req.code_b);
 
             // Same code → equivalent.
-            if req.code_a == req.code_b {
+            if code_a == code_b {
                 return Ok(SubsumesResponse {
                     outcome: SubsumptionOutcome::Equivalent,
                 });
             }
 
+            super::schema::ensure_closure_usable(&conn, &system_id)?;
+
             // Does A subsume B?  (A is an ancestor of B)
-            if check_ancestor(&conn, &system_id, &req.code_a, &req.code_b)? {
+            if check_ancestor(&conn, &system_id, code_a, code_b)? {
                 return Ok(SubsumesResponse {
                     outcome: SubsumptionOutcome::Subsumes,
                 });
             }
 
             // Is A subsumed by B?  (B is an ancestor of A)
-            if check_ancestor(&conn, &system_id, &req.code_b, &req.code_a)? {
+            if check_ancestor(&conn, &system_id, code_b, code_a)? {
                 return Ok(SubsumesResponse {
                     outcome: SubsumptionOutcome::SubsumedBy,
                 });
@@ -709,7 +858,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let url_owned = url.to_string();
 
-        let version = tokio::task::spawn_blocking(move || -> Result<Option<String>, HtsError> {
+        let version = super::request_blocking(move || -> Result<Option<String>, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -728,7 +877,12 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = self.cs_version_for_url_cache().write() {
-            w.insert(url.to_string(), version.clone());
+            super::bounded_cache_insert(
+                &mut *w,
+                url.to_string(),
+                version.clone(),
+                CS_URL_CACHE_MAX,
+            );
         }
         Ok(version)
     }
@@ -749,7 +903,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let url_owned = url.to_string();
 
-        let exists = tokio::task::spawn_blocking(move || -> Result<bool, HtsError> {
+        let exists = super::request_blocking(move || -> Result<bool, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -766,7 +920,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = self.cs_exists_cache().write() {
-            w.insert(url.to_string(), exists);
+            super::bounded_cache_insert(&mut *w, url.to_string(), exists, CS_URL_CACHE_MAX);
         }
         Ok(exists)
     }
@@ -788,7 +942,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
 
         let pool = self.pool().clone();
         let url_owned = url.to_string();
-        let lang = tokio::task::spawn_blocking(move || -> Result<Option<String>, HtsError> {
+        let lang = super::request_blocking(move || -> Result<Option<String>, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -817,7 +971,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = cs_language_cache().write() {
-            w.insert(url.to_string(), lang.clone());
+            super::bounded_cache_insert(&mut *w, url.to_string(), lang.clone(), CS_URL_CACHE_MAX);
         }
         Ok(lang)
     }
@@ -831,7 +985,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let url_owned = url.to_string();
         let version_owned = version.map(str::to_string);
-        tokio::task::spawn_blocking(move || -> Result<bool, HtsError> {
+        super::request_blocking(move || -> Result<bool, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -871,7 +1025,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let system_url = system_url.to_string();
         let codes = codes.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -944,7 +1098,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let codes = codes.to_vec();
         let properties = properties.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -956,6 +1110,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
+            // `*` asks for every property the concepts have: the statement
+            // then has no property condition (and binds no property names).
+            let every_property = properties.iter().any(|p| p == "*");
+            let property_condition = if every_property {
+                String::new()
+            } else {
+                format!("AND cp.property IN ({prop_ph})")
+            };
             let sql = format!(
                 "SELECT c.code, cp.property, cp.value, cp.value_type
                  FROM concept_properties cp
@@ -963,7 +1125,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                  JOIN code_systems s ON s.id = c.system_id
                  WHERE s.url = ?1
                    AND c.code IN ({code_ph})
-                   AND cp.property IN ({prop_ph})",
+                   {property_condition}",
             );
             let mut stmt = conn
                 .prepare(&sql)
@@ -974,8 +1136,10 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             for c in &codes {
                 params.push(c as &dyn rusqlite::ToSql);
             }
-            for p in &properties {
-                params.push(p as &dyn rusqlite::ToSql);
+            if !every_property {
+                for p in &properties {
+                    params.push(p as &dyn rusqlite::ToSql);
+                }
             }
             let mut out: std::collections::HashMap<String, Vec<PropertyValue>> =
                 std::collections::HashMap::new();
@@ -1053,6 +1217,74 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
     }
 
+    async fn concept_codes_present(
+        &self,
+        _ctx: &TenantContext,
+        system_url: &str,
+        version: Option<&str>,
+        codes: &[String],
+    ) -> Result<crate::types::CodesPresent, HtsError> {
+        let pool = self.pool().clone();
+        let resolved_cache = self.cs_resolved_meta_cache().clone();
+        let system_url = system_url.to_string();
+        let version = version.map(str::to_owned);
+        let asked: Vec<String> = codes.to_vec();
+        let codes = serde_json::to_string(codes).map_err(|e| HtsError::Internal(e.to_string()))?;
+
+        super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            let system_id = match resolve_code_system(
+                &conn,
+                &resolved_cache,
+                &system_url,
+                version.as_deref(),
+                None,
+            ) {
+                Ok((id, _, _)) => id,
+                Err(HtsError::NotFound(_)) => return Ok(crate::types::CodesPresent::default()),
+                Err(e) => return Err(e),
+            };
+            let content: Option<String> = conn
+                .prepare_cached("SELECT content FROM code_systems WHERE id = ?1")
+                .and_then(|mut stmt| stmt.query_row([&system_id], |row| row.get(0)))
+                .optional()
+                .map_err(|e| HtsError::StorageError(e.to_string()))?
+                .flatten();
+            // The codes travel as one bound JSON array, so the statement is
+            // the same text for any number of them.
+            let mut present = conn
+                .prepare_cached(
+                    "SELECT code FROM concepts
+                      WHERE system_id = ?1
+                        AND code IN (SELECT value FROM json_each(?2))",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(rusqlite::params![system_id, codes], |row| row.get(0))?
+                        .collect::<rusqlite::Result<std::collections::HashSet<String>>>()
+                })
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            // A code system that is not case sensitive has a code in
+            // whatever case it is written.
+            let missing: Vec<&str> = asked
+                .iter()
+                .map(String::as_str)
+                .filter(|code| !present.contains(*code))
+                .collect();
+            present.extend(super::code_case::written_in_another_case(
+                &conn, &system_id, &missing,
+            )?);
+            Ok(crate::types::CodesPresent {
+                system_known: true,
+                content,
+                present,
+            })
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
     async fn concept_expansion_flags(
         &self,
         _ctx: &TenantContext,
@@ -1068,88 +1300,11 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let codes = codes.to_vec();
         let backend = self.clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
-
-            let placeholders = (2..=codes.len() + 1)
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            // Per FHIR concept-properties IG, the standard `notSelectable`
-            // and `inactive` properties' local CodeSystem.property.code can
-            // be ANY local name (e.g. `not-selectable` with a hyphen in the
-            // tx-ecosystem `notSelectable/` fixtures). Resolve via uri →
-            // local-code mapping when available; always fall back to the
-            // canonical names so a CS that never declares property[] still
-            // reports correctly.
-            let abstract_codes = abstract_property_codes(&backend, &conn, &system_url);
-            let inactive_codes = inactive_property_codes(&backend, &conn, &system_url);
-            let abstract_in = abstract_codes
-                .iter()
-                .map(|c| format!("'{}'", c.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(",");
-            let inactive_in = inactive_codes
-                .iter()
-                .map(|c| format!("'{}'", c.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(",");
-            // The legacy `status` property convention treats `retired` /
-            // `inactive` as inactive. `deprecated` is intentionally excluded:
-            // per the FHIR concept-properties IG, deprecated codes are
-            // discouraged but still active (the tho `expand-vs-act-class`
-            // fixtures and `deprecated/` group rely on this distinction —
-            // deprecated codes survive `activeOnly=true` and do NOT carry
-            // `inactive: true` in the expansion).
-            let sql = format!(
-                "SELECT c.code, cp.property, cp.value
-                 FROM concept_properties cp
-                 JOIN concepts c ON c.id = cp.concept_id
-                 JOIN code_systems s ON s.id = c.system_id
-                 WHERE s.url = ?1
-                   AND c.code IN ({placeholders})
-                   AND (
-                       (cp.property IN ({abstract_in}) AND cp.value = 'true')
-                    OR (cp.property IN ({inactive_in}) AND cp.value = 'true')
-                    OR (cp.property = 'status'
-                        AND cp.value IN ('retired', 'inactive'))
-                   )"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(codes.len() + 1);
-            params.push(&system_url);
-            for c in &codes {
-                params.push(c as &dyn rusqlite::ToSql);
-            }
-
-            let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
-                std::collections::HashMap::new();
-            let rows = stmt
-                .query_map(params.as_slice(), |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-            for r in rows {
-                let (code, property, _value) =
-                    r.map_err(|e| HtsError::StorageError(e.to_string()))?;
-                let flags = out.entry(code).or_default();
-                if property == "status" || inactive_codes.iter().any(|c| c == &property) {
-                    flags.inactive = true;
-                } else if abstract_codes.iter().any(|c| c == &property) {
-                    flags.is_abstract = true;
-                }
-            }
-            Ok(out)
+            expansion_flags_for_codes(&backend, &conn, &system_url, &codes)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -1180,7 +1335,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         }
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let mut conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1338,6 +1493,45 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
     // the base CS being modified. We deliberately do NOT add a column to the
     // schema for the supplement target — the value lives in `resource_json`
     // and is read on demand. This keeps the schema migration-free.
+    async fn refused_resources(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
+        let pool = self.pool().clone();
+        // Not `request_blocking`: the load serves every waiting request and
+        // must not be interrupted when the one that started it goes away.
+        self.refused_index
+            .get_or_load(move || async move {
+                tokio::task::spawn_blocking(move || {
+                    let conn = pool
+                        .get()
+                        .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+                    super::use_refusal::load(&conn)
+                })
+                .await
+                .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+            })
+            .await
+    }
+
+    async fn value_set_references(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<HashMap<String, Vec<String>>, HtsError> {
+        self.refused_index.count_reference_statement();
+        let pool = self.pool().clone();
+        let urls = urls.to_vec();
+        super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            super::use_refusal::value_set_references(&conn, &urls)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,
@@ -1345,50 +1539,148 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
     ) -> Result<Option<SupplementInfo>, HtsError> {
         let pool = self.pool().clone();
         let supplement_url = supplement_url.to_string();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
             // Read content + resource_json + version in one query so we can
             // confirm the row really is a supplement before returning.
             let sql = format!(
-                "SELECT content, version, json_extract(resource_json, '$.supplements') \
+                "SELECT content, version, json_extract(resource_json, '$.supplements'), \
+                        json_extract(resource_json, '$.caseSensitive') \
                  FROM code_systems \
                  WHERE url = ?1 \
                  ORDER BY {} LIMIT 1",
                 crate::backends::cs_precedence_order_by("code_systems")
             );
-            let row: Option<(String, Option<String>, Option<String>)> = conn
+            let row: Option<(String, Option<String>, Option<String>, Option<bool>)> = conn
                 .query_row(&sql, rusqlite::params![supplement_url], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<bool>>(3).unwrap_or(None),
                     ))
                 })
                 .optional()
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
-            let Some((content, version, target)) = row else {
+            let Some((content, version, target, case_sensitive)) = row else {
                 return Ok(None);
             };
             if content != "supplement" {
                 return Ok(None);
             }
-            let target_url = match target {
-                Some(t) => t,
-                None => return Ok(None),
+            let Some(target) = target else {
+                return Ok(None);
             };
-            let supplement_canonical = match version {
-                Some(v) => format!("{supplement_url}|{v}"),
-                None => supplement_url.clone(),
-            };
-            Ok(Some(SupplementInfo {
-                target_url,
-                supplement_canonical,
-            }))
+            Ok(Some(supplement_info(
+                &conn,
+                &target,
+                &supplement_url,
+                version.as_deref(),
+                case_sensitive,
+            )))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    async fn reserved_code_spaces(
+        &self,
+        _ctx: &TenantContext,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<std::sync::Arc<crate::traits::ReservedCodeSpaces>>, HtsError> {
+        if let Some(remembered) = self.reserved_code_spaces_cache.get(url, version) {
+            return Ok(remembered);
+        }
+        let pool = self.pool().clone();
+        let backend = self.clone();
+        let (url_owned, version_owned) = (url.to_string(), version.map(str::to_string));
+        super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            backend.reserved_code_spaces_on(&conn, &url_owned, version_owned.as_deref())
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    async fn global_supplements(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<crate::traits::GlobalSupplements, HtsError> {
+        if let Ok(read) = self.global_supplements_cache.read() {
+            if let Some(cached) = read.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let pool = self.pool().clone();
+        let found = super::request_blocking(move || -> Result<Vec<SupplementInfo>, HtsError> {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // `content = 'supplement'` is tested first, so `resource_json` is
+            // only parsed for the supplements. Rows of one URL come in the
+            // server's order of preference, and only the first is kept. A
+            // supplement the server must not use (`crate::modifiers`) is not
+            // applied on the server's own initiative.
+            let sql = format!(
+                "SELECT url, version, json_extract(resource_json, '$.supplements'), \
+                        json_extract(resource_json, '$.caseSensitive') \
+                 FROM code_systems \
+                 WHERE content = 'supplement' \
+                   AND (use_refusal IS NULL OR use_refusal = '') \
+                   AND EXISTS ( \
+                       SELECT 1 FROM json_each(code_systems.resource_json, '$.extension') e \
+                       WHERE json_extract(e.value, '$.url') = ?1 \
+                         AND json_extract(e.value, '$.valueBoolean') = 1) \
+                 ORDER BY url, {}",
+                crate::backends::cs_precedence_order_by("code_systems")
+            );
+            let mut stmt = conn
+                .prepare_cached(&sql)
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![crate::traits::SUPPLEMENT_GLOBAL_EXTENSION_URL],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<bool>>(3).unwrap_or(None),
+                        ))
+                    },
+                )
+                .map_err(|e| HtsError::StorageError(e.to_string()))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            drop(stmt);
+            let mut out: Vec<SupplementInfo> = Vec::new();
+            for (url, version, target, case_sensitive) in rows {
+                let Some(target) = target else { continue };
+                if out.last().is_some_and(|prev| prev.supplement_url() == url) {
+                    continue;
+                }
+                out.push(supplement_info(
+                    &conn,
+                    &target,
+                    &url,
+                    version.as_deref(),
+                    case_sensitive,
+                ));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
+        let found = std::sync::Arc::new(found);
+        if let Ok(mut w) = self.global_supplements_cache.write() {
+            *w = Some(found.clone());
+        }
+        Ok(found)
     }
 
     async fn supplement_designations(
@@ -1404,10 +1696,18 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let supplement_urls = supplement_urls.to_vec();
         let codes = codes.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // A supplement of a code system that is not case sensitive may
+            // write a code in another case than the caller does: such
+            // spellings are queried too, and what they bring is returned
+            // under the code the caller asked about.
+            let spellings =
+                super::code_case::supplement_spellings(&conn, &supplement_urls, &codes)?;
+            let asked = codes;
+            let codes = spellings.with_stored(&asked);
 
             // Two IN-clauses: one for the supplement URL set, one for the
             // code set. We also pull s.url and s.version so the response can
@@ -1471,7 +1771,75 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     source: Some(source),
                 });
             }
-            Ok(out)
+            drop(stmt);
+
+            // A display the supplement gives a concept is a designation too:
+            // a display of the code in the language of the supplement
+            // (`CodeSystem.language`, which a supplement may leave out). It
+            // goes before the supplement's designations for the code.
+            let sql = format!(
+                "SELECT c.code, c.display, s.id, s.url, s.version
+                 FROM concepts c
+                 JOIN code_systems s ON s.id = c.system_id
+                 WHERE s.url IN ({url_ph})
+                   AND s.content = 'supplement'
+                   AND c.code IN ({code_ph})
+                   AND c.display IS NOT NULL AND c.display <> ''",
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map(params.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            // The language is read from `resource_json` once per supplement,
+            // and only for supplements that do give one of the codes a display.
+            let mut languages: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
+            for r in rows {
+                let (code, display, supp_id, supp_url, supp_ver) =
+                    r.map_err(|e| HtsError::StorageError(e.to_string()))?;
+                let language = match languages.get(&supp_id) {
+                    Some(l) => l.clone(),
+                    None => {
+                        let l: Option<String> = conn
+                            .query_row(
+                                "SELECT json_extract(resource_json, '$.language') \
+                                 FROM code_systems WHERE id = ?1",
+                                rusqlite::params![supp_id],
+                                |row| row.get::<_, Option<String>>(0),
+                            )
+                            .optional()
+                            .map_err(|e| HtsError::StorageError(e.to_string()))?
+                            .flatten();
+                        languages.insert(supp_id, l.clone());
+                        l
+                    }
+                };
+                let source = match supp_ver {
+                    Some(v) => format!("{supp_url}|{v}"),
+                    None => supp_url,
+                };
+                out.entry(code).or_default().insert(
+                    0,
+                    ConceptDesignation {
+                        language,
+                        use_system: None,
+                        use_code: None,
+                        value: display,
+                        source: Some(source),
+                    },
+                );
+            }
+            Ok(spellings.under_asked(out, &asked))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -1495,10 +1863,18 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let codes = codes.to_vec();
         let properties = properties.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // A supplement of a code system that is not case sensitive may
+            // write a code in another case than the caller does: such
+            // spellings are queried too, and what they bring is returned
+            // under the code the caller asked about.
+            let spellings =
+                super::code_case::supplement_spellings(&conn, &supplement_urls, &codes)?;
+            let asked = codes;
+            let codes = spellings.with_stored(&asked);
             let mut idx = 1usize;
             let url_ph = (idx..idx + supplement_urls.len())
                 .map(|i| format!("?{i}"))
@@ -1564,7 +1940,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 let (code, property) = r.map_err(|e| HtsError::StorageError(e.to_string()))?;
                 out.entry(code).or_default().push(property);
             }
-            Ok(out)
+            Ok(spellings.under_asked(out, &asked))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -1582,7 +1958,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let system_url = system_url.to_string();
         let codes = codes.to_vec();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1604,7 +1980,8 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 std::collections::HashMap::new();
             if let Some(json_str) = resource_json {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                    walk_concepts(&v, &codes, &mut out);
+                    let wanted = codes.iter().map(String::as_str).collect();
+                    walk_concepts(&v, &wanted, &mut out);
                 }
             }
             Ok(out)
@@ -1625,10 +2002,18 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let supplement_urls = supplement_urls.to_vec();
         let codes = codes.to_vec();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // A supplement of a code system that is not case sensitive may
+            // write a code in another case than the caller does: such
+            // spellings are queried too, and what they bring is returned
+            // under the code the caller asked about.
+            let spellings =
+                super::code_case::supplement_spellings(&conn, &supplement_urls, &codes)?;
+            let asked = codes;
+            let codes = spellings.with_stored(&asked);
             let placeholders = (1..=supplement_urls.len())
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
@@ -1649,6 +2034,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
             let mut out: std::collections::HashMap<String, Vec<serde_json::Value>> =
                 std::collections::HashMap::new();
+            let wanted = codes.iter().map(String::as_str).collect();
             for r in rows {
                 let json_str_opt = r.map_err(|e| HtsError::StorageError(e.to_string()))?;
                 let Some(json_str) = json_str_opt else {
@@ -1659,15 +2045,37 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 };
                 let mut local: std::collections::HashMap<String, serde_json::Value> =
                     std::collections::HashMap::new();
-                walk_concepts(&v, &codes, &mut local);
+                walk_concepts(&v, &wanted, &mut local);
                 for (code, entry) in local {
                     out.entry(code).or_default().push(entry);
                 }
             }
-            Ok(out)
+            Ok(spellings.under_asked(out, &asked))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+}
+
+/// The [`SupplementInfo`] of a stored supplement. `case_sensitive` is what
+/// the supplement states. Only when it states something is the code system it
+/// supplements read, to tell whether the two agree
+/// ([`SupplementInfo::with_case_sensitivity`]); a supplement whose code
+/// system is not stored has nothing to disagree with.
+fn supplement_info(
+    conn: &rusqlite::Connection,
+    supplements: &str,
+    supplement_url: &str,
+    supplement_version: Option<&str>,
+    case_sensitive: Option<bool>,
+) -> SupplementInfo {
+    let info = SupplementInfo::from_canonical(supplements, supplement_url, supplement_version);
+    if case_sensitive.is_none() {
+        return info;
+    }
+    match super::code_case::supplemented_case_sensitive(conn, supplements) {
+        Some(code_system_states) => info.with_case_sensitivity(case_sensitive, code_system_states),
+        None => info,
     }
 }
 
@@ -1677,7 +2085,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
 /// `resource_json` when that data isn't broken out into the SQL schema.
 fn walk_concepts(
     resource: &serde_json::Value,
-    codes: &[String],
+    codes: &std::collections::HashSet<&str>,
     out: &mut std::collections::HashMap<String, serde_json::Value>,
 ) {
     let Some(concepts) = resource.get("concept").and_then(|c| c.as_array()) else {
@@ -1685,7 +2093,7 @@ fn walk_concepts(
     };
     for c in concepts {
         if let Some(code) = c.get("code").and_then(|v| v.as_str()) {
-            if codes.iter().any(|x| x == code) && !out.contains_key(code) {
+            if codes.contains(code) && !out.contains_key(code) {
                 out.insert(code.to_string(), c.clone());
             }
         }
@@ -1694,6 +2102,88 @@ fn walk_concepts(
 }
 
 // ── Private DB helpers ─────────────────────────────────────────────────────────
+
+/// The `abstract` / `inactive` flags of `codes` in the code system `system_url`.
+/// Codes with neither flag are absent from the map.
+///
+/// The codes are passed as one JSON array and joined through `json_each`, so
+/// the statement has two parameters however many codes there are: a whole
+/// expansion can be looked up at once (an `IN (?, ?, …)` list stops at
+/// SQLite's bound-parameter limit).
+pub(super) fn expansion_flags_for_codes(
+    backend: &SqliteTerminologyBackend,
+    conn: &rusqlite::Connection,
+    system_url: &str,
+    codes: &[String],
+) -> Result<std::collections::HashMap<String, ConceptExpansionFlags>, HtsError> {
+    let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
+        std::collections::HashMap::new();
+    if codes.is_empty() {
+        return Ok(out);
+    }
+    // Per FHIR concept-properties IG, the standard `notSelectable`
+    // and `inactive` properties' local CodeSystem.property.code can
+    // be ANY local name (e.g. `not-selectable` with a hyphen in the
+    // tx-ecosystem `notSelectable/` fixtures). Resolve via uri →
+    // local-code mapping when available; always fall back to the
+    // canonical names so a CS that never declares property[] still
+    // reports correctly.
+    let abstract_codes = abstract_property_codes(backend, conn, system_url);
+    let inactive_codes = inactive_property_codes(backend, conn, system_url);
+    let quoted = |names: &[String]| {
+        names
+            .iter()
+            .map(|c| format!("'{}'", c.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let abstract_in = quoted(&abstract_codes);
+    let inactive_in = quoted(&inactive_codes);
+    // The legacy `status` property convention treats `retired` /
+    // `inactive` as inactive. `deprecated` is intentionally excluded:
+    // per the FHIR concept-properties IG, deprecated codes are
+    // discouraged but still active (the tho `expand-vs-act-class`
+    // fixtures and `deprecated/` group rely on this distinction —
+    // deprecated codes survive `activeOnly=true` and do NOT carry
+    // `inactive: true` in the expansion).
+    //
+    // CROSS JOIN fixes the join order: the code systems of the URL, then one
+    // index probe per requested code, then that concept's properties.
+    let sql = format!(
+        "SELECT c.code, cp.property
+         FROM code_systems s
+         CROSS JOIN json_each(?2) je
+         CROSS JOIN concepts c ON c.system_id = s.id AND c.code = je.value
+         CROSS JOIN concept_properties cp ON cp.concept_id = c.id
+         WHERE s.url = ?1
+           AND (
+               (cp.property IN ({abstract_in}) AND cp.value = 'true')
+            OR (cp.property IN ({inactive_in}) AND cp.value = 'true')
+            OR (cp.property = 'status'
+                AND cp.value IN ('retired', 'inactive'))
+           )"
+    );
+    let codes_json = serde_json::to_string(codes)
+        .map_err(|e| HtsError::Internal(format!("Failed to encode codes: {e}")))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params![system_url, codes_json], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    for r in rows {
+        let (code, property) = r.map_err(|e| HtsError::StorageError(e.to_string()))?;
+        let flags = out.entry(code).or_default();
+        if property == "status" || inactive_codes.iter().any(|c| c == &property) {
+            flags.inactive = true;
+        } else if abstract_codes.iter().any(|c| c == &property) {
+            flags.is_abstract = true;
+        }
+    }
+    Ok(out)
+}
 
 /// Return `true` if `ancestor_code` is a (possibly indirect) ancestor of
 /// `descendant_code` within the given code system.
@@ -1731,44 +2221,29 @@ pub(super) fn inactive_property_codes(
         .clone()
 }
 
-/// Resolve the local property code(s) on `system_url`'s CodeSystem that
-/// declare a `uri` ending in `#<canonical>` (or `<canonical>` exactly).
-/// Always includes `<canonical>` as a fallback so a CS that didn't declare
-/// `property[]` still reports correctly.
+/// The local property code(s) under which `system_url`'s CodeSystem holds the
+/// standard concept property `canonical`: every declaration whose `uri` ends
+/// in `#<canonical>`, and the standard code itself unless the CodeSystem
+/// declares that code with the uri of another property (see
+/// [`crate::backends::known_properties::local_property_codes`]).
 fn cs_property_local_codes(
     conn: &rusqlite::Connection,
     system_url: &str,
     canonical: &str,
 ) -> Vec<String> {
-    let mut codes: Vec<String> = vec![canonical.to_string()];
     let sql = format!(
-        "SELECT resource_json FROM code_systems WHERE url = ?1 ORDER BY {} LIMIT 1",
+        "SELECT json_extract(resource_json, '$.property') FROM code_systems \
+         WHERE url = ?1 ORDER BY {} LIMIT 1",
         crate::backends::cs_precedence_order_by("code_systems")
     );
-    let resource_json: Option<String> = conn
+    let declared: Option<serde_json::Value> = conn
         .query_row(&sql, rusqlite::params![system_url], |row| {
             row.get::<_, Option<String>>(0)
         })
         .ok()
-        .flatten();
-    let suffix = format!("#{canonical}");
-    if let Some(json) = resource_json {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
-            if let Some(props) = v.get("property").and_then(|p| p.as_array()) {
-                for p in props {
-                    let uri = p.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-                    if uri.ends_with(&suffix) || uri == canonical {
-                        if let Some(local_code) = p.get("code").and_then(|c| c.as_str()) {
-                            if !codes.iter().any(|c| c == local_code) {
-                                codes.push(local_code.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    codes
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok());
+    crate::backends::known_properties::local_property_codes(declared.as_ref(), canonical)
 }
 
 fn check_ancestor(
@@ -1829,8 +2304,10 @@ fn resolve_code_system(
         }
         // Compute then cache.
         let resolved = resolve_code_system_uncached(conn, url, version, date)?;
-        if let Ok(mut w) = cache.write() {
-            w.insert(key, resolved.clone());
+        if !super::request_scope::cancelled() {
+            if let Ok(mut w) = cache.write() {
+                w.insert(key, resolved.clone());
+            }
         }
         return Ok(resolved);
     }
@@ -1846,6 +2323,16 @@ fn resolve_code_system_uncached(
     let candidates = fetch_versions(conn, url, date)?;
     if candidates.is_empty() {
         return Err(HtsError::NotFound(format!("CodeSystem not found: {url}")));
+    }
+
+    // SNOMED CT edition URIs, edition-only URIs and bare release dates.
+    if let Some(ver) = version
+        && let Some(chosen) =
+            crate::snomed_edition::select(&candidates, |(_, _, v)| v.as_deref(), ver)
+    {
+        return chosen.cloned().ok_or_else(|| {
+            HtsError::NotFound(format!("CodeSystem not found: {url} (version {ver})"))
+        });
     }
 
     let chosen = match version {
@@ -1917,6 +2404,69 @@ fn fetch_versions(
         .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
+/// Refuses a `$subsumes` request on a code system whose hierarchy does not
+/// state subsumption
+/// ([`crate::backends::hierarchy::ensure_hierarchy_means_subsumption`]).
+///
+/// A request on a code system that was asked about before runs no statement
+/// here: the code system and its `hierarchyMeaning` are both remembered.
+fn ensure_subsumption_is_stated(
+    conn: &rusqlite::Connection,
+    resolved_cache: &Arc<RwLock<ResolvedMetaMap>>,
+    meaning_cache: &Arc<RwLock<super::StringOptionMap>>,
+    req: &SubsumesRequest,
+) -> Result<(), HtsError> {
+    let (system_id, _, _) = resolve_code_system(
+        conn,
+        resolved_cache,
+        &req.system,
+        req.version.as_deref(),
+        None,
+    )?;
+    crate::backends::hierarchy::ensure_hierarchy_means_subsumption(
+        &req.system,
+        hierarchy_meaning(conn, meaning_cache, &system_id)?.as_deref(),
+    )
+}
+
+/// `CodeSystem.hierarchyMeaning` of the stored code system `system_id`.
+///
+/// Remembered per code system until the next write: `$subsumes` asks on
+/// every request, and reading it means parsing the stored resource.
+fn hierarchy_meaning(
+    conn: &rusqlite::Connection,
+    cache: &Arc<RwLock<super::StringOptionMap>>,
+    system_id: &str,
+) -> Result<Option<String>, HtsError> {
+    if let Ok(read) = cache.read() {
+        if let Some(meaning) = read.get(system_id) {
+            return Ok(meaning.clone());
+        }
+    }
+    let meaning: Option<String> = conn
+        .prepare_cached(
+            "SELECT json_extract(resource_json, '$.hierarchyMeaning') FROM code_systems \
+             WHERE id = ?1 AND json_valid(resource_json)",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row([system_id], |row| row.get::<_, Option<String>>(0))
+                .optional()
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?
+        .flatten();
+    if !super::request_scope::cancelled() {
+        if let Ok(mut write) = cache.write() {
+            super::bounded_cache_insert(
+                &mut *write,
+                system_id.to_string(),
+                meaning.clone(),
+                CS_URL_CACHE_MAX,
+            );
+        }
+    }
+    Ok(meaning)
+}
+
 /// Look up a concept row by `(system_id, code)`.
 ///
 /// Returns `(concept_id, display, definition)`.
@@ -1943,6 +2493,34 @@ fn find_concept(
         }
         other => HtsError::StorageError(other.to_string()),
     })
+}
+
+/// [`find_concept`] for a code that may be written in another case than the
+/// code system stores it in.
+///
+/// The code is looked for as written first. Only when that finds nothing and
+/// the code system is not case sensitive is its stored spelling looked up
+/// ([`super::code_case::stored_spelling`]). The last field is that spelling,
+/// `None` when the code is stored as written.
+#[allow(clippy::type_complexity)]
+fn find_concept_any_case(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    code: &str,
+) -> Result<(i64, Option<String>, Option<String>, Option<String>), HtsError> {
+    match find_concept(conn, system_id, code) {
+        Ok((id, display, definition)) => Ok((id, display, definition, None)),
+        Err(HtsError::NotFound(not_found)) => {
+            match super::code_case::stored_spelling(conn, system_id, code)? {
+                Some(stored) => {
+                    let (id, display, definition) = find_concept(conn, system_id, &stored)?;
+                    Ok((id, display, definition, Some(stored)))
+                }
+                None => Err(HtsError::NotFound(not_found)),
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Fetch all properties for a concept.
@@ -1989,7 +2567,15 @@ fn fetch_synthesised_properties(
     system_id: &str,
     code: &str,
     stored: &[PropertyValue],
+    requested: &RequestedProperties<'_>,
 ) -> Result<Vec<PropertyValue>, HtsError> {
+    let parents = requested.wants("parent");
+    let children = requested.wants("child");
+    let inactive = requested.wants("inactive") && !stored.iter().any(|p| p.code == "inactive");
+    if !(parents || children || inactive) {
+        return Ok(Vec::new());
+    }
+
     // Folded into a single round-trip via UNION ALL so the caller pays for
     // ONE prepared statement instead of three (plus the spawn_blocking we
     // already amortise for the whole `lookup`). Each branch tags its rows
@@ -1998,17 +2584,24 @@ fn fetch_synthesised_properties(
     //
     // Branches:
     //   'parent'   — every (parent_code, display) edge above `code`
-    //   'child'    — every (child_code, display) edge below `code`
+    //   'child'    — the first (child_code, display) edges below `code`, by
+    //                code; see `RequestedProperties::bound_children`
     //   'inactive' — single row with value '1' when the status property is in
-    //                the FHIR inactive set, '0' otherwise. Always returned;
-    //                the Rust filter below skips it when the concept already
-    //                carries an explicit `inactive` property.
+    //                the FHIR inactive set, '0' otherwise. Not read when the
+    //                concept already carries an explicit `inactive` property.
+    // A branch nobody asked for is switched off by its flag parameter.
     let stored_parent_codes: std::collections::HashSet<&str> = stored
         .iter()
         .filter(|p| p.code == "parent")
         .map(|p| p.value.as_str())
         .collect();
-    let has_explicit_inactive = stored.iter().any(|p| p.code == "inactive");
+    // A code system that states its hierarchy in `child` properties has
+    // those stored too.
+    let stored_child_codes: std::collections::HashSet<&str> = stored
+        .iter()
+        .filter(|p| p.code == "child")
+        .map(|p| p.value.as_str())
+        .collect();
 
     // Encode kind as an integer sort key (1=parent, 2=child, 3=inactive) so a
     // single outer ORDER BY produces parent → child → inactive without needing
@@ -2021,13 +2614,17 @@ fn fetch_synthesised_properties(
         FROM concept_hierarchy h
         LEFT JOIN concepts c
                ON c.system_id = h.system_id AND c.code = h.parent_code
-        WHERE h.system_id = ?1 AND h.child_code = ?2
+        WHERE ?3 AND h.system_id = ?1 AND h.child_code = ?2
         UNION ALL
-        SELECT 2 AS kind_ord, 'child' AS kind, h.child_code AS code, c.display AS display, NULL AS bool_val
-        FROM concept_hierarchy h
-        LEFT JOIN concepts c
-               ON c.system_id = h.system_id AND c.code = h.child_code
-        WHERE h.system_id = ?1 AND h.parent_code = ?2
+        SELECT * FROM (
+            SELECT 2 AS kind_ord, 'child' AS kind, h.child_code AS code, c.display AS display, NULL AS bool_val
+            FROM concept_hierarchy h
+            LEFT JOIN concepts c
+                   ON c.system_id = h.system_id AND c.code = h.child_code
+            WHERE ?4 AND h.system_id = ?1 AND h.parent_code = ?2
+            ORDER BY h.child_code
+            LIMIT ?6
+        )
         UNION ALL
         SELECT 3 AS kind_ord, 'inactive' AS kind, NULL AS code, NULL AS display,
                CASE WHEN EXISTS (
@@ -2038,13 +2635,16 @@ fn fetch_synthesised_properties(
                      AND cp.property = 'status'
                      AND cp.value IN ('retired', 'deprecated', 'withdrawn', 'inactive')
                ) THEN 1 ELSE 0 END AS bool_val
+        WHERE ?5
         ORDER BY kind_ord, code";
 
+    let child_limit = crate::backends::MAX_LOOKUP_CHILDREN + 1;
+    let params = rusqlite::params![system_id, code, parents, children, inactive, child_limit];
     let mut stmt = conn
         .prepare_cached(COMBINED_SQL)
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
     let rows = stmt
-        .query_map(rusqlite::params![system_id, code], |row| {
+        .query_map(params, |row| {
             // Column 0 is `kind_ord` (sort key); skip it. Columns 1..4 are
             // (kind, code, display, bool_val).
             Ok((
@@ -2057,6 +2657,8 @@ fn fetch_synthesised_properties(
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
     let mut out: Vec<PropertyValue> = Vec::new();
+    let mut child_props: Vec<PropertyValue> = Vec::new();
+    let mut status = None;
     for r in rows {
         let (kind, value_code, display, bool_val) =
             r.map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -2076,7 +2678,10 @@ fn fetch_synthesised_properties(
             }
             "child" => {
                 if let Some(child_code) = value_code {
-                    out.push(PropertyValue {
+                    if stored_child_codes.contains(child_code.as_str()) {
+                        continue;
+                    }
+                    child_props.push(PropertyValue {
                         code: "child".into(),
                         value_type: "code".into(),
                         value: child_code,
@@ -2085,11 +2690,8 @@ fn fetch_synthesised_properties(
                 }
             }
             "inactive" => {
-                if has_explicit_inactive {
-                    continue;
-                }
                 let inactive = bool_val.unwrap_or(0) != 0;
-                out.push(PropertyValue {
+                status = Some(PropertyValue {
                     code: "inactive".into(),
                     value_type: "boolean".into(),
                     value: inactive.to_string(),
@@ -2100,7 +2702,55 @@ fn fetch_synthesised_properties(
         }
     }
 
+    requested.bound_children(&mut child_props)?;
+    out.extend(child_props);
+    out.extend(status);
     Ok(out)
+}
+
+/// `(code, language, value)` rows of the parents and children of a concept, by
+/// code.
+type RelatedDesignations = std::collections::HashMap<String, Vec<(String, Option<String>, String)>>;
+
+/// The language-tagged designations of the parents and children of `code`, as
+/// `(code, language, value)` in stored order. Of the children, only the ones a
+/// `$lookup` lists; see `RequestedProperties::bound_children`.
+fn fetch_related_designations(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    code: &str,
+) -> Result<RelatedDesignations, HtsError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT c.code, d.language, d.value
+             FROM concepts c
+             JOIN concept_designations d ON d.concept_id = c.id
+             WHERE c.system_id = ?1
+               AND d.language IS NOT NULL
+               AND c.code IN (
+                   SELECT parent_code FROM concept_hierarchy
+                   WHERE system_id = ?1 AND child_code = ?2
+                   UNION
+                   SELECT child_code FROM (
+                       SELECT child_code FROM concept_hierarchy
+                       WHERE system_id = ?1 AND parent_code = ?2
+                       ORDER BY child_code
+                       LIMIT ?3) AS listed)
+             ORDER BY d.id",
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![system_id, code, crate::backends::MAX_LOOKUP_CHILDREN],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let mut by_code = RelatedDesignations::new();
+    for row in rows {
+        let row = row.map_err(|e| HtsError::StorageError(e.to_string()))?;
+        by_code.entry(row.0.clone()).or_default().push(row);
+    }
+    Ok(by_code)
 }
 
 /// Fetch all designations for a concept.
@@ -2260,6 +2910,58 @@ mod tests {
     }
 
     // ── $lookup ────────────────────────────────────────────────────────────────
+
+    /// `$lookup` lists the first children of a concept with too many of them,
+    /// unless the request names `child`, and reads none for other properties.
+    #[tokio::test]
+    async fn lookup_reads_children_only_when_asked_and_only_so_many() {
+        use crate::backends::MAX_LOOKUP_CHILDREN;
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO code_systems (id, url, status, content, created_at, updated_at)
+                 VALUES ('wide', 'http://x/wide', 'active', 'complete', '', '');
+                 INSERT INTO concepts (system_id, code)
+                 VALUES ('wide', 'top'), ('wide', 'full'), ('wide', 'over');
+                 WITH RECURSIVE n(i) AS
+                     (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {MAX_LOOKUP_CHILDREN})
+                 INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 SELECT 'wide', 'over', 'c' || i FROM n
+                 UNION ALL SELECT 'wide', 'full', 'c' || i FROM n WHERE i > 0
+                 UNION ALL SELECT 'wide', 'top', 'over';"
+            ))
+            .unwrap();
+        let lookup = async |code: &str, properties: &[&str]| {
+            let req = LookupRequest {
+                system: "http://x/wide".into(),
+                code: code.into(),
+                properties: properties.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            };
+            backend.lookup(&TenantContext::system(), req).await
+        };
+        let children = |answer: &LookupResponse| {
+            let children = answer.properties.iter().filter(|p| p.code == "child");
+            children.count()
+        };
+
+        let named = lookup("full", &["child"]).await.unwrap();
+        assert_eq!(children(&named), MAX_LOOKUP_CHILDREN);
+        let named = lookup("over", &["child"]).await;
+        assert!(matches!(named, Err(HtsError::TooCostly(_))), "{named:?}");
+        let every = lookup("over", &[]).await.unwrap();
+        assert_eq!(children(&every), MAX_LOOKUP_CHILDREN);
+        let first_and_last = (&every.properties[0], every.properties.last().unwrap());
+        assert_eq!(first_and_last.0.code, "parent");
+        assert_eq!(first_and_last.1.code, "inactive");
+
+        let parents = lookup("over", &["parent"]).await.unwrap();
+        let codes: Vec<_> = parents.properties.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, ["parent"]);
+    }
 
     #[tokio::test]
     async fn lookup_returns_display_and_properties() {
@@ -3216,6 +3918,126 @@ mod tests {
         assert_eq!(children[0].value, "CHILD_A");
         assert_eq!(children[0].description.as_deref(), Some("Child A display"));
         assert_eq!(children[1].value, "CHILD_B");
+    }
+
+    #[tokio::test]
+    async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
+        let b = backend();
+        seed_synth(&b);
+        b.pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (200, 'es', NULL, NULL, 'Padre'),
+                        (200, 'de', NULL, NULL, 'Eltern'),
+                        (201, 'de', NULL, NULL, 'Mitte'),
+                        (202, 'de-CH', NULL, NULL, 'Kind A'),
+                        (203, 'es', NULL, NULL, 'Hijo B');",
+            )
+            .unwrap();
+
+        let tenant = ctx();
+        let lookup = |language: Option<&str>| {
+            b.lookup(
+                &tenant,
+                LookupRequest {
+                    system: "http://example.org/syn".into(),
+                    code: "MIDDLE".into(),
+                    display_language: language.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+        };
+        let descriptions = |resp: &LookupResponse| -> Vec<(String, Option<String>)> {
+            resp.properties
+                .iter()
+                .filter(|p| p.code == "parent" || p.code == "child")
+                .map(|p| (p.value.clone(), p.description.clone()))
+                .collect()
+        };
+
+        let german = lookup(Some("de")).await.unwrap();
+        assert_eq!(german.display.as_deref(), Some("Mitte"));
+        assert_eq!(german.default_display.as_deref(), Some("Middle display"));
+        assert_eq!(
+            descriptions(&german),
+            [
+                ("PARENT".to_string(), Some("Eltern".to_string())),
+                // A stored dialect of the language asked for.
+                ("CHILD_A".to_string(), Some("Kind A".to_string())),
+                // No German designation: the code system's display.
+                ("CHILD_B".to_string(), Some("Child B display".to_string())),
+            ]
+        );
+
+        let plain = lookup(None).await.unwrap();
+        assert_eq!(plain.display, plain.default_display);
+        assert_eq!(
+            descriptions(&plain),
+            [
+                ("PARENT".to_string(), Some("Parent display".to_string())),
+                ("CHILD_A".to_string(), Some("Child A display".to_string())),
+                ("CHILD_B".to_string(), Some("Child B display".to_string())),
+            ]
+        );
+    }
+
+    /// A related code with no display of its own is still described, when
+    /// it has a designation in the language asked for; and the designations
+    /// of related codes are not read when `property` leaves both out.
+    #[tokio::test]
+    async fn lookup_display_language_describes_related_codes_without_a_display() {
+        let b = backend();
+        b.pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, created_at, updated_at)
+                 VALUES ('cs-nd', 'http://example.org/no-display', '1.0', 'No display',
+                         'active', 'complete', '2024-01-01', '2024-01-01');
+                 INSERT INTO concepts (id, system_id, code, display, definition)
+                 VALUES (300, 'cs-nd', 'TOP', NULL, NULL),
+                        (301, 'cs-nd', 'KID', NULL, NULL);
+                 INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 VALUES ('cs-nd', 'TOP', 'KID');
+                 INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (301, 'de', NULL, NULL, 'Kind');",
+            )
+            .unwrap();
+
+        let tenant = ctx();
+        let lookup = |language: &str, properties: &[&str]| {
+            b.lookup(
+                &tenant,
+                LookupRequest {
+                    system: "http://example.org/no-display".into(),
+                    code: "TOP".into(),
+                    display_language: Some(language.into()),
+                    properties: properties.iter().map(|p| p.to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+        };
+        let child = |resp: &LookupResponse| {
+            resp.properties
+                .iter()
+                .find(|p| p.code == "child")
+                .map(|p| p.description.clone())
+        };
+
+        let german = lookup("de", &[]).await.unwrap();
+        assert_eq!(german.display, None);
+        assert_eq!(german.default_display, None);
+        assert_eq!(child(&german), Some(Some("Kind".to_string())));
+        // A list: the first language the child has a designation in.
+        let listed = lookup("fr, de;q=0.5", &["child"]).await.unwrap();
+        assert_eq!(child(&listed), Some(Some("Kind".to_string())));
+        assert_eq!(child(&lookup("fr", &[]).await.unwrap()), Some(None));
+        // `inactive` is synthesised with the related codes, which are then
+        // filtered out.
+        assert_eq!(child(&lookup("de", &["inactive"]).await.unwrap()), None);
     }
 
     #[tokio::test]

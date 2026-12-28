@@ -15,6 +15,9 @@
 //! contains no storage or HTTP concerns.
 
 pub mod bind;
+pub mod cte_materialize;
+pub mod decorrelate;
+pub mod eager_agg;
 pub mod engine;
 pub mod library;
 pub mod native;
@@ -23,22 +26,38 @@ pub mod params;
 pub mod projection;
 pub mod pushdown;
 pub mod scan;
+pub mod shape;
 pub mod terminology;
 
 pub use bind::{BINDABLE_PARAMETER_TYPES, BoundParam, SqlValue, bind_supplied_params};
-pub use engine::{ColumnFhirType, InMemorySqlEngine, QueryResult, TableSchema, read_query_result};
-pub use library::{
-    DependsOnView, LibraryParameter, SqlQueryLibrary, parse_sqlquery_library,
-    parse_sqlquery_library_for,
+pub use engine::{
+    CALLER_SQL_LIMITS, ColumnFhirType, InMemorySqlEngine, MAX_SQL_COMPOUND_SELECT_TERMS,
+    MAX_SQL_LIKE_PATTERN_BYTES, MAX_SQL_RESULT_BYTES, MAX_SQL_STATEMENT_BYTES, MAX_SQL_VALUE_BYTES,
+    QueryResult, SavedSqlLimits, TableSchema, read_query_result,
 };
-pub use native::{NativeDialect, NativeSql, RESERVED_RELATION_PREFIX, prepare_native_sql};
+pub use library::{
+    DependsOnView, LibraryParameter, SqlQueryLibrary, duplicate_label_message,
+    parse_sqlquery_library, parse_sqlquery_library_for,
+};
+pub use native::{
+    NativeDialect, NativeSql, NativeSqlOptions, RESERVED_RELATION_PREFIX,
+    is_single_unjoined_table_query, prepare_native_sql, prepare_native_sql_with_options,
+    sqlite_function_allowed, unreadable_label_refusal,
+};
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};
-pub use projection::{project_view_definition, referenced_identifiers};
-pub use pushdown::{Predicate, push_down_view_definition, pushable_predicates};
+pub use projection::{
+    ReferencedColumns, project_view_definition, referenced_columns_by_table, referenced_identifiers,
+};
+pub use pushdown::{
+    Predicate, push_down_selective_code_predicates, push_down_view_definition, pushable_predicates,
+    pushable_predicates_for_dialect, selective_code_filter_from_sql,
+    single_table_selective_code_filter,
+};
 pub use scan::{
     Placeholder, ScanError, ScanResult, SourcePosition, TableRef, scan_sql, undeclared_tables,
 };
+pub use shape::{QueryShape, classify_query_shape, classify_query_shape_with_weights};
 pub use terminology::{TerminologyFlattenError, TerminologyKind, TerminologyRelation};
 
 use std::fmt;
@@ -112,6 +131,15 @@ pub enum SqlQueryError {
         max: usize,
     },
 
+    /// The rows of one statement run in SQLite hold more bytes of values
+    /// than [`MAX_SQL_RESULT_BYTES`] (#3768). A client error: the query
+    /// selects too many rows of large values.
+    #[error(
+        "result exceeds the limit of {max_bytes} bytes of values for one SQL statement; \
+         select fewer rows or smaller values"
+    )]
+    ResultTooLarge { max_bytes: usize },
+
     #[error("query exceeded {secs}s timeout")]
     Timeout { secs: u64 },
 
@@ -175,6 +203,18 @@ pub enum SqlQueryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_too_large_message_names_the_limit() {
+        let err = SqlQueryError::ResultTooLarge {
+            max_bytes: MAX_SQL_RESULT_BYTES,
+        };
+        assert_eq!(
+            err.to_string(),
+            "result exceeds the limit of 268435456 bytes of values for one SQL statement; \
+             select fewer rows or smaller values"
+        );
+    }
 
     #[test]
     fn dependency_row_cap_message_for_a_view_definition() {

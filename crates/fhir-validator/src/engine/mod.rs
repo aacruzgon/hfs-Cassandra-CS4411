@@ -7,13 +7,16 @@
 //! `docs/guide/mental-model.md` in the FHIR Schema repo for the model, and
 //! `walk.rs` for the deterministic error-emission order.
 
+mod bounds;
 mod errors;
 mod path;
 mod primitives;
+mod references;
 pub(crate) mod slicing;
 mod walk;
 
-pub(crate) use walk::resolve_element_reference;
+pub(crate) use primitives::pin_core_pattern;
+pub(crate) use walk::{MAX_SCHEMA_CHAIN_DEPTH, resolve_element_reference};
 
 pub use errors::{ErrorKind, Severity, ValidationError};
 pub use path::dotted_to_fhirpath;
@@ -33,6 +36,7 @@ pub(crate) mod messages {
 
 use crate::effects::{Deferred, EffectHandlers};
 use crate::resolver::SchemaResolver;
+use crate::terminology::SliceTerminologySource;
 use helios_fhir::FhirVersion;
 use serde_json::Value;
 use std::sync::Arc;
@@ -67,6 +71,20 @@ pub struct ValidationOptions {
     /// hundreds of canonical resources — useful to a profile author,
     /// noise to everyone else.
     pub check_extension_context: bool,
+    /// When set, a binding discriminator whose payload is a ValueSet URL
+    /// consults this source at slice mark time. Takes precedence over
+    /// [`Self::slice_binding_version`].
+    pub slice_terminology: Option<SliceTerminologySource>,
+    /// When set and [`Self::slice_terminology`] is absent, binding
+    /// discriminators consult the embedded core pack for this version.
+    /// Unset (the default) leaves a ValueSet URL unmatched unless the
+    /// instance literally carries that URL.
+    pub slice_binding_version: Option<FhirVersion>,
+    /// Extra resources a `resolve-ref` discriminator may search, besides
+    /// `contained` resources and Bundle entries. The engine does not read
+    /// storage; a caller that has a store prefetches relative `Type/id`
+    /// targets here.
+    pub resolution_resources: Vec<Value>,
 }
 
 impl Default for ValidationOptions {
@@ -76,6 +94,9 @@ impl Default for ValidationOptions {
             use_meta_profiles: true,
             check_extension_context: false,
             unknown_profile: UnknownProfilePolicy::default(),
+            slice_terminology: None,
+            slice_binding_version: None,
+            resolution_resources: Vec::new(),
         }
     }
 }

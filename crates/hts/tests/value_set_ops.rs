@@ -795,6 +795,11 @@ async fn expand_exceeds_limit_returns_422_too_costly() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let issue_code = body["issue"][0]["code"].as_str().unwrap_or("");
     assert_eq!(issue_code, "too-costly");
+    // The IG `big/expand-no-limit-outcome` fixture compares this id.
+    assert_eq!(
+        body["issue"][0]["extension"][0]["valueString"], "VALUESET_TOO_COSTLY",
+        "{body}"
+    );
 }
 
 /// An app whose configured limit is `limit` and whose header ceiling is
@@ -938,6 +943,149 @@ async fn a_ceiling_below_the_limit_never_lowers_it() {
     // the header's 10 down to 2 if it were taken as is.
     let app = capped_app(5, 2, bundles::r4_bundle()).await;
     assert_eq!(expand_status(app, body, Some("10")).await, StatusCode::OK);
+}
+
+/// POST `body` to `/ValueSet/$expand`, returning the status and the response.
+#[cfg(feature = "sqlite")]
+async fn expand_json(
+    app: axum::Router,
+    body: serde_json::Value,
+    threshold_header: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/ValueSet/$expand")
+        .header("content-type", "application/fhir+json");
+    if let Some(threshold) = threshold_header {
+        request = request.header("x-too-costly-threshold", threshold);
+    }
+    let response = app
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[cfg(feature = "sqlite")]
+fn limbs_page(count: u64, offset: Option<u64>) -> serde_json::Value {
+    let mut parameter = vec![
+        serde_json::json!({"name": "url", "valueUri": bundles::LIMBS_VS_URL}),
+        serde_json::json!({"name": "count", "valueInteger": count}),
+    ];
+    if let Some(offset) = offset {
+        parameter.push(serde_json::json!({"name": "offset", "valueInteger": offset}));
+    }
+    serde_json::json!({"resourceType": "Parameters", "parameter": parameter})
+}
+
+#[cfg(feature = "sqlite")]
+fn expansion_codes(response: &serde_json::Value) -> Vec<String> {
+    response["expansion"]["contains"]
+        .as_array()
+        .map(|contains| {
+            contains
+                .iter()
+                .filter_map(|entry| entry["code"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A `count` larger than the limit does not switch the limit off: the page
+/// is cut to the limit, and `expansion.parameter` reports the size served.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_count_above_the_limit_is_lowered_to_the_limit() {
+    // The limbs value set has three codes.
+    let app = capped_app(2, 100, bundles::r4_bundle()).await;
+    let (status, response) = expand_json(app, limbs_page(u64::from(u32::MAX), None), None).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(expansion_codes(&response).len(), 2, "{response}");
+    let echoed = response["expansion"]["parameter"]
+        .as_array()
+        .and_then(|parameters| parameters.iter().find(|p| p["name"] == "count"))
+        .and_then(|p| p["valueInteger"].as_u64());
+    assert_eq!(echoed, Some(2), "{response}");
+
+    // A value past the 32-bit range is lowered as well, not wrapped.
+    let app = capped_app(2, 100, bundles::r4_bundle()).await;
+    let (status, response) =
+        expand_json(app, limbs_page(u64::from(u32::MAX) + 2, None), None).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(expansion_codes(&response).len(), 2, "{response}");
+}
+
+/// The query-string form of the same request.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_count_above_the_limit_in_a_get_is_lowered_to_the_limit() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = capped_app(1, 100, bundles::r4_bundle()).await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/ValueSet/$expand?url={}&count=4294967295",
+                    bundles::LIMBS_VS_URL
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(expansion_codes(&response).len(), 1, "{response}");
+}
+
+/// A `count` within the limit still pages through an expansion that is
+/// larger than the limit.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_count_within_the_limit_pages_an_expansion_over_the_limit() {
+    let mut seen = Vec::new();
+    for offset in 0..3 {
+        let app = capped_app(1, 100, bundles::r4_bundle()).await;
+        let (status, response) = expand_json(app, limbs_page(1, Some(offset)), None).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let codes = expansion_codes(&response);
+        assert_eq!(codes.len(), 1, "{response}");
+        seen.extend(codes);
+    }
+    seen.sort();
+    assert_eq!(seen, ["arm", "leg", "limb"]);
+}
+
+/// The header moves the limit a `count` is lowered to, and is itself held
+/// to the ceiling.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_count_is_lowered_to_the_limit_the_threshold_header_sets() {
+    let app = capped_app(1, 100, bundles::r4_bundle()).await;
+    let (status, response) = expand_json(app, limbs_page(50, None), Some("2")).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(expansion_codes(&response).len(), 2, "{response}");
+
+    let app = capped_app(1, 2, bundles::r4_bundle()).await;
+    let (status, response) = expand_json(app, limbs_page(50, None), Some("10")).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(expansion_codes(&response).len(), 2, "{response}");
 }
 
 // ── negative cache vs tx-resource ─────────────────────────────────────────────
@@ -1370,4 +1518,31 @@ async fn validate_code_against_a_code_system_value_set_link() {
             .and_then(|p| p["valueBoolean"].as_bool());
         assert_eq!(result, Some(expected), "{code}: {body}");
     }
+}
+
+/// `$validate-code` against an inline ValueSet that pins a version nobody
+/// loaded names the versions there are, without the marker the backends put in
+/// front of that text for `$expand`.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn validate_code_of_an_unknown_pinned_version_shows_no_internal_marker() {
+    let app = TestApp::new();
+    app.import_bundle_ok(bundles::ecl_bundle()).await;
+    let body = serde_json::json!({"resourceType": "Parameters", "parameter": [
+        {"name": "valueSet", "resource": {
+            "resourceType": "ValueSet",
+            "url": "http://hts.test/vs/pinned",
+            "status": "active",
+            "compose": {"include": [{"system": "http://hts.test/anatomy", "version": "9.9"}]}
+        }},
+        {"name": "system", "valueUri": "http://hts.test/anatomy"},
+        {"name": "code", "valueCode": "arm"}
+    ]});
+    let (status, answer) = app
+        .post_fhir("/ValueSet/$validate-code", body.to_string())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    let answer = answer.to_string();
+    assert!(answer.contains("Valid versions: 1.0"), "{answer}");
+    assert!(!answer.contains("__"), "{answer}");
 }

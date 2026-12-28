@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,10 @@ use tokio::sync::Semaphore;
 
 use helios_fhir::FhirVersion;
 
-use super::tls::{self, PostgresSslMode, PostgresTlsSettings};
+use super::tls::{
+    self, PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
+    PostgresTlsVersion,
+};
 use crate::core::{Backend, BackendCapability, BackendKind};
 use crate::error::{BackendError, StorageResult};
 use crate::search::{
@@ -66,6 +68,102 @@ fn overlay_fingerprint_ttl_from_env() -> Duration {
         .unwrap_or(DEFAULT_OVERLAY_FINGERPRINT_TTL)
 }
 
+/// Parses a boolean `HFS_PG_*` opt-in flag (`1`/`true`/`on`/`yes`), default
+/// `false`. Warns on non-empty unrecognized values so typos are visible in logs.
+fn pg_opt_in_flag_from_env(name: &str) -> bool {
+    let Ok(raw) = std::env::var(name) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "false" | "off" | "no" => false,
+        _ => {
+            tracing::warn!(
+                env_var = name,
+                value = trimmed,
+                "unrecognized boolean value for PostgreSQL opt-in flag; defaulting to false"
+            );
+            false
+        }
+    }
+}
+
+/// Whether byte-capped reindex page fetches size rows by stored (compressed)
+/// bytes (`pg_column_size(data)`) instead of decoded JSON text bytes
+/// (`octet_length(data::text)`). Default `false` (decoded bytes, matching
+/// SQLite/MongoDB and preserving `HFS_REINDEX_BATCH_BYTES` decoded-memory
+/// bounds). Opt in with `HFS_PG_REINDEX_STORED_BYTES_CAP=true`.
+fn reindex_stored_bytes_cap_from_env() -> bool {
+    pg_opt_in_flag_from_env("HFS_PG_REINDEX_STORED_BYTES_CAP")
+}
+
+/// The composite row limit of one resource, from `HFS_PG_MAX_COMPOSITE_ROWS`.
+///
+/// Unset is the default of 65,536. A value that is not a whole number, or is
+/// under the floor of 1,024, is a configuration error: see
+/// [`parse_max_composite_rows`](super::search::composite_rows::parse_max_composite_rows).
+fn max_composite_rows_from_env() -> StorageResult<usize> {
+    super::search::composite_rows::parse_max_composite_rows(
+        std::env::var("HFS_PG_MAX_COMPOSITE_ROWS").ok().as_deref(),
+    )
+    .map_err(config_error)
+}
+
+/// Whether PostgreSQL bulk index rebuild also defers `resource_fts` GIN indexes
+/// (`idx_fts_content`, `idx_fts_narrative`) alongside `search_index` value
+/// indexes. Default `false` (keeps the `resource_fts` GIN indexes live). Opt
+/// in with `HFS_PG_BULK_INDEX_REBUILD_FTS=true`.
+fn bulk_index_rebuild_fts_from_env() -> bool {
+    pg_opt_in_flag_from_env("HFS_PG_BULK_INDEX_REBUILD_FTS")
+}
+
+/// Whether schema initialization upgrades `idx_search_reference_pattern` online
+/// with `INCLUDE (resource_id)` so reference and cohort-compartment lookups can
+/// run as zero-heap-fetch `Index Only Scan`s (once `VACUUM` / autovacuum has
+/// marked `search_index` pages all-visible).
+///
+/// Default `false` (leaves the existing deduplicated non-covering index
+/// untouched on startup). Accepted truthy values: `1`, `true`, `on`, `yes`
+/// (case-insensitive). Startup waits for the online build to complete (~334 s
+/// measured on a ~20M-resource corpus) and fails soft with a warning if a
+/// bounded `lock_timeout` or other error prevents the upgrade. Unsetting the
+/// flag keeps the upgraded index in place. Adding `INCLUDE (resource_id)`
+/// disables B-tree deduplication and grows `idx_search_reference_pattern` by
+/// roughly 3x (5.5 GB to 16 GB measured). Enable on one instance or during
+/// maintenance — not while another instance runs a bulk index rebuild.
+fn covering_reference_index_from_env() -> bool {
+    std::env::var("HFS_PG_COVERING_REFERENCE_INDEX")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
+/// Whether schema initialization enables the transactional
+/// `resource_type_counts` and `resource_type_count_deltas` counter tables and
+/// the statement-level triggers on `resources` that feed them, for
+/// `count_all_types`, `count`, `count_by_types`, `count_by_tenant`, and
+/// unfiltered `_summary=count` queries that do not scan `resources`. Default
+/// `false` (zero trigger/write overhead and zero startup backfill on default
+/// path). Opt in with `HFS_PG_FAST_TYPE_COUNTS=true`.
+fn fast_type_counts_from_env() -> bool {
+    std::env::var("HFS_PG_FAST_TYPE_COUNTS")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 /// How fresh the overlay a write extracts with must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayFreshness {
@@ -103,19 +201,26 @@ fn fresh_overlay_registry(
         .flatten()
 }
 
-/// A cheap summary of a tenant's live `SearchParameter` rows (#1897).
+/// A cheap summary of a tenant's `SearchParameter` rows (#1897): the tenant's
+/// row of `search_parameter_epoch` (schema v58).
 ///
-/// Every mutation of a live row moves it: a create or update bumps the newest
-/// `last_updated`, a delete lowers the live count (or, for the newest row,
-/// the maximum). Only a delete paired with a create whose timestamp does not
-/// exceed the previous maximum — clock skew between HFS processes within one
-/// write — leaves both unchanged, and the TTL refresh bounds that case as it
-/// does every other backend's cache.
+/// Database triggers on `resources` bump `epoch` in the same transaction as
+/// every insert, update, delete or truncate that touches a `SearchParameter`
+/// row, whoever the writer is, so a reader sees the new epoch exactly when it
+/// sees the changed row. `row_version` is the row's `xmin`, so even a row
+/// deleted and re-created at a lower epoch reads as a change. A tenant with no
+/// row reads as `(0, None)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OverlayFingerprint {
-    live: i64,
-    newest: Option<DateTime<Utc>>,
+    epoch: i64,
+    row_version: Option<i64>,
 }
+
+/// Key `(tenant_id, submitter, submission_id, manifest_id, file_url)` for active
+/// `errors_only` streams verified to have zero prior error receipts.
+pub(super) type CleanErrorsOnlyFileKey = (String, String, String, String, String);
+pub(super) type CleanErrorsOnlyFiles =
+    Arc<std::sync::Mutex<std::collections::HashSet<CleanErrorsOnlyFileKey>>>;
 
 /// PostgreSQL backend for FHIR resource storage.
 ///
@@ -134,6 +239,27 @@ pub struct PostgresBackend {
     stored_by_tenant: StoredByTenant,
     /// How long a validated overlay is trusted without a fingerprint probe.
     overlay_fingerprint_ttl: Duration,
+    /// Opt-in (`HFS_PG_REINDEX_STORED_BYTES_CAP`, default `false`): size
+    /// byte-capped reindex pages by `pg_column_size(data)` (compressed stored
+    /// bytes) instead of `octet_length(data::text)` (decoded JSON text bytes).
+    pub(super) reindex_stored_bytes_cap: bool,
+    /// Most composite `search_index` rows one resource becomes on the
+    /// denormalized layout (`HFS_PG_MAX_COMPOSITE_ROWS`, default
+    /// [`DEFAULT_MAX_COMPOSITE_ROWS`](super::search::composite_rows::DEFAULT_MAX_COMPOSITE_ROWS)).
+    max_composite_rows: usize,
+    /// Opt-in (`HFS_PG_BULK_INDEX_REBUILD_FTS`, default `false`): also defer
+    /// `resource_fts` GIN indexes during PostgreSQL bulk index rebuild.
+    pub(super) bulk_index_rebuild_fts: bool,
+    /// Opt-in (`HFS_PG_COVERING_REFERENCE_INDEX`, default `false`): upgrade
+    /// `idx_search_reference_pattern` online with `INCLUDE (resource_id)` at
+    /// schema init so reference and cohort lookups avoid `search_index` heap
+    /// fetches.
+    covering_reference_index: bool,
+    /// Opt-in (`HFS_PG_FAST_TYPE_COUNTS`, default `false`): maintain exact
+    /// transactional per-type live counts in `resource_type_counts` plus
+    /// append-only `resource_type_count_deltas` via statement-level triggers on
+    /// `resources`.
+    fast_type_counts: bool,
     /// `search_index` layout, read from the marker once the schema is initialized.
     /// Unset until then, which reads as [`IndexLayout::Legacy`] — the form that
     /// is correct against either layout.
@@ -141,6 +267,52 @@ pub struct PostgresBackend {
     /// Set after schema initialization only when the live-row patient
     /// reference GIN index has been verified. Shared by backend clones.
     patient_export_index_ready: Arc<AtomicBool>,
+    /// Set after schema initialization only when `HFS_PG_FAST_TYPE_COUNTS=true`
+    /// and the `resource_type_counts` + `resource_type_count_deltas` tables and
+    /// triggers have been atomically backfilled and verified. Shared by backend
+    /// clones.
+    fast_type_counts_ready: Arc<AtomicBool>,
+    /// Spawns at most one background delta compactor per backend handle group
+    /// (only initialized when `HFS_PG_FAST_TYPE_COUNTS=true`); dropping the
+    /// last clone closes the watch channel so the compactor exits promptly.
+    fast_type_counts_compactor_shutdown: Arc<std::sync::OnceLock<tokio::sync::watch::Sender<()>>>,
+    /// Whether this instance may have the patient export index at all: set by
+    /// `init_schema()`, left false by `init_schema_without_patient_export_index()`
+    /// so an audit-only store never builds it on demand. Shared by clones.
+    patient_export_index_enabled: Arc<AtomicBool>,
+    /// Serializes this process's on-demand builds of the patient export
+    /// index and tracks failure/busy backoff, so concurrent Patient/Group
+    /// `$export` batches start one build and repeated failures do not hammer
+    /// PostgreSQL.
+    patient_export_on_demand_build: Arc<tokio::sync::Mutex<OnDemandIndexBuildState>>,
+    /// Bulk-ingest defer window state of the patient export index
+    /// (`begin/end_bulk_ingest`), shared by clones; see `bulk_index_rebuild.rs`.
+    pub(super) patient_export_defer: super::bulk_index_rebuild::BulkIndexRebuild,
+    /// Per-attempt PostgreSQL `lock_timeout` when dropping
+    /// `idx_resources_patient_refs_v1` at the start of a deferred bulk ingest.
+    pub(super) patient_export_drop_lock_timeout: Duration,
+    /// Base backoff between `DROP INDEX` lock-timeout retries (doubles per retry).
+    pub(super) patient_export_drop_retry_backoff: Duration,
+    /// Base exponential backoff after an on-demand patient export index build failure.
+    on_demand_failure_base_backoff: Duration,
+    /// Which per-entry receipts PostgreSQL bulk submit stores (`all` by
+    /// default; opt-in `errors_only` via `HFS_BULK_SUBMIT_RECEIPT_MODE`).
+    pub(super) bulk_submit_receipt_mode: crate::core::BulkSubmitReceiptMode,
+    /// Active `errors_only` file streams verified to have zero prior error
+    /// receipts when the stream began, avoiding per-batch `DELETE` queries on
+    /// first-attempt passes. Never touched in default `all` mode.
+    pub(super) clean_errors_only_files: CleanErrorsOnlyFiles,
+    /// Whether PostgreSQL bulk submission expiry uses non-atomic chunked
+    /// deletion (`HFS_BULK_SUBMIT_CHUNKED_PURGE`, default `false`).
+    pub(super) bulk_submit_chunked_purge: bool,
+    /// Skipping already-blank change rows also skips their locks and triggers.
+    pub(super) skip_null_purge_updates: bool,
+    /// Set once the lazy opt-in `bulk_submissions_untracked_changes` table is
+    /// known to exist in this database. Never set or created in default mode.
+    pub(super) untracked_changes_table_ready: Arc<AtomicBool>,
+    /// Serializes lazy creation of `bulk_submissions_untracked_changes` within
+    /// this process when `HFS_BULK_SUBMIT_RECORD_CHANGES=false`.
+    pub(super) untracked_changes_ddl_lock: Arc<tokio::sync::Mutex<()>>,
     /// Whether the `resource_fts` table exists, resolved once.
     ///
     /// The FTS write path used to ask `information_schema.tables` on every
@@ -155,6 +327,25 @@ pub struct PostgresBackend {
     /// Bulk index rebuild window state (`begin/end_bulk_index_rebuild`),
     /// shared by clones; see `bulk_index_rebuild.rs`.
     pub(super) bulk_index_rebuild: super::bulk_index_rebuild::BulkIndexRebuild,
+    /// Lock timeout used when dropping legacy 0.2.12 stored ViewDefinition
+    /// objects during schema initialization. Defaults to 10 s; overridden only
+    /// by integration tests.
+    legacy_stored_view_cleanup_lock_timeout: Duration,
+    /// Interval between background retries when startup cleanup of legacy
+    /// 0.2.12 stored ViewDefinition objects fails. Defaults to 30 s; overridden
+    /// only by integration tests.
+    legacy_stored_view_cleanup_retry_interval: Duration,
+    /// Ensures at most one background cleanup retry loop runs per backend
+    /// handle group.
+    legacy_stored_view_cleanup_retry_running: Arc<AtomicBool>,
+    /// Liveness token shared across clones of this backend; the background
+    /// retry task holds a `Weak` and exits at its next tick once all backend
+    /// handles are dropped.
+    legacy_stored_view_cleanup_alive: Arc<()>,
+    /// TLS connector matching the pool's configuration, shared with
+    /// [`crate::sof::postgres::PgInDbRunner`] so out-of-band `CancelRequest`
+    /// connections use the same TLS settings.
+    pub(super) tls_connector: tls::PostgresTlsConnector,
     #[cfg(test)]
     pub(super) reindex_test_hook: Option<Arc<super::storage::ReindexTestHook>>,
     #[cfg(test)]
@@ -213,6 +404,27 @@ pub struct PostgresConfig {
     /// `sslkey`: the private key (PEM) of [`Self::ssl_cert`].
     #[serde(default)]
     pub ssl_key: Option<PathBuf>,
+
+    /// SCRAM channel binding (`channel_binding`). See [`tls`] for the modes.
+    #[serde(default)]
+    pub channel_binding: PostgresChannelBinding,
+
+    /// `sslcrl`: a PEM file of certificate revocation lists, checked when
+    /// [`Self::ssl_mode`] verifies the server certificate.
+    #[serde(default)]
+    pub ssl_crl: Option<PathBuf>,
+
+    /// How the TLS handshake starts (`sslnegotiation`).
+    #[serde(default)]
+    pub ssl_negotiation: PostgresSslNegotiation,
+
+    /// `ssl_min_protocol_version`.
+    #[serde(default)]
+    pub ssl_min_protocol_version: Option<PostgresTlsVersion>,
+
+    /// `ssl_max_protocol_version`.
+    #[serde(default)]
+    pub ssl_max_protocol_version: Option<PostgresTlsVersion>,
 
     /// Maximum number of connections in the pool.
     #[serde(default = "default_max_connections")]
@@ -297,6 +509,15 @@ pub struct PostgresConfig {
     #[serde(default)]
     pub plan_cache_mode: PostgresPlanCacheMode,
 
+    /// When `idx_resources_patient_refs_v1`, the GIN index only Patient and
+    /// Group `$export` read, is built and maintained.
+    ///
+    /// Defaults to [`PostgresPatientExportIndexMode::Eager`] (built at startup
+    /// and maintained on every write). Settable as
+    /// `HFS_PG_PATIENT_EXPORT_INDEX` (`eager`, `deferred` or `on_demand`).
+    #[serde(default)]
+    pub patient_export_index: PostgresPatientExportIndexMode,
+
     /// How long to wait for a free pooled connection before returning
     /// `BackendError::Unavailable`.
     #[serde(default = "default_pool_wait_timeout_secs")]
@@ -313,6 +534,26 @@ pub struct PostgresConfig {
     /// When true, search indexing is offloaded to a secondary backend.
     #[serde(default)]
     pub search_offloaded: bool,
+
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// extended multi-table / `IN` / `OR` clinical code `search_index`
+    /// prefiltering with a 20,000-row candidate cap.
+    #[serde(default = "default_sof_multitable_prefilter")]
+    pub sof_multitable_prefilter: bool,
+
+    /// Whether full-mode PostgreSQL SELECT-subquery decorrelation is enabled
+    /// (wired from `ServerConfig::sof_pg_decorrelate` / `HFS_SOF_PG_DECORRELATE`,
+    /// default `false`).
+    #[serde(default = "default_sof_decorrelate")]
+    pub sof_decorrelate: bool,
+
+    /// Opt-in flag (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`, default `false`) that
+    /// fuses statically `0..1` scalar prefixes of PostgreSQL ViewDefinition
+    /// `forEach` / `forEachOrNull` paths into a single type-guarded
+    /// `LATERAL jsonb_array_elements(...)` step instead of chaining one unnest
+    /// per segment.
+    #[serde(default = "default_sof_scalar_foreach_fusion")]
+    pub sof_scalar_foreach_fusion: bool,
 }
 
 /// `HFS_PG_SSL_MODE`: the minimum `sslmode` for every PostgreSQL connection
@@ -325,6 +566,12 @@ const SSL_ROOT_CERT_ENV: &str = "HFS_PG_SSL_ROOT_CERT";
 const SSL_CERT_ENV: &str = "HFS_PG_SSL_CERT";
 /// `HFS_PG_SSL_KEY`: `sslkey` when the URL does not set one.
 const SSL_KEY_ENV: &str = "HFS_PG_SSL_KEY";
+/// `HFS_PG_SSL_CRL`: `sslcrl` when the URL does not set one.
+const SSL_CRL_ENV: &str = "HFS_PG_SSL_CRL";
+/// `HFS_PG_CHANNEL_BINDING`: the minimum `channel_binding` for every
+/// PostgreSQL connection HFS opens. It raises a weaker `channel_binding` on a
+/// connection URL and never lowers a stronger one.
+const CHANNEL_BINDING_ENV: &str = "HFS_PG_CHANNEL_BINDING";
 
 /// The source label of `HFS_DATABASE_URL` in configuration errors.
 const DATABASE_URL_ENV: &str = "HFS_DATABASE_URL";
@@ -369,6 +616,44 @@ fn resolve_ssl_mode(
         (Some((url_mode, _)), None) => url_mode,
         (None, Some(env_mode)) => env_mode,
         (None, None) => PostgresSslMode::default(),
+    })
+}
+
+/// The effective `channel_binding` from a URL's `channel_binding` (with the
+/// URL's source name) and the raw `HFS_PG_CHANNEL_BINDING` value.
+///
+/// Like `HFS_PG_SSL_MODE`, the variable is a minimum: the stronger of the two
+/// wins, and a weaker variable is ignored with a warning. An unknown variable
+/// value is an error. With neither set, the mode is `prefer`.
+fn resolve_channel_binding(
+    url: Option<(PostgresChannelBinding, &str)>,
+    env_value: Option<&str>,
+) -> StorageResult<PostgresChannelBinding> {
+    let env_mode = env_value
+        .map(|value| {
+            PostgresChannelBinding::parse(value).ok_or_else(|| {
+                config_error(tls::unknown_channel_binding_message(
+                    CHANNEL_BINDING_ENV,
+                    value,
+                ))
+            })
+        })
+        .transpose()?;
+    Ok(match (url, env_mode) {
+        (Some((url_mode, source)), Some(env_mode)) => {
+            if env_mode < url_mode {
+                tracing::warn!(
+                    "{CHANNEL_BINDING_ENV}={} is weaker than channel_binding={} on {source} and \
+                     is ignored for that connection: {CHANNEL_BINDING_ENV} sets a minimum",
+                    env_mode.as_str(),
+                    url_mode.as_str()
+                );
+            }
+            url_mode.max(env_mode)
+        }
+        (Some((url_mode, _)), None) => url_mode,
+        (None, Some(env_mode)) => env_mode,
+        (None, None) => PostgresChannelBinding::default(),
     })
 }
 
@@ -464,6 +749,103 @@ impl PostgresPlanCacheMode {
             "force_custom_plan" => Some(Self::ForceCustomPlan),
             "auto" => Some(Self::Auto),
             "force_generic_plan" => Some(Self::ForceGenericPlan),
+            _ => None,
+        }
+    }
+}
+
+/// When `idx_resources_patient_refs_v1` is built and maintained
+/// (`HFS_PG_PATIENT_EXPORT_INDEX`).
+///
+/// The index is a GIN index over `hfs_patient_references_v1(data)`, a
+/// recursive scan of the whole JSON document, so every live row written to
+/// `resources` pays for it. Only Patient and Group `$export` read it, and they
+/// return the same rows without it, through a slower JSON predicate. The mode
+/// trades write cost during a bulk load against the speed of those exports.
+///
+/// All HFS instances sharing one PostgreSQL database must use the same mode:
+/// an `eager` instance caches readiness at startup and does not re-check the
+/// catalog per export batch if another instance drops the index.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresPatientExportIndexMode {
+    /// Build the index at startup and maintain it on every write, bulk loads
+    /// included. The default (preserves existing behavior).
+    #[default]
+    Eager,
+    /// Build the index at startup. An explicit opt-in where a bulk submit that
+    /// defers indexing records and drops the index before writing (under
+    /// `lock_timeout = 2 s` per attempt, up to 3 attempts, so behind a long
+    /// reader it queues `resources` traffic for at most 2 s per attempt before
+    /// rolling back and keeping the index active), and rebuilds it with
+    /// `CREATE INDEX CONCURRENTLY` when the ingest ends. If the end-of-ingest
+    /// rebuild fails, the bookkeeping row stays recorded and is retried at the
+    /// next qualifying bulk ingest end or on server restart (not in the
+    /// background).
+    Deferred,
+    /// Explicit opt-in: do not build the index at startup. The first Patient or
+    /// Group `$export` builds it with `CREATE INDEX CONCURRENTLY`; until it is
+    /// ready, exports use the JSON predicate.
+    OnDemand,
+}
+
+/// Per-process backoff state for on-demand `idx_resources_patient_refs_v1` builds.
+#[derive(Default)]
+struct OnDemandIndexBuildState {
+    /// Builds that failed in a row; a build that succeeds resets it.
+    consecutive_failures: u32,
+    /// Until then, export batches skip the build and use the JSON predicate.
+    next_retry_at: Option<std::time::Instant>,
+}
+
+impl OnDemandIndexBuildState {
+    /// Counts a failed build and holds the next one off for the backoff that
+    /// count earns. Returns that backoff, for the log.
+    fn record_failure(&mut self, base: Duration) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let backoff = on_demand_build_backoff_with_base(base, self.consecutive_failures);
+        self.next_retry_at = Some(std::time::Instant::now() + backoff);
+        backoff
+    }
+}
+
+/// Base exponential backoff after an on-demand index build failure (5 s -> 10 s
+/// -> 20 s -> ... -> 300 s).
+const ON_DEMAND_BUILD_FAILURE_BASE_BACKOFF: Duration = Duration::from_secs(5);
+/// Ceiling on exponential backoff after repeated on-demand build failures.
+const ON_DEMAND_BUILD_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// Short cooldown when another process already holds the defer/build lock
+/// (active bulk ingest or concurrent build in progress), so rapid export
+/// batches do not hammer the catalog while recovering promptly once finished.
+const ON_DEMAND_BUILD_BUSY_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// How long to wait before the next on-demand build after
+/// `consecutive_failures` failed in a row: `base`, doubled per further
+/// failure, up to the ceiling.
+fn on_demand_build_backoff_with_base(base: Duration, consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(10);
+    let secs = base
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(ON_DEMAND_BUILD_FAILURE_MAX_BACKOFF.as_secs());
+    Duration::from_secs(secs)
+}
+
+/// How long to wait before the next on-demand build after
+/// `consecutive_failures` failed in a row with the default base backoff.
+#[cfg(test)]
+pub(super) fn on_demand_build_backoff(consecutive_failures: u32) -> Duration {
+    on_demand_build_backoff_with_base(ON_DEMAND_BUILD_FAILURE_BASE_BACKOFF, consecutive_failures)
+}
+
+impl PostgresPatientExportIndexMode {
+    /// Parses `HFS_PG_PATIENT_EXPORT_INDEX`. Like the other `HFS_PG_*`
+    /// settings, an unrecognised value is ignored and the default stays.
+    fn from_env_value(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "eager" => Some(Self::Eager),
+            "deferred" => Some(Self::Deferred),
+            "on_demand" | "on-demand" => Some(Self::OnDemand),
             _ => None,
         }
     }
@@ -569,6 +951,18 @@ fn default_pool_wait_timeout_secs() -> u64 {
     10
 }
 
+fn default_sof_multitable_prefilter() -> bool {
+    crate::sof::DEFAULT_SOF_MULTITABLE_PREFILTER
+}
+
+fn default_sof_decorrelate() -> bool {
+    crate::sof::DEFAULT_SOF_PG_DECORRELATE
+}
+
+fn default_sof_scalar_foreach_fusion() -> bool {
+    crate::sof::DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION
+}
+
 impl Debug for PostgresConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Destructured without `..` so a new field fails to compile until it
@@ -583,16 +977,25 @@ impl Debug for PostgresConfig {
             ssl_root_cert,
             ssl_cert,
             ssl_key,
+            channel_binding,
+            ssl_crl,
+            ssl_negotiation,
+            ssl_min_protocol_version,
+            ssl_max_protocol_version,
             max_connections,
             limit_pool_to_server,
             connect_timeout_secs,
             statement_timeout_ms,
             count_by_tenant_statement_timeout_ms,
             plan_cache_mode,
+            patient_export_index,
             pool_wait_timeout_secs,
             fhir_version,
             data_dir,
             search_offloaded,
+            sof_multitable_prefilter,
+            sof_decorrelate,
+            sof_scalar_foreach_fusion,
         } = self;
         f.debug_struct("PostgresConfig")
             .field("host", host)
@@ -604,6 +1007,11 @@ impl Debug for PostgresConfig {
             .field("ssl_root_cert", ssl_root_cert)
             .field("ssl_cert", ssl_cert)
             .field("ssl_key", ssl_key)
+            .field("channel_binding", channel_binding)
+            .field("ssl_crl", ssl_crl)
+            .field("ssl_negotiation", ssl_negotiation)
+            .field("ssl_min_protocol_version", ssl_min_protocol_version)
+            .field("ssl_max_protocol_version", ssl_max_protocol_version)
             .field("max_connections", max_connections)
             .field("limit_pool_to_server", limit_pool_to_server)
             .field("connect_timeout_secs", connect_timeout_secs)
@@ -613,10 +1021,14 @@ impl Debug for PostgresConfig {
                 count_by_tenant_statement_timeout_ms,
             )
             .field("plan_cache_mode", plan_cache_mode)
+            .field("patient_export_index", patient_export_index)
             .field("pool_wait_timeout_secs", pool_wait_timeout_secs)
             .field("fhir_version", fhir_version)
             .field("data_dir", data_dir)
             .field("search_offloaded", search_offloaded)
+            .field("sof_multitable_prefilter", sof_multitable_prefilter)
+            .field("sof_decorrelate", sof_decorrelate)
+            .field("sof_scalar_foreach_fusion", sof_scalar_foreach_fusion)
             .finish()
     }
 }
@@ -633,16 +1045,25 @@ impl Default for PostgresConfig {
             ssl_root_cert: None,
             ssl_cert: None,
             ssl_key: None,
+            channel_binding: PostgresChannelBinding::default(),
+            ssl_crl: None,
+            ssl_negotiation: PostgresSslNegotiation::default(),
+            ssl_min_protocol_version: None,
+            ssl_max_protocol_version: None,
             max_connections: default_max_connections(),
             limit_pool_to_server: false,
             connect_timeout_secs: default_connect_timeout_secs(),
             statement_timeout_ms: default_statement_timeout_ms(),
             count_by_tenant_statement_timeout_ms: default_count_by_tenant_statement_timeout_ms(),
             plan_cache_mode: PostgresPlanCacheMode::default(),
+            patient_export_index: PostgresPatientExportIndexMode::default(),
             pool_wait_timeout_secs: default_pool_wait_timeout_secs(),
             fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_offloaded: false,
+            sof_multitable_prefilter: default_sof_multitable_prefilter(),
+            sof_decorrelate: default_sof_decorrelate(),
+            sof_scalar_foreach_fusion: default_sof_scalar_foreach_fusion(),
         }
     }
 }
@@ -694,12 +1115,20 @@ impl PostgresConfig {
         {
             self.plan_cache_mode = v;
         }
+        if let Some(v) = std::env::var("HFS_PG_PATIENT_EXPORT_INDEX")
+            .ok()
+            .and_then(|v| PostgresPatientExportIndexMode::from_env_value(&v))
+        {
+            self.patient_export_index = v;
+        }
     }
 
     /// Sets the TLS fields from a URL's parameters (`url`, with the URL's
     /// source name) and the `HFS_PG_SSL_*` variables: `HFS_PG_SSL_MODE` is a
-    /// minimum (see [`resolve_ssl_mode`]); the certificate paths on the URL win
-    /// over the variables.
+    /// minimum (see [`resolve_ssl_mode`]), as is `HFS_PG_CHANNEL_BINDING` (see
+    /// [`resolve_channel_binding`]); the certificate and revocation list paths
+    /// on the URL win over the variables. `sslnegotiation` and the protocol
+    /// versions come from the URL alone.
     fn apply_tls(&mut self, url: Option<(&tls::UrlTlsParams, &str)>) -> StorageResult<()> {
         let env_mode = std::env::var(SSL_MODE_ENV).ok();
         self.ssl_mode = resolve_ssl_mode(
@@ -716,6 +1145,17 @@ impl PostgresConfig {
         self.ssl_key = params
             .and_then(|p| p.key.clone())
             .or_else(|| env_path(SSL_KEY_ENV).map(PathBuf::from));
+        self.ssl_crl = params
+            .and_then(|p| p.crl.clone())
+            .or_else(|| env_path(SSL_CRL_ENV).map(PathBuf::from));
+        self.ssl_negotiation = params.and_then(|p| p.negotiation).unwrap_or_default();
+        self.ssl_min_protocol_version = params.and_then(|p| p.min_protocol_version);
+        self.ssl_max_protocol_version = params.and_then(|p| p.max_protocol_version);
+        let env_channel_binding = std::env::var(CHANNEL_BINDING_ENV).ok();
+        self.channel_binding = resolve_channel_binding(
+            url.and_then(|(params, source)| params.channel_binding.map(|mode| (mode, source))),
+            env_channel_binding.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -726,6 +1166,11 @@ impl PostgresConfig {
             root_cert: self.ssl_root_cert.clone(),
             cert: self.ssl_cert.clone(),
             key: self.ssl_key.clone(),
+            channel_binding: self.channel_binding,
+            crl: self.ssl_crl.clone(),
+            negotiation: self.ssl_negotiation,
+            min_protocol_version: self.ssl_min_protocol_version,
+            max_protocol_version: self.ssl_max_protocol_version,
         }
     }
 
@@ -816,6 +1261,8 @@ impl PostgresBackend {
 
     /// Creates a new PostgreSQL backend with the given configuration.
     pub async fn new(mut config: PostgresConfig) -> StorageResult<Self> {
+        // Before connecting, so a refused value stops the start at once.
+        let max_composite_rows = max_composite_rows_from_env()?;
         check_count_by_tenant_statement_timeout_ms(config.count_by_tenant_statement_timeout_ms)
             .map_err(|message| {
                 crate::error::StorageError::Backend(BackendError::Internal {
@@ -824,7 +1271,7 @@ impl PostgresBackend {
                     source: None,
                 })
             })?;
-        let pool = Self::create_pool(&config)?;
+        let (pool, tls_connector) = Self::create_pool(&config)?;
 
         // Verify connectivity.
         //
@@ -841,7 +1288,9 @@ impl PostgresBackend {
                 // error kind ("db error", "error performing TLS handshake"), and
                 // the reason (pg_hba rejection, certificate not trusted, ...)
                 // is in `source()`.
-                message: error_chain(&e),
+                message: config
+                    .tls_settings()
+                    .explain_connection_error(error_chain(&e)),
             })
         })?;
 
@@ -908,13 +1357,45 @@ impl PostgresBackend {
             registries,
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
+            reindex_stored_bytes_cap: reindex_stored_bytes_cap_from_env(),
+            max_composite_rows,
+            bulk_index_rebuild_fts: bulk_index_rebuild_fts_from_env(),
+            covering_reference_index: covering_reference_index_from_env(),
+            fast_type_counts: fast_type_counts_from_env(),
             index_layout: Arc::new(std::sync::OnceLock::new()),
             patient_export_index_ready: Arc::new(AtomicBool::new(false)),
+            fast_type_counts_ready: Arc::new(AtomicBool::new(false)),
+            fast_type_counts_compactor_shutdown: Arc::new(std::sync::OnceLock::new()),
+            patient_export_index_enabled: Arc::new(AtomicBool::new(false)),
+            patient_export_on_demand_build: Arc::new(tokio::sync::Mutex::new(
+                OnDemandIndexBuildState::default(),
+            )),
+            patient_export_defer: Default::default(),
+            patient_export_drop_lock_timeout:
+                super::bulk_index_rebuild::DEFAULT_PATIENT_EXPORT_DROP_LOCK_TIMEOUT,
+            patient_export_drop_retry_backoff:
+                super::bulk_index_rebuild::DEFAULT_PATIENT_EXPORT_DROP_RETRY_BACKOFF,
+            on_demand_failure_base_backoff: ON_DEMAND_BUILD_FAILURE_BASE_BACKOFF,
+            bulk_submit_receipt_mode: crate::core::BulkSubmitReceiptMode::All,
+            clean_errors_only_files: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
+            bulk_submit_chunked_purge: false,
+            skip_null_purge_updates: false,
+            untracked_changes_table_ready: Arc::new(AtomicBool::new(false)),
+            untracked_changes_ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
             fts_table_exists: Arc::new(std::sync::OnceLock::new()),
             reindex_admission: Arc::new(Semaphore::new(1)),
             reindex_width: 1,
             cleanup_tracker: super::cleanup::CleanupTracker::new(),
             bulk_index_rebuild: Default::default(),
+            legacy_stored_view_cleanup_lock_timeout:
+                super::schema::LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT,
+            legacy_stored_view_cleanup_retry_interval:
+                super::schema::LEGACY_STORED_VIEW_RETRY_INTERVAL,
+            legacy_stored_view_cleanup_retry_running: Arc::new(AtomicBool::new(false)),
+            legacy_stored_view_cleanup_alive: Arc::new(()),
+            tls_connector,
             #[cfg(test)]
             reindex_test_hook: None,
             #[cfg(test)]
@@ -930,6 +1411,161 @@ impl PostgresBackend {
     #[doc(hidden)]
     pub fn with_overlay_fingerprint_ttl(mut self, ttl: Duration) -> Self {
         self.overlay_fingerprint_ttl = ttl;
+        self
+    }
+
+    /// Selects whether byte-capped reindex page fetches measure rows by
+    /// `pg_column_size(data)` (stored/compressed bytes) instead of the default
+    /// `octet_length(data::text)` (decoded JSON text bytes). See
+    /// `HFS_PG_REINDEX_STORED_BYTES_CAP`.
+    pub fn with_reindex_stored_bytes_cap(mut self, enabled: bool) -> Self {
+        self.reindex_stored_bytes_cap = enabled;
+        self
+    }
+
+    /// Sets the most composite `search_index` rows one resource becomes on the
+    /// denormalized layout, as `HFS_PG_MAX_COMPOSITE_ROWS` does. A group of
+    /// composite component values that would take a resource past the limit is
+    /// not indexed, so composite searches do not find that resource through
+    /// it. Refuses a value under 1,024.
+    ///
+    /// The limit applies to resources written or reindexed from now on; rows
+    /// already in the index are not revisited.
+    pub fn with_max_composite_rows(mut self, rows: usize) -> StorageResult<Self> {
+        self.max_composite_rows =
+            super::search::composite_rows::check_max_composite_rows(rows).map_err(config_error)?;
+        Ok(self)
+    }
+
+    /// The composite row limit of one resource.
+    pub(crate) fn max_composite_rows(&self) -> usize {
+        self.max_composite_rows
+    }
+
+    /// Opts into deferring `resource_fts` GIN indexes alongside `search_index`
+    /// value indexes during PostgreSQL bulk index rebuild. See
+    /// `HFS_PG_BULK_INDEX_REBUILD_FTS`.
+    pub fn with_bulk_index_rebuild_fts(mut self, enabled: bool) -> Self {
+        self.bulk_index_rebuild_fts = enabled;
+        self
+    }
+
+    /// Opts into upgrading `idx_search_reference_pattern` online with
+    /// `INCLUDE (resource_id)` during [`Self::init_schema`] (see
+    /// `HFS_PG_COVERING_REFERENCE_INDEX`). Default is `false` so startup never
+    /// triggers a background or blocking rebuild of an existing index unless
+    /// requested.
+    pub fn with_covering_reference_index(mut self, enabled: bool) -> Self {
+        self.covering_reference_index = enabled;
+        self
+    }
+
+    /// Opts into maintaining transactional live counts via append-only
+    /// `resource_type_count_deltas` + compacted `resource_type_counts` and
+    /// statement-level triggers on `resources` during [`Self::init_schema`]
+    /// (see `HFS_PG_FAST_TYPE_COUNTS`). Default is `false` so default writes
+    /// pay zero trigger overhead.
+    pub fn with_fast_type_counts(mut self, enabled: bool) -> Self {
+        self.fast_type_counts = enabled;
+        self
+    }
+
+    /// Manually runs a bounded compaction pass folding committed rows from
+    /// `resource_type_count_deltas` into `resource_type_counts`. No-op returning
+    /// `0` when fast type counts are not enabled. `#[doc(hidden)] pub` for
+    /// integration tests.
+    #[doc(hidden)]
+    pub async fn compact_fast_type_counts(&self) -> StorageResult<u64> {
+        if !self.has_fast_type_counts() {
+            return Ok(0);
+        }
+        let mut client = self.get_client().await?;
+        super::schema::compact_fast_type_counts_once(&mut client).await
+    }
+
+    /// Runs one tick of the background compactor, exactly as its loop does,
+    /// connection checkout included. `#[doc(hidden)] pub` for integration
+    /// tests.
+    #[doc(hidden)]
+    pub async fn run_fast_type_counts_compactor_tick(&self) -> StorageResult<u64> {
+        super::schema::run_fast_type_counts_compactor_tick(&self.pool)
+            .await
+            .unwrap_or(Ok(0))
+    }
+
+    /// Overrides the lock timeout and background retry interval of the legacy
+    /// 0.2.12 stored ViewDefinition cleanup. `#[doc(hidden)] pub` only for the
+    /// PostgreSQL integration tests (`tests/postgres_tests.rs`).
+    #[doc(hidden)]
+    pub fn with_legacy_stored_view_cleanup_timing(
+        mut self,
+        lock_timeout: Duration,
+        retry_interval: Duration,
+    ) -> Self {
+        self.legacy_stored_view_cleanup_lock_timeout = lock_timeout;
+        self.legacy_stored_view_cleanup_retry_interval = retry_interval;
+        self
+    }
+
+    /// Shortens the `DROP INDEX` lock timeout and retry backoff of a deferred
+    /// bulk ingest, so a test of the timeout does not wait the real seconds.
+    #[cfg(test)]
+    pub(super) fn with_patient_export_drop_timing(
+        mut self,
+        lock_timeout: Duration,
+        retry_backoff: Duration,
+    ) -> Self {
+        self.patient_export_drop_lock_timeout = lock_timeout;
+        self.patient_export_drop_retry_backoff = retry_backoff;
+        self
+    }
+
+    /// Overrides the base exponential backoff after an on-demand patient export
+    /// index build failure so tests do not race wall-clock timers.
+    #[cfg(test)]
+    pub(super) fn with_on_demand_failure_backoff(mut self, base: Duration) -> Self {
+        self.on_demand_failure_base_backoff = base;
+        self
+    }
+
+    /// The on-demand build's consecutive failures, and whether a retry time
+    /// is set (after a failure or while another process was busy).
+    #[cfg(test)]
+    pub(super) async fn on_demand_backoff_state(&self) -> (u32, bool) {
+        let state = self.patient_export_on_demand_build.lock().await;
+        (state.consecutive_failures, state.next_retry_at.is_some())
+    }
+
+    /// Selects the per-entry receipt persistence mode used by PostgreSQL bulk
+    /// submit (`HFS_BULK_SUBMIT_RECEIPT_MODE`). Defaults to
+    /// [`crate::core::BulkSubmitReceiptMode::All`].
+    pub fn with_bulk_submit_receipt_mode(
+        mut self,
+        mode: crate::core::BulkSubmitReceiptMode,
+    ) -> Self {
+        self.bulk_submit_receipt_mode = mode;
+        self
+    }
+
+    /// Builder hook retained for `HFS_BULK_SUBMIT_RECORD_CHANGES` wiring.
+    ///
+    /// Per-batch change recording is controlled by
+    /// [`crate::core::BulkProcessingOptions::record_changes`], and
+    /// `list_changes` / `rollback_change` always check persisted untracked
+    /// markers regardless of this setting.
+    pub fn with_bulk_submit_record_changes(self, _record_changes: bool) -> Self {
+        self
+    }
+
+    /// Opt into non-atomic chunked submission expiry (`HFS_BULK_SUBMIT_CHUNKED_PURGE`).
+    pub fn with_bulk_submit_chunked_purge(mut self, enabled: bool) -> Self {
+        self.bulk_submit_chunked_purge = enabled;
+        self
+    }
+
+    /// Opt into skipping already-blank change rows during resource erasure.
+    pub fn with_skip_null_purge_updates(mut self, enabled: bool) -> Self {
+        self.skip_null_purge_updates = enabled;
         self
     }
 
@@ -1042,7 +1678,7 @@ impl PostgresBackend {
         Ok(config)
     }
 
-    fn create_pool(config: &PostgresConfig) -> StorageResult<Pool> {
+    fn create_pool(config: &PostgresConfig) -> StorageResult<(Pool, tls::PostgresTlsConnector)> {
         let mut cfg = Config::new();
         cfg.host = Some(config.host.clone());
         cfg.port = Some(config.port);
@@ -1052,7 +1688,8 @@ impl PostgresBackend {
         // The driver knows disable / prefer / require; the certificate checks of
         // the verify modes live in the connector (#2746).
         cfg.ssl_mode = Some(config.ssl_mode.driver_mode());
-        let tls = config.tls_settings().connector().map_err(|message| {
+        let tls_settings = config.tls_settings();
+        let tls = tls_settings.connector().map_err(|message| {
             config_error(format!(
                 "TLS for {}:{} (sslmode={}): {message}",
                 config.host,
@@ -1085,8 +1722,9 @@ impl PostgresBackend {
         // Makes HFS connections identifiable in pg_stat_activity.
         cfg.application_name = Some("hfs".to_string());
 
-        let pool = cfg
-            .builder(tls)
+        let pool = config
+            .tls_settings()
+            .pool_builder(&cfg, tls.clone())
             .map_err(|e| {
                 crate::error::StorageError::Backend(BackendError::Internal {
                     backend_name: "postgres".to_string(),
@@ -1115,13 +1753,10 @@ impl PostgresBackend {
             .runtime(Runtime::Tokio1)
             .build()
             .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::ConnectionFailed {
-                    backend_name: "postgres".to_string(),
-                    message: e.to_string(),
-                })
+                crate::error::StorageError::Backend(crate::error::connection_failed("postgres", &e))
             })?;
 
-        Ok(pool)
+        Ok((pool, tls))
     }
 
     #[cfg(test)]
@@ -1281,39 +1916,134 @@ impl PostgresBackend {
     /// Builds the patient export candidate index even when search is
     /// offloaded: `$export` still reads compartments from PostgreSQL (#1663).
     pub async fn init_schema(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(true).await
+        self.init_schema_with_patient_export_index(super::schema::SchemaInitOptions {
+            build_patient_export_index: true,
+            patient_export_index_mode: self.config.patient_export_index,
+            build_covering_reference_index: !self.is_search_offloaded()
+                && self.covering_reference_index,
+            enable_fast_type_counts: self.fast_type_counts,
+            cleanup_legacy_stored_views: true,
+            legacy_cleanup_lock_timeout: self.legacy_stored_view_cleanup_lock_timeout,
+        })
+        .await
     }
 
     /// Initialize the schema for an audit-only backend without the large
-    /// patient export acceleration index.
+    /// patient export acceleration index, covering reference index, fast type
+    /// counts, or legacy stored-view cleanup.
     pub async fn init_schema_without_patient_export_index(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(false).await
+        self.init_schema_with_patient_export_index(super::schema::SchemaInitOptions {
+            build_patient_export_index: false,
+            patient_export_index_mode: self.config.patient_export_index,
+            build_covering_reference_index: false,
+            enable_fast_type_counts: false,
+            cleanup_legacy_stored_views: false,
+            legacy_cleanup_lock_timeout: self.legacy_stored_view_cleanup_lock_timeout,
+        })
+        .await
     }
 
-    async fn init_schema_with_patient_export_index(&self, build_index: bool) -> StorageResult<()> {
+    async fn init_schema_with_patient_export_index(
+        &self,
+        mut options: super::schema::SchemaInitOptions,
+    ) -> StorageResult<()> {
         self.patient_export_index_ready
             .store(false, Ordering::Release);
-        // A bulk index rebuild that died inside its window left value
-        // indexes dropped and recorded; rebuild them before the migrations
-        // look at `search_index` (a no-op unless such a record exists and no
-        // other process's run is inside its window).
-        if let Err(error) = self.heal_deferred_search_indexes().await {
-            tracing::warn!(
-                "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
-            );
-        }
-        let mut client = self.get_client().await?;
-        let index_ready =
-            super::schema::initialize_schema_with_patient_export_index(&mut client, build_index)
-                .await?;
+        self.fast_type_counts_ready.store(false, Ordering::Release);
+        self.patient_export_index_enabled
+            .store(options.build_patient_export_index, Ordering::Release);
+        // A bulk index rebuild or bulk ingest that died inside its window left
+        // indexes dropped and recorded; rebuild them before the migrations look
+        // at the schema (a no-op unless such a record exists and no other
+        // process's run is inside its window).
+        //
+        // When the opt-in covering reference index upgrade is enabled, hold
+        // the exclusive `search_index` bulk-rebuild lock across both
+        // deferred-index recovery and schema initialization so a concurrent
+        // bulk rebuild cannot drop `search_index` indexes during the upgrade,
+        // and any pending `search_index` deferred rows are healed atomically
+        // under that same lock while `patient_export_index` healing continues
+        // independently on its own lock.
+        let covering_rebuild_guard = if options.build_covering_reference_index {
+            match self
+                .prepare_covering_reference_index_upgrade(
+                    options.build_patient_export_index,
+                    options.patient_export_index_mode,
+                )
+                .await
+            {
+                Ok(Some(session)) => Some(session),
+                Ok(None) => {
+                    options.build_covering_reference_index = false;
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "could not prepare covering reference index upgrade or rebuild deferred \
+                         search_index indexes; skipping covering reference index for this startup: \
+                         {error}"
+                    );
+                    options.build_covering_reference_index = false;
+                    None
+                }
+            }
+        } else {
+            if let Err(error) = self
+                .heal_deferred_indexes(
+                    options.build_patient_export_index,
+                    options.patient_export_index_mode,
+                )
+                .await
+            {
+                tracing::warn!(
+                    "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
+                );
+            }
+            None
+        };
+        let client = self.get_client().await?;
+        let outcome =
+            super::schema::initialize_schema_with_patient_export_index(client, options).await?;
+        // Structurally closes the out-of-pool session and releases the
+        // exclusive bulk-rebuild advisory lock; on early `?`, panic, or
+        // cancellation the guard's Drop does the same.
+        drop(covering_rebuild_guard);
         self.patient_export_index_ready
-            .store(index_ready, Ordering::Release);
+            .store(outcome.patient_export_index_ready, Ordering::Release);
+        self.fast_type_counts_ready
+            .store(outcome.fast_type_counts_ready, Ordering::Release);
+        if outcome.fast_type_counts_ready {
+            let mut shutdown_rx = None;
+            self.fast_type_counts_compactor_shutdown.get_or_init(|| {
+                let (tx, rx) = tokio::sync::watch::channel(());
+                shutdown_rx = Some(rx);
+                tx
+            });
+            if let Some(rx) = shutdown_rx {
+                super::schema::spawn_fast_type_counts_compactor(self.pool.clone(), rx);
+            }
+        }
+        let layout_client = self.get_client().await?;
         let _ = self
             .index_layout
-            .set(super::schema::read_index_layout(&client).await);
+            .set(super::schema::read_index_layout(&layout_client).await);
         // Populate the per-tenant stored-param cache so the registries can build
         // each tenant's overlay lazily.
         self.reload_stored_cache().await?;
+        if outcome.legacy_stored_views_retry_needed
+            && self
+                .legacy_stored_view_cleanup_retry_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            super::schema::spawn_legacy_stored_view_cleanup_retry(
+                self.pool.clone(),
+                self.legacy_stored_view_cleanup_retry_interval,
+                self.legacy_stored_view_cleanup_lock_timeout,
+                Arc::clone(&self.legacy_stored_view_cleanup_retry_running),
+                Arc::downgrade(&self.legacy_stored_view_cleanup_alive),
+            );
+        }
         Ok(())
     }
 
@@ -1341,6 +2071,143 @@ impl PostgresBackend {
     /// Whether patient-scoped export may use the indexed candidate predicate.
     pub(crate) fn has_patient_export_index(&self) -> bool {
         self.patient_export_index_ready.load(Ordering::Acquire)
+    }
+
+    /// Whether unfiltered live counts may be served from
+    /// `resource_type_counts` plus `resource_type_count_deltas`
+    /// (`HFS_PG_FAST_TYPE_COUNTS=true`).
+    pub(crate) fn has_fast_type_counts(&self) -> bool {
+        self.fast_type_counts_ready.load(Ordering::Acquire)
+    }
+
+    /// Records whether the patient export index is usable right now. The flag
+    /// is this process's cache of the catalog, shared by backend clones.
+    pub(crate) fn set_patient_export_index_ready(&self, ready: bool) {
+        self.patient_export_index_ready
+            .store(ready, Ordering::Release);
+    }
+
+    /// Whether a Patient/Group `$export` batch may use the indexed candidate
+    /// predicate, building the index first when the mode asks for that.
+    ///
+    /// `false` always means "use the tenant-scoped JSON predicate", never an
+    /// error: the index only accelerates the export.
+    ///
+    /// - An instance initialized without the index (audit-only): `false`.
+    /// - [`PostgresPatientExportIndexMode::Eager`] (default): returns the
+    ///   startup-verified cached flag directly with zero database round trips.
+    ///   A startup build that failed therefore stays failed until the next
+    ///   restart, as it always has: no export batch re-checks the catalog.
+    /// - [`PostgresPatientExportIndexMode::Deferred`]: another process may drop
+    ///   the index during a bulk ingest window, so the live catalog state is
+    ///   checked before choosing the indexed candidate CTE (avoiding a full
+    ///   cross-tenant table scan on a stale `ready` flag).
+    /// - [`PostgresPatientExportIndexMode::OnDemand`]: checks the live catalog
+    ///   state first; if absent/unusable, serializes per-process builds with
+    ///   bounded exponential backoff on repeated failures and coordinates
+    ///   across processes via the patient export index advisory lock so an
+    ///   active bulk ingest or another process's concurrent build is never
+    ///   interrupted or dropped.
+    pub(crate) async fn ensure_patient_export_index_for_export(&self) -> bool {
+        if !self.patient_export_index_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.config.patient_export_index {
+            PostgresPatientExportIndexMode::Eager => self.has_patient_export_index(),
+            PostgresPatientExportIndexMode::Deferred => {
+                let Ok(client) = self.get_client().await else {
+                    self.set_patient_export_index_ready(false);
+                    return false;
+                };
+                match super::schema::patient_export_index_state(&client).await {
+                    Ok(Some(true)) => {
+                        self.set_patient_export_index_ready(true);
+                        true
+                    }
+                    _ => {
+                        self.set_patient_export_index_ready(false);
+                        false
+                    }
+                }
+            }
+            PostgresPatientExportIndexMode::OnDemand => {
+                self.ensure_patient_export_index_on_demand().await
+            }
+        }
+    }
+
+    /// The [`PostgresPatientExportIndexMode::OnDemand`] arm of
+    /// [`Self::ensure_patient_export_index_for_export`]: `true` when the index
+    /// is usable, building it first if it is missing or unusable.
+    async fn ensure_patient_export_index_on_demand(&self) -> bool {
+        // The cached flag may be stale: another process's bulk ingest drops
+        // the index. Trust it only as far as the catalog agrees.
+        if self.has_patient_export_index() {
+            let Ok(client) = self.get_client().await else {
+                self.set_patient_export_index_ready(false);
+                return false;
+            };
+            if matches!(
+                super::schema::patient_export_index_state(&client).await,
+                Ok(Some(true))
+            ) {
+                return true;
+            }
+            self.set_patient_export_index_ready(false);
+        }
+
+        let mut build = self.patient_export_on_demand_build.lock().await;
+        if build
+            .next_retry_at
+            .is_some_and(|retry_at| std::time::Instant::now() < retry_at)
+        {
+            return false;
+        }
+        let Ok(pooled) = self.get_client().await else {
+            return false;
+        };
+        // Take the connection out of the pool so session-level build
+        // settings and the cross-process advisory lock are guaranteed
+        // to vanish on drop even if a reset or unlock fails.
+        let build_conn = deadpool_postgres::Object::take(pooled);
+        // `ensure_patient_export_index_opt_in` reads the catalog before it builds, so
+        // a build that another batch or process finished while this one waited
+        // for the mutex is found, not repeated.
+        match super::schema::ensure_patient_export_index_opt_in(&build_conn).await {
+            Ok(super::schema::EnsurePatientExportIndexOutcome::Ready) => {
+                build.consecutive_failures = 0;
+                build.next_retry_at = None;
+                self.set_patient_export_index_ready(true);
+                true
+            }
+            Ok(super::schema::EnsurePatientExportIndexOutcome::Busy) => {
+                build.next_retry_at =
+                    Some(std::time::Instant::now() + ON_DEMAND_BUILD_BUSY_COOLDOWN);
+                self.set_patient_export_index_ready(false);
+                false
+            }
+            Ok(super::schema::EnsurePatientExportIndexOutcome::Failed) => {
+                let backoff = build.record_failure(self.on_demand_failure_base_backoff);
+                self.set_patient_export_index_ready(false);
+                tracing::warn!(
+                    consecutive_failures = build.consecutive_failures,
+                    retry_after_secs = backoff.as_secs(),
+                    "On-demand patient export index build failed; backing off and using JSON fallback"
+                );
+                false
+            }
+            Err(error) => {
+                let backoff = build.record_failure(self.on_demand_failure_base_backoff);
+                self.set_patient_export_index_ready(false);
+                tracing::warn!(
+                    %error,
+                    consecutive_failures = build.consecutive_failures,
+                    retry_after_secs = backoff.as_secs(),
+                    "On-demand patient export index build errored; backing off and using JSON fallback"
+                );
+                false
+            }
+        }
     }
 
     /// The `search_index` layout this database is in.
@@ -1392,8 +2259,9 @@ impl PostgresBackend {
     /// The cross-tenant live-resource count behind
     /// [`count_by_tenant`](crate::core::ResourceStorage::count_by_tenant).
     /// Its `is_deleted = FALSE` filter implies the predicate of the partial
-    /// index `idx_resources_live_tenant (tenant_id)` (schema v49, #1911), so
-    /// it can be answered by an index-only scan of that narrow index.
+    /// index `idx_resources_live_tenant (tenant_id, fhir_version,
+    /// resource_type)` (schema v49, #1911; widened in schema v60), so it can
+    /// be answered by an index-only scan of that narrow index.
     ///
     /// `#[doc(hidden)] pub` only so tests can `EXPLAIN` the exact statement
     /// and find it in `pg_stat_activity`.
@@ -1478,20 +2346,20 @@ impl PostgresBackend {
         Ok(count)
     }
 
-    /// The statement a write runs to validate its cached overlay (#1897):
-    /// the tenant's live `SearchParameter` count and newest `last_updated`.
-    /// Both come from `idx_resources_search (tenant_id, resource_type,
-    /// last_updated DESC, id) WHERE is_deleted = FALSE`, so this is an
-    /// index-only scan of the tenant's ~1,400 seeded entries, not a read and
-    /// decode of their ~1.5 MB of JSONB.
+    /// The statement a write runs to validate its cached overlay (#1897): the
+    /// tenant's SearchParameter epoch, one primary-key lookup of
+    /// `search_parameter_epoch` (see [`OverlayFingerprint`]).
     ///
-    /// `#[doc(hidden)] pub` only so the integration tests can `EXPLAIN` the
-    /// exact statement and pin that plan.
+    /// It replaced `COUNT(*), MAX(last_updated)` over the tenant's live
+    /// `SearchParameter` rows, which on a database autovacuum had not yet
+    /// visited read every one of the ~1,400 seeded rows from the heap: 2.1 ms
+    /// a call, two thirds of all statement time in the CRUD benchmark.
+    ///
+    /// `#[doc(hidden)] pub` only so the integration tests can run and
+    /// `EXPLAIN` the exact statement.
     #[doc(hidden)]
-    pub const OVERLAY_FINGERPRINT_SQL: &'static str = "SELECT COUNT(*)::bigint, MAX(last_updated) \
-         FROM resources \
-         WHERE tenant_id = $1 AND resource_type = 'SearchParameter' \
-           AND is_deleted = FALSE";
+    pub const OVERLAY_FINGERPRINT_SQL: &'static str =
+        "SELECT epoch, xmin::text::bigint FROM search_parameter_epoch WHERE tenant_id = $1";
 
     async fn overlay_fingerprint<C>(
         &self,
@@ -1501,20 +2369,33 @@ impl PostgresBackend {
     where
         C: GenericClient + Sync + ?Sized,
     {
-        let row = client
-            .query_one(Self::OVERLAY_FINGERPRINT_SQL, &[&tenant_id])
+        let failed = |e: tokio_postgres::Error| {
+            crate::error::StorageError::Backend(BackendError::Internal {
+                backend_name: "postgres".to_string(),
+                message: format!("Failed to fingerprint tenant SearchParameters: {e}"),
+                source: None,
+            })
+        };
+        // Fixed text and a primary-key lookup: the prepared-statement cache's
+        // own rules (see `cached.rs`), and one round trip instead of two.
+        let statement = client
+            .prepare_cached(Self::OVERLAY_FINGERPRINT_SQL)
             .await
-            .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::Internal {
-                    backend_name: "postgres".to_string(),
-                    message: format!("Failed to fingerprint tenant SearchParameters: {e}"),
-                    source: None,
-                })
-            })?;
-        Ok(OverlayFingerprint {
-            live: row.get(0),
-            newest: row.get(1),
-        })
+            .map_err(failed)?;
+        let row = client
+            .query_opt(&statement, &[&tenant_id])
+            .await
+            .map_err(failed)?;
+        Ok(row.map_or(
+            OverlayFingerprint {
+                epoch: 0,
+                row_version: None,
+            },
+            |row| OverlayFingerprint {
+                epoch: row.get(0),
+                row_version: row.get(1),
+            },
+        ))
     }
 
     /// Reads the tenant's stored overlay on the caller's connection: every
@@ -1601,14 +2482,16 @@ impl PostgresBackend {
     /// bulk-submit writers), and a purge removes the row, so two reads that
     /// return the same fingerprint saw the same set of definitions — which is
     /// what lets [`Self::authoritative_extractor`] reuse a registry it built
-    /// earlier instead of decoding every stored definition again. Stricter
-    /// than [`Self::OVERLAY_FINGERPRINT_SQL`] (which only a write's TTL path
-    /// relies on): a delete paired with a create that does not move the
-    /// newest `last_updated` still changes the digest. The epoch form of the
-    /// timestamp keeps the text independent of the session's
-    /// `DateStyle`/`TimeZone`. One index-range read of the tenant's
-    /// SearchParameter rows (a few hundred microseconds for the ~1,400 `hfs`
-    /// seeds) in place of transferring and decoding ~1.5 MB of JSONB.
+    /// earlier instead of decoding every stored definition again. Unlike
+    /// [`Self::OVERLAY_FINGERPRINT_SQL`] it is derived from the rows
+    /// themselves, so it does not depend on the epoch triggers having fired;
+    /// in turn it misses a raw `UPDATE` of a body that leaves `version_id`
+    /// and `last_updated` alone, which the epoch probe sees. Reading
+    /// `last_updated` as `extract(epoch ...)` keeps the text independent of
+    /// the session's `DateStyle`/`TimeZone`. One index-range read of the
+    /// tenant's SearchParameter rows (a few hundred microseconds for the
+    /// ~1,400 `hfs` seeds) in place of transferring and decoding ~1.5 MB of
+    /// JSONB.
     const STORED_SEARCH_PARAMETER_FINGERPRINT_SQL: &'static str = "\
         SELECT count(*)::bigint, \
                md5(string_agg(id || '@' || version_id || '@' \
@@ -1703,8 +2586,8 @@ impl PostgresBackend {
     /// it (#1897). Before this, every indexed write ran the authoritative
     /// read: one query and one JSONB decode per stored SearchParameter (1,372
     /// seeded, ~1.5 MB) per call, 93% of the database's time in the benchmark
-    /// crud suite at 24.8 ms a call. Now it fingerprints the tenant's live
-    /// `SearchParameter` rows with one index-only probe
+    /// crud suite at 24.8 ms a call. Now it fingerprints the tenant's
+    /// `SearchParameter` rows with one primary-key read of their epoch
     /// ([`Self::OVERLAY_FINGERPRINT_SQL`]) on the same guarded connection, so
     /// a SearchParameter committed by another HFS process is still seen by the
     /// next write here, and only a changed fingerprint pays the full read,
@@ -1895,6 +2778,83 @@ impl PostgresBackend {
         self.pool.clone()
     }
 
+    /// Runs `EXPLAIN (FORMAT JSON)` on the composed and peek-wrapped native
+    /// SQL query statement with its bound parameters.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn explain_sql_query(
+        &self,
+        fhir_version: FhirVersion,
+        tenant: &crate::tenant::TenantContext,
+        query: crate::core::sof_runner::NativeSqlQuery,
+    ) -> Result<serde_json::Value, helios_sof::sqlquery::SqlQueryError> {
+        let prefilter = crate::sof::prefilter::PrefilterContext {
+            runner_fhir_version: fhir_version,
+            search_offloaded: self.is_search_offloaded(),
+            export_mode: false,
+            registries: Some(Arc::clone(self.tenant_registries())),
+            multitable_prefilter: self.config.sof_multitable_prefilter,
+        };
+        crate::sof::postgres_native::explain_sql_query(
+            &self.pool,
+            fhir_version,
+            tenant,
+            query,
+            prefilter,
+            self.config.sof_decorrelate,
+            self.config.sof_scalar_foreach_fusion,
+        )
+        .await
+    }
+
+    /// Runs `EXPLAIN (FORMAT JSON)` on the production cohort compartment ID
+    /// query with its bound parameters.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn explain_cohort_resource_ids(
+        &self,
+        fhir_version: FhirVersion,
+        tenant: &crate::tenant::TenantContext,
+        resource_type: &str,
+        patient_ids: &[String],
+        cap: usize,
+    ) -> Result<serde_json::Value, crate::core::sof_runner::SofError> {
+        crate::sof::postgres::explain_cohort_resource_ids(
+            &self.pool,
+            fhir_version,
+            tenant,
+            resource_type,
+            patient_ids,
+            cap,
+            false,
+        )
+        .await
+    }
+
+    /// Runs `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` on the production cohort
+    /// compartment ID query with its bound parameters.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn explain_cohort_resource_ids_analyze(
+        &self,
+        fhir_version: FhirVersion,
+        tenant: &crate::tenant::TenantContext,
+        resource_type: &str,
+        patient_ids: &[String],
+        cap: usize,
+    ) -> Result<serde_json::Value, crate::core::sof_runner::SofError> {
+        crate::sof::postgres::explain_cohort_resource_ids(
+            &self.pool,
+            fhir_version,
+            tenant,
+            resource_type,
+            patient_ids,
+            cap,
+            true,
+        )
+        .await
+    }
+
     /// A point-in-time snapshot of the connection pool: the configured ceiling
     /// (`max_size`), the connections currently open (`size`), the open ones
     /// that are idle (`available`) and the callers parked waiting for one
@@ -1978,10 +2938,7 @@ impl Backend for PostgresBackend {
         client
             .query_one("SELECT 1", &[])
             .await
-            .map_err(|e| BackendError::Unavailable {
-                backend_name: "postgres".to_string(),
-                message: format!("Health check failed: {}", e),
-            })?;
+            .map_err(|e| crate::error::health_check_unavailable("postgres", &e))?;
         Ok(())
     }
 
@@ -2184,8 +3141,8 @@ mod tests {
     fn overlay(validated_at: Option<std::time::Instant>) -> StoredOverlay {
         StoredOverlay {
             fingerprint: Some(OverlayFingerprint {
-                live: 1,
-                newest: None,
+                epoch: 1,
+                row_version: None,
             }),
             definitions: Vec::new(),
             registry: Some(Arc::new(RwLock::new(SearchParameterRegistry::new()))),
@@ -2390,6 +3347,137 @@ mod tests {
         let tls = cfg.tls_settings();
         assert_eq!(tls.mode, PostgresSslMode::VerifyFull);
         assert_eq!(tls.root_cert.as_deref(), Some("/etc/pg/ca.pem"));
+    }
+
+    #[test]
+    fn reads_the_other_tls_parameters_from_the_query_string() {
+        let cfg = PostgresBackend::parse_connection_string(
+            "postgres://u:p@h/db?sslmode=verify-ca&sslcrl=/crl.pem&sslnegotiation=direct\
+             &ssl_min_protocol_version=TLSv1.2&ssl_max_protocol_version=TLSv1.3",
+        )
+        .unwrap();
+        assert_eq!(cfg.dbname, "db");
+        let tls = cfg.tls_settings();
+        assert_eq!(tls.crl, Some(PathBuf::from("/crl.pem")));
+        assert_eq!(tls.negotiation, PostgresSslNegotiation::Direct);
+        assert_eq!(tls.min_protocol_version, Some(PostgresTlsVersion::Tls12));
+        assert_eq!(tls.max_protocol_version, Some(PostgresTlsVersion::Tls13));
+    }
+
+    #[test]
+    fn refuses_an_unsupported_ssl_parameter_naming_the_variable() {
+        let Err(err) = PostgresBackend::parse_connection_string_from(
+            "postgres://u:p@h/db?sslmode=require&sslpassword=s3cret",
+            "HFS_AUDIT_DATABASE_URL",
+        ) else {
+            panic!("an unsupported ssl parameter is refused, not ignored");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with(
+                "invalid postgres configuration: HFS_AUDIT_DATABASE_URL: sslpassword is not"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("s3cret"), "{text}");
+    }
+
+    #[test]
+    fn reads_channel_binding_from_the_query_string() {
+        let cfg = PostgresBackend::parse_connection_string(
+            "postgres://u:p@h/db?sslmode=require&channel_binding=require",
+        )
+        .unwrap();
+        assert_eq!(cfg.dbname, "db");
+        assert_eq!(cfg.ssl_mode, PostgresSslMode::Require);
+        assert_eq!(cfg.channel_binding, PostgresChannelBinding::Require);
+        assert_eq!(
+            cfg.tls_settings().channel_binding,
+            PostgresChannelBinding::Require
+        );
+        assert!(format!("{cfg:?}").contains("channel_binding: Require"));
+    }
+
+    #[test]
+    fn refuses_an_unknown_channel_binding_naming_the_variable() {
+        let Err(err) = PostgresBackend::parse_connection_string_from(
+            "postgres://u:p@h/db?channel_binding=required",
+            "HFS_AUDIT_DATABASE_URL",
+        ) else {
+            panic!("an unknown channel_binding is refused, not ignored");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with("invalid postgres configuration: HFS_AUDIT_DATABASE_URL: "),
+            "{text}"
+        );
+        assert!(text.contains("channel_binding \"required\""), "{text}");
+        assert!(text.contains("disable, prefer, require"), "{text}");
+    }
+
+    #[test]
+    fn the_variable_is_a_minimum_for_the_url_channel_binding() {
+        let url = |mode| Some((mode, "HFS_AUDIT_DATABASE_URL"));
+        assert_eq!(
+            resolve_channel_binding(url(PostgresChannelBinding::Prefer), Some("require")).unwrap(),
+            PostgresChannelBinding::Require
+        );
+        assert_eq!(
+            resolve_channel_binding(url(PostgresChannelBinding::Require), Some("disable")).unwrap(),
+            PostgresChannelBinding::Require
+        );
+        assert_eq!(
+            resolve_channel_binding(url(PostgresChannelBinding::Disable), None).unwrap(),
+            PostgresChannelBinding::Disable
+        );
+        assert_eq!(
+            resolve_channel_binding(None, Some("Require")).unwrap(),
+            PostgresChannelBinding::Require
+        );
+        assert_eq!(
+            resolve_channel_binding(None, None).unwrap(),
+            PostgresChannelBinding::Prefer
+        );
+        for bad in ["required", ""] {
+            let err = resolve_channel_binding(url(PostgresChannelBinding::Require), Some(bad))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("HFS_PG_CHANNEL_BINDING: channel_binding"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_binding_require_with_sslmode_disable_is_a_configuration_error() {
+        let cfg = PostgresConfig {
+            ssl_mode: PostgresSslMode::Disable,
+            channel_binding: PostgresChannelBinding::Require,
+            ..Default::default()
+        };
+        let Err(err) = PostgresBackend::create_pool(&cfg) else {
+            panic!("channel_binding=require without TLS is refused at startup");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with("invalid postgres configuration: TLS for "),
+            "{text}"
+        );
+        assert!(text.contains("channel_binding=require needs TLS"), "{text}");
+
+        for channel_binding in PostgresChannelBinding::ALL {
+            let cfg = PostgresConfig {
+                ssl_mode: PostgresSslMode::Require,
+                channel_binding,
+                ..Default::default()
+            };
+            assert!(
+                PostgresBackend::create_pool(&cfg).is_ok(),
+                "{}",
+                channel_binding.as_str()
+            );
+        }
     }
 
     #[test]
@@ -2796,5 +3884,73 @@ mod tests {
         unsafe {
             std::env::remove_var("HFS_PG_PLAN_CACHE_MODE");
         }
+    }
+
+    #[test]
+    fn patient_export_index_mode_parses_only_the_three_modes() {
+        assert_eq!(
+            PostgresPatientExportIndexMode::from_env_value("eager"),
+            Some(PostgresPatientExportIndexMode::Eager)
+        );
+        assert_eq!(
+            PostgresPatientExportIndexMode::from_env_value(" DEFERRED "),
+            Some(PostgresPatientExportIndexMode::Deferred)
+        );
+        // `on-demand` is accepted next to the documented `on_demand`.
+        assert_eq!(
+            PostgresPatientExportIndexMode::from_env_value("on_demand"),
+            Some(PostgresPatientExportIndexMode::OnDemand)
+        );
+        assert_eq!(
+            PostgresPatientExportIndexMode::from_env_value("on-demand"),
+            Some(PostgresPatientExportIndexMode::OnDemand)
+        );
+        assert_eq!(PostgresPatientExportIndexMode::from_env_value("off"), None);
+        assert_eq!(PostgresPatientExportIndexMode::from_env_value(""), None);
+    }
+
+    #[test]
+    fn an_unparseable_patient_export_index_mode_leaves_the_default_alone() {
+        let _g = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            PostgresPatientExportIndexMode::default(),
+            PostgresPatientExportIndexMode::Eager
+        );
+        // SAFETY: serialized by ENV_GUARD, removed before releasing the lock.
+        unsafe {
+            std::env::set_var("HFS_PG_PATIENT_EXPORT_INDEX", "invalid_mode");
+        }
+        let mut cfg = PostgresConfig::default();
+        cfg.apply_env_overrides();
+        assert_eq!(
+            cfg.patient_export_index,
+            PostgresPatientExportIndexMode::Eager
+        );
+
+        // SAFETY: see above.
+        unsafe {
+            std::env::set_var("HFS_PG_PATIENT_EXPORT_INDEX", "on_demand");
+        }
+        cfg.apply_env_overrides();
+        assert_eq!(
+            cfg.patient_export_index,
+            PostgresPatientExportIndexMode::OnDemand
+        );
+
+        // SAFETY: see above.
+        unsafe {
+            std::env::remove_var("HFS_PG_PATIENT_EXPORT_INDEX");
+        }
+    }
+
+    #[test]
+    fn on_demand_build_backoff_doubles_and_caps() {
+        assert_eq!(on_demand_build_backoff(1), Duration::from_secs(5));
+        assert_eq!(on_demand_build_backoff(2), Duration::from_secs(10));
+        assert_eq!(on_demand_build_backoff(3), Duration::from_secs(20));
+        assert_eq!(on_demand_build_backoff(4), Duration::from_secs(40));
+        assert_eq!(on_demand_build_backoff(6), Duration::from_secs(160));
+        assert_eq!(on_demand_build_backoff(7), Duration::from_secs(300));
+        assert_eq!(on_demand_build_backoff(20), Duration::from_secs(300));
     }
 }

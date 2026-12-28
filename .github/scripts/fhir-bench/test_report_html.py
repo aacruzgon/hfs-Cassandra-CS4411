@@ -57,6 +57,27 @@ def run(args):
     return subprocess.run([sys.executable, "-I", SCRIPT] + args, capture_output=True, text=True, timeout=300)
 
 
+class ErrorRate(unittest.TestCase):
+    """import: failed Bundles / Bundles; every other suite: http_req_failed (#1898)."""
+
+    def load(self, suite, checks):
+        sys.path.insert(0, HERE)
+        import report_html
+        with tempfile.TemporaryDirectory() as d:
+            put(d, suite + ".json", k6(extra={"http_req_failed": {"value": 0.0266}, "checks": checks}))
+            return report_html.load_suite(d, suite, {})["err"]
+
+    def test_import_counts_bundles_not_requests(self):
+        self.assertEqual(self.load("import", {"passes": 920, "fails": 52}), 5.35)
+        self.assertEqual(self.load("import", {"passes": 1002, "fails": 0}), 0)
+
+    def test_import_without_checks_falls_back_to_requests(self):
+        self.assertEqual(self.load("import", {}), 2.66)
+
+    def test_other_suites_count_requests(self):
+        self.assertEqual(self.load("crud", {"passes": 920, "fails": 52}), 2.66)
+
+
 class SyntheticRun(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -189,6 +210,42 @@ class MissingInputs(unittest.TestCase):
         html, _ = self.build(lambda d: os.remove(os.path.join(d, "host-contention.txt")))
         self.assertNotIn("T00:00:00Z", html)
         self.assertIn('D.date?fdate(D.date,true):"unknown"', html)
+
+    def test_contended_host_marks_its_suites(self):  # same rule as compare_legs.py (#1953)
+        line = "10:0%d:00Z suite=%s phase=%s host_loadavg=9.0 8.0 7.0 host_containers=%d host_mem_avail_mb=%d\n"
+        text = "".join(line % l for l in (
+            (0, "import", "start", 13, 4826), (1, "import", "end", 23, 1580),
+            (2, "crud", "start", 23, 5000), (3, "crud", "end", 23, 5000),
+            (4, "bulk-import", "start", 23, 0), (5, "bulk-import", "end", 23, 5000)))
+        _, data = self.build(lambda d: put(d, "host-contention.txt", text))
+        mk = self.leg(data)["markers"]
+        self.assertEqual((mk["import"], mk["crud"], mk["bulk"]), ("⚠", "", "⚠"))
+        self.assertEqual(self.leg(data)["checks"]["load"], [
+            "bad", "peak 9.0 · contended (import: +10 containers; bulk-import: 0 MB free)"])
+
+    def test_contended_leg_is_not_valid_in_the_verdict(self):  # #4260
+        def verdict(edit):
+            _, data = self.build(edit)
+            return data["verdict_all"]
+
+        valid = "Valid (corpus, errors, containers, ES, host contention all fine): "
+        clean = verdict(lambda d: None)
+        self.assertEqual(clean["title"], "1 of 1 legs valid")
+        self.assertTrue(clean["items"][0][1].startswith(valid))
+        self.assertNotIn("contended", json.dumps(clean))
+        v = verdict(lambda d: put(
+            d, "host-contention.txt",
+            "10:00:00Z suite=crud phase=start host_loadavg=9.0 8.0 7.0 host_containers=3 host_mem_avail_mb=0\n"))
+        self.assertEqual((v["title"], v["sev"]), ("0 of 1 legs valid", "bad"))
+        self.assertFalse([i for i in v["items"] if i[0] == "ok"])
+        self.assertIn(["bad", "Docker host contended: sqlite (crud: 0 MB free); do not compare these suites."], v["items"])
+
+    def test_contention_reason_covers_the_postgres_rule(self):
+        sys.path.insert(0, HERE)
+        import report_html as rh
+        d = {"leg": "postgres", "pg_ms": 3.5, "host_contended": {"search": "0 MB free"}}
+        self.assertEqual(rh.contention_reason(d), "search: 0 MB free; crud: pg 3.50 ms/call")
+        self.assertEqual(rh.contention_reason(dict(d, leg="postgres-elasticsearch")), "search: 0 MB free")
 
     def test_prose_numbers_not_literals(self):
         html, data = self.build(lambda d: put(d, "import.json", k6(extra={"vus_max": {"max": 37}})))
@@ -355,7 +412,7 @@ class Timing(unittest.TestCase):
 
 
 class LegacyTrend(unittest.TestCase):
-    """Pure-Python side of the trend: index mode, failed rebuild, --trend-max, legacy-point.json."""
+    """Pure-Python side of the trend: index mode, failed rebuild, --trend-max."""
     @classmethod
     def setUpClass(cls):
         sys.path.insert(0, HERE)
@@ -370,7 +427,7 @@ class LegacyTrend(unittest.TestCase):
         return b
 
     def leg(self, bulk):
-        return {"leg": "sqlite", "ic": None, "suites": {}, "died": False, "drain": None, "pg_ms": None,
+        return {"leg": "sqlite", "ic": None, "suites": {}, "died": False, "host_contended": {}, "drain": None, "pg_ms": None,
                 "bulk": bulk, "host": [], "start": "2026-10-27T10:00:00Z", "sha": "abc", "ref": "main",
                 "runner": "r", "markers": {}, "run": "9"}
 
@@ -502,17 +559,12 @@ class LegacyTrend(unittest.TestCase):
             p["source"] = source
         return p
 
-    def test_load_history_reads_legacy_only_when_no_report_data(self):
+    def test_load_history_reads_only_report_data(self):
         with tempfile.TemporaryDirectory() as t:
-            self.hist(t, "10", "legacy-point.json", self.pt("10", "comparison.md", False))
+            self.hist(t, "10", "legacy-point.json", self.pt("10", None, False))  # ignored
             self.hist(t, "11", "report-data.json", self.pt("11", None, True))
-            self.hist(t, "12", "legacy-point.json", self.pt("12", "comparison.md", False))
-            with open(os.path.join(t, "12", "report-data.json"), "w", encoding="utf-8") as fh:
-                json.dump({"run": "12", "legs": {"sqlite": {"point": self.pt("12", None, True)}}}, fh)
             h = dict(self.R.load_history(t))
-            self.assertEqual(sorted(h), ["10", "11", "12"])
-            self.assertEqual(h["10"]["legs"]["sqlite"]["point"]["source"], "comparison.md")
-            self.assertNotIn("source", h["12"]["legs"]["sqlite"]["point"])
+            self.assertEqual(sorted(h), ["11"])
 
     def test_trend_max_limits_points(self):
         hist = [(str(i), {"legs": {"sqlite": {"point": self.pt(str(i))}}}) for i in range(20, 30)]

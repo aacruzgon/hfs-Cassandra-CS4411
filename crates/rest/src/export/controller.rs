@@ -1,5 +1,7 @@
 //! `ExportJobController` trait and associated types.
 
+use std::sync::{Arc, RwLock, Weak};
+
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use helios_persistence::core::sof_runner::ViewFilters;
@@ -274,6 +276,29 @@ pub enum ExportError {
     Unavailable(String),
 }
 
+/// The client text of a server-side export fault; the detail is logged.
+pub const INTERNAL_EXPORT_TEXT: &str = "internal export error; the server log has the detail";
+
+impl ExportError {
+    /// The text an operator or client may see for this error outside the job
+    /// result endpoint, such as the web UI's failed-purge banner (#3640). A
+    /// [`ExportError::Client`] is about the request and keeps its message.
+    /// Every other variant is a server-side fault whose text is the runner's,
+    /// the sink's or the store's own, so it becomes [`INTERNAL_EXPORT_TEXT`].
+    ///
+    /// Nothing is logged here: the code that produced the error logs its
+    /// detail.
+    pub fn client_text(&self) -> String {
+        match self {
+            ExportError::Client { message, .. } => message.clone(),
+            ExportError::Runner(_)
+            | ExportError::Sink(_)
+            | ExportError::Serialization(_)
+            | ExportError::Unavailable(_) => INTERNAL_EXPORT_TEXT.to_string(),
+        }
+    }
+}
+
 /// Why a controller refused to accept an export job.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -285,6 +310,16 @@ pub enum SubmitError {
     )]
     TenantJobLimit {
         /// The per-tenant limit that was reached.
+        limit: usize,
+    },
+    /// The task has no owning subject, and tasks without one already hold the
+    /// controller's maximum number of jobs queued or running across all
+    /// tenants (`HFS_EXPORT_MAX_JOBS_ANONYMOUS`).
+    #[error(
+        "requests without authentication already have {limit} export jobs queued or running across all tenants, the most HFS_EXPORT_MAX_JOBS_ANONYMOUS allows; retry once one of them has finished"
+    )]
+    AnonymousJobLimit {
+        /// The server-wide limit that was reached.
         limit: usize,
     },
 }
@@ -310,7 +345,9 @@ pub trait ExportJobController: Send + Sync + 'static {
     ///
     /// Refuses the job with [`SubmitError::TenantJobLimit`] when the task's
     /// tenant already has the controller's maximum number of jobs queued or
-    /// running.
+    /// running, and with [`SubmitError::AnonymousJobLimit`] when the task has
+    /// no owning subject and such tasks already hold the controller's maximum
+    /// across all tenants.
     fn submit(&self, task: ExportTask) -> Result<JobId, SubmitError>;
 
     /// Returns the current [`JobStatus`] for the given job, or `None` if
@@ -327,12 +364,38 @@ pub trait ExportJobController: Send + Sync + 'static {
         None
     }
 
+    /// The resource types the subjects of `job_id` in `tenant_id` read, if
+    /// the job recorded them. `None` for an unknown job, another tenant's
+    /// job, or a job completed before the types were recorded; with auth on,
+    /// only a wildcard reader may read the output of such a job.
+    fn read_types(&self, tenant_id: &str, job_id: &str) -> Option<Vec<String>> {
+        let _ = (tenant_id, job_id);
+        None
+    }
+
     /// Requests cancellation of the given job.
     ///
     /// Returns `true` if the job was found (and cancelled / already done),
     /// `false` if the job ID was not found OR if `tenant_id` does not match
     /// the tenant that submitted the job.
     fn cancel(&self, tenant_id: &str, job_id: &str) -> bool;
+
+    /// Removes every job of `tenant_id` (tenant purge): a job still queued or
+    /// running is cancelled, each job's output is deleted from the sink, and
+    /// its bookkeeping is dropped, so status, result and download answer
+    /// `404` for it afterwards.
+    ///
+    /// Every job is attempted and the first sink failure is returned. A job
+    /// whose output could not be deleted stays known to the controller, but
+    /// unreachable to clients, so a repeated call retries it. A tenant with no
+    /// jobs is `Ok`.
+    ///
+    /// The default does nothing, for controllers that keep no per-tenant
+    /// output.
+    fn purge_tenant(&self, tenant_id: &str) -> Result<(), ExportError> {
+        let _ = tenant_id;
+        Ok(())
+    }
 
     /// Reads raw bytes for a shard file produced by a completed job.
     ///
@@ -358,4 +421,76 @@ pub trait ExportJobController: Send + Sync + 'static {
         job_id: &str,
         filename: &str,
     ) -> Option<String>;
+}
+
+/// The export controllers a tenant purge started outside the REST handlers
+/// must empty. Held weakly: a controller lives as long as the app that built
+/// it.
+static TENANT_PURGE_CONTROLLERS: RwLock<Vec<Weak<dyn ExportJobController>>> =
+    RwLock::new(Vec::new());
+
+/// Registers `controller` so [`purge_tenant_export_jobs`] reaches it.
+///
+/// Process-wide. The app builder calls this for the controller it wires into
+/// the REST state, which lets a purge path that holds no REST state (the web
+/// UI's Tenants page) remove the tenant's export jobs as well.
+pub fn register_tenant_purge_controller(controller: &Arc<dyn ExportJobController>) {
+    let mut controllers = match TENANT_PURGE_CONTROLLERS.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    controllers.retain(|known| known.strong_count() > 0);
+    controllers.push(Arc::downgrade(controller));
+}
+
+/// Runs [`ExportJobController::purge_tenant`] on every registered controller
+/// that is still alive. Every controller is attempted; the first error is
+/// returned.
+pub fn purge_tenant_export_jobs(tenant_id: &str) -> Result<(), ExportError> {
+    let controllers: Vec<Arc<dyn ExportJobController>> = {
+        let guard = match TENANT_PURGE_CONTROLLERS.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut first_error = None;
+    for controller in controllers {
+        if let Err(e) = controller.purge_tenant(tenant_id) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_text_withholds_every_server_side_fault() {
+        let detail = "failed to delete job dir: /var/lib/hfs/exports/job-1: Permission denied";
+        for error in [
+            ExportError::Runner(detail.to_string()),
+            ExportError::Sink(detail.to_string()),
+            ExportError::Serialization(detail.to_string()),
+            ExportError::Unavailable(detail.to_string()),
+        ] {
+            assert!(
+                error.to_string().contains(detail),
+                "the test must start from an error that carries the detail: {error}"
+            );
+            assert_eq!(error.client_text(), INTERNAL_EXPORT_TEXT, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn client_text_keeps_the_message_of_a_client_error() {
+        let error = ExportError::Client {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "processing",
+            message: "row limit exceeded".to_string(),
+        };
+        assert_eq!(error.client_text(), "row limit exceeded");
+    }
 }

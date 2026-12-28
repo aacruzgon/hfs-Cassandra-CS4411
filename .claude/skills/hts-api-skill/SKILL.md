@@ -2,7 +2,7 @@
 name: hts-api-skill
 description: >-
   Expert reference for building UI on top of the Helios Terminology Server
-  (HTS) HTTP API. Covers all 42 HTS routes ($lookup, $validate-code, $expand,
+  (HTS) HTTP API. Covers all 44 HTS routes ($lookup, $validate-code, $expand,
   $subsumes, $translate, $closure, $batch-validate-code,
   CodeSystem/ValueSet/ConceptMap CRUD, /import, /metadata, /health,
   /metrics); FHIR content
@@ -90,12 +90,13 @@ actually reads are in `crates/hts/src/operations/`.
 |---|---|---|
 | CodeSystem `$lookup` | `GET/POST /CodeSystem/$lookup`, `/{id}/$lookup` | Concept inspector: display, definition, designations, properties, parent/child |
 | CodeSystem `$validate-code` | `GET/POST /CodeSystem/$validate-code` | Single-code validator with display / active / abstract / supplement toggles |
-| CodeSystem `$subsumes` | `GET/POST /CodeSystem/$subsumes` | Two-code relationship viewer (`equivalent`, `subsumes`, `subsumed-by`, `not-subsumed`) |
-| ValueSet `$expand` | `GET/POST /ValueSet/$expand`, `/{id}/$expand` | Expansion browser with filter, flat/tree, pagination, language, designations, supplements, `tx-resource`; 422 `too-costly` needs an `X-TOO-COSTLY-THRESHOLD` escape hatch. `url=http://fhir.org/VCL?v1=<percent-encoded VCL>` expands a VCL expression (see `work-with-hts`); VCL is not advertised in `/metadata` and the UI has no VCL input yet |
+| CodeSystem `$subsumes` | `GET/POST /CodeSystem/$subsumes` | Two-code relationship viewer (`equivalent`, `subsumes`, `subsumed-by`, `not-subsumed`). The hierarchy is nested concepts plus parent/child properties, several parents allowed. Render three refusals: 400 `code-invalid` (`invalid-code`) for a code the code system does not have, with `expression` = `codeA`/`codeB`/`codingA`/`codingB` to mark the field; 400 `not-supported` when the code system's `hierarchyMeaning` is not `is-a` (`part-of`, `grouped-by`, `classified-with`); 400 `invalid` (`invalid-data`) when no system was given. An unknown code system stays 404 `not-found` |
+| ValueSet `$expand` | `GET/POST /ValueSet/$expand`, `/{id}/$expand` | Hierarchy filters on `concept`: `is-a`, `descendent-of`, `is-not-a`, `child-of`, `descendent-leaf`, `generalizes`. Expansion browser with filter, flat/tree, pagination, language, designations, supplements, `tx-resource`; 422 `too-costly` needs an `X-TOO-COSTLY-THRESHOLD` escape hatch. `url=http://fhir.org/VCL?v1=<percent-encoded VCL>` expands a VCL expression (see `work-with-hts`); VCL is not advertised in `/metadata` and the UI has no VCL input yet |
 | ValueSet `$validate-code` | `GET/POST /ValueSet/$validate-code`, `/{id}/$validate-code` | Membership validator with `tx-resource`, version pins, language |
 | ValueSet `$batch-validate-code` | `POST /ValueSet/$batch-validate-code` | Bulk validation grid with inherited defaults + per-row overrides |
-| ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column |
-| ConceptMap `$closure` | `POST /ConceptMap/$closure` | Stateless hierarchy edge builder — must be labeled non-persistent |
+| CodeSystem `$batch-validate-code` | `POST /CodeSystem/$batch-validate-code` | The same grid against code systems: a shared `url`, or each row's own coding system |
+| ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column. Reverse is asked with `targetCode` + `targetSystem` (an R5 HTS refuses `reverse`); the answer of a reverse translation is in each match's `sourceConcept`. A map HTS does not hold is 200 `result=false` with an `issues` OperationOutcome, not 404. Without `url`, only the strongest-ranked matching maps answer (an owner-ranked map hides unattributed ones); show `originMap` per match |
+| `$closure` | `POST /$closure`, `POST /ConceptMap/$closure` | Closure-table workbench: initialise a named table, add Codings one call at a time, resync from a version, dispose. The table is kept by HTS |
 | Root batch | `POST /` | Bundle workbench limited to the three supported entry URLs (see §7 for design, §10 for behavior) |
 | Import | `POST /import` | JSON Bundle upload with counts + non-fatal error list (no XML) |
 | Metadata | `GET /metadata` | CapabilityStatement / TerminologyCapabilities switcher |
@@ -134,19 +135,69 @@ For UI defaults, send `Accept: application/fhir+json` and parse JSON only.
 Explicit `displayLanguage` beats `Accept-Language`. BCP-47 matching runs
 exact → separator-insensitive → primary language. No global English fallback.
 Handlers that honor language: `$lookup`, `$expand`, both `$validate-code`
-variants. `$subsumes`, `$translate`, `$closure`, and `$batch-validate-code`
+variants, `$batch-validate-code`. `$subsumes`, `$translate`, and `$closure`
 do **not** uniformly read the header — set `displayLanguage` explicitly there.
+
+### 4.3a Case of codes
+
+A code system is case sensitive only when it states `caseSensitive: true`;
+`false` or no value means `ALPHA`, `Alpha` and `alpha` are one code (ASCII
+letters only). On such a system a code typed in any case is found by
+`$lookup`, valid in both `$validate-code` variants and `$batch-validate-code`,
+and comparable in `$subsumes`. The response `code` echoes what was sent; show
+the server's spelling from `normalized-code` (`$validate-code`, present only
+when it differs, together with an `information` issue `CODE_CASE_DIFFERENCE`,
+which is not an error). `$expand` and `$closure` always return the code as the
+code system writes it, so a client that compares its own input with expansion
+codes must fold case itself for these systems. A `useSupplement` naming a
+supplement that states another `caseSensitive` than its code system is a `400`.
+`$lookup` returns a property that a supplement adds with its own value type
+(`valueCode`, `valueBoolean`, `valueInteger`, …), not always `valueString`.
+
+A code system may reserve code spaces for user-defined codes
+(`codesystem-reservedCodeSpace`). A code in one is valid although the code
+system does not define it: `$lookup` answers 200 with the display a supplement
+gives it or a default (`User-assigned`), and `$validate-code` answers
+`result=true`; an `information` issue `Display_Name_Not_Fixed_use_Supplement`
+means the display sent was not checked, and is not an error. `$expand` lists
+only the reserved codes the value set lists, and marks an expansion that
+cannot list them all with the `valueset-unclosed` extension: show such an
+expansion as incomplete, and do not conclude from it that a code is not in
+the value set.
 
 ### 4.4 Compression, body limits, timeouts
 
 Supported request encodings: `gzip`, `deflate`, `br`, `zstd`. Unsupported →
 415. Decompressed payload > `HTS_MAX_BODY_SIZE` (default 10 MiB) → 413.
 Per-request timeout is 30 seconds → 408. Expansion beyond
-`HTS_MAX_EXPANSION_SIZE` (CLI default 3,500) → 422 with `too-costly`. The UI
+`HTS_MAX_EXPANSION_SIZE` (CLI default 3,500) → 422 with `too-costly`; with `filter`, only the codes the
+filter leaves count, on both backends. The UI
 can inject a request-scoped ceiling via the `X-TOO-COSTLY-THRESHOLD` header;
 the server clamps it to `HTS_MAX_EXPANSION_SIZE_CEILING` (default 100,000,
 never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
-but not for `hierarchical=true`, which returns the whole tree.
+(a `count` above the limit is lowered to it) but not for `hierarchical=true`,
+which returns the whole tree. With `filter`, the codes it leaves are counted.
+On SQLite a page with a `filter` may lack `expansion.total` (not every match was
+read); `count=0` always returns it, and so does a value set made only of
+subtrees (`is-a`, `descendent-of`, `<< X`, `< X`). A root batch (`POST /`) Bundle with more than
+1000 entries is refused as a whole with 422 `too-costly` (fixed limit), not
+with per-entry outcomes; `$batch-validate-code` does the same past 1000
+`validation` parameters. Also 422 `too-costly`, all fixed: a root batch or
+`$batch-validate-code` whose answer entries pass 8 MiB, an expansion over 64 MiB, more than 100 `coding`
+in a CodeableConcept (`$translate` accepts 20 and answers more with 400), 32 `useSupplement`, 256 `property`, 1000 `include` +
+`exclude` entries (64 `valueSet[]` references each) in an inline ValueSet,
+1000 `$translate` matches (counted before the target scope is applied), 50,000
+mappings read for one code (`targetSystem` does not reduce them), 8 MiB of
+`$translate` match content, 10,000 ConceptMap groups read by one `$translate`, and 10,000 children in a `$lookup` that names
+`child` (without a `property` list the first 10,000 are returned). A code
+system whose hierarchy was too large to index (over 200,000,000
+ancestor-descendant pairs) gives the same 422, with its name in the text, for
+`$subsumes` and hierarchy filters that need the index. A `POST` or `PUT` of a
+CodeSystem over 1,000,000 pairs is a 422 that stores nothing and points to
+`hts import`. At most 16
+root batches and `$batch-validate-code` requests run at once (`HTS_BATCH_SLOTS`); the next ones
+wait 5 s and then get 503 `throttled` with `Retry-After: 5`. At most 4 times that
+number wait; any beyond that get the 503 at once.
 
 ### 4.5 Error model — always parse OperationOutcome
 
@@ -157,18 +208,54 @@ but not for `hierarchical=true`, which returns the whole tree.
 | `NotFound` | 404 | `not-found` |
 | `NotSupported` | 501 | `not-supported` |
 | `InvalidRequest` | 400 | `invalid` |
+| `VersionError` | 400 | `exception` |
 | `VsInvalid` | 400 | `invalid` |
+| `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
-| `TooCostly` | 422 | `too-costly` |
+| `InvalidDisplayLanguage` | 400 | `processing` |
+| `CyclicValueSet` | 422 | `processing` |
+| `ExpansionTooCostly` (message id `VALUESET_TOO_COSTLY`) | 422 | `too-costly` |
+| `TooCostly` (request limits: batch, `$closure`, `$translate`, repeated parameters, inline compose, hierarchy too large to index, too many code systems to look up for `inferSystem`) | 422 | `too-costly` |
+| `Busy` | 503 | `throttled` |
+| `UnknownModifier` | 422 | `business-rule` (`invalid` for a supplement with the URL of its code system) |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
 
-Cyclic ValueSet reference → 422 (grouped with `TooCostly`); invalid display
-language, ValueSet-version checks, and unknown CodeSystem-version issues →
-400 (grouped with `InvalidRequest`).
+`UnknownModifier` means an operation would use a resource (stored, or sent in
+the request) that carries a `modifierExtension` or `implicitRules` HTS does not
+understand. `issue.expression` names the element and `details.text` the URL;
+CRUD read and search still return such a resource. See "Modifier extensions
+and implicit rules" in `crates/hts/README.md`.
 
-Special IG-compatible variants exist for invalid display language, ValueSet
-version checks, unknown CodeSystem versions, and cyclic ValueSet references.
+A `PUT` on package content (a CodeSystem, ValueSet or ConceptMap an owning
+package imported) is a 409 `Conflict` whose diagnostics say to publish a new
+package version; an editor should show it as "read-only package content", not
+as a transient failure. `DELETE` of package content is allowed.
+
+A CodeSystem supplement whose `supplements` is its own `url` makes every
+operation on that URL a 422 with code `invalid`, tx-issue-type `version-error`
+and message id `CODESYSTEM_CS_SUPP_SAME_URL`; `details.text` names the
+supplement to correct or delete. A UI should show it on the code system, not
+as a failed request to retry.
+
+Cyclic ValueSet reference → 422 `processing` with tx-issue-type `vs-invalid`,
+message id `VALUESET_CIRCULAR_REFERENCE` and the chain of references in
+`details.text`, from `$expand` and `ValueSet/$validate-code` on both backends
+(`CyclicValueSet`). An `ExpansionTooCostly` 422 carries a `too-costly`
+tx-issue-type coding in `details.coding` as well; a request-limit `TooCostly`
+does not. An invalid `regex` filter is a 400 `vs-invalid` whose text starts
+`The regex '<pattern>' is not valid`.
+
+The same variant gives the same status and OperationOutcome on a direct
+endpoint, on its `/{id}/` form and in a root batch entry. ValueSet-version
+checks and unknown CodeSystem-version issues of the type-level `$expand` are
+400 with their own IG-compatible outcome shape.
+
+A `$expand` that answers 200 may still have something to say: an
+`expansion-issue` extension on `expansion` refers to a contained
+`OperationOutcome` whose warnings name the codes of the definition that the
+code system does not have. Show them next to the expansion; it is complete
+otherwise.
 Pre-handler infrastructure failures (malformed JSON, 408, 413, 415) may
 **not** use the standard OperationOutcome shape — the UI must gracefully
 render both.
@@ -177,25 +264,53 @@ Critical UI rule: for `$validate-code` and `$translate`, "not valid /
 no match" is **HTTP 200** with `result=false`; only surface it as an error
 when transport status is 4xx/5xx.
 
+For `$validate-code`, content that cannot be validated is an outcome too, not
+a transport error: a `coding` with no code and a `codeableConcept` with no
+usable coding answer **200** with `result=false` and a `warning` issue. A
+request that cannot be acted on is **400**: a bare `code` against a value set
+needs `system` or `inferSystem=true`, and a bare `code` against code systems
+needs `url` or `system`. `VersionError` is two different versions of one code
+system in `system-version` or `force-system-version` (`$validate-code` and
+`$expand`). An answer with `result=false` may carry `x-caused-by-unknown-system`
+(the code could not be checked: show "could not be validated", not "invalid")
+or `x-unknown-system`; both can repeat. A `codeableConcept` may carry at
+most 100 codings: more is **422** `too-costly` (`TooCostly`), for a batch
+entry on that entry alone. The CodeableConcepts of one `$batch-validate-code`
+or batch Bundle may carry 5,000 codings between them: more refuses the whole
+request with **422**, so a UI that fans out should send smaller batches. See "What cannot be validated, and
+unknown code systems" in `crates/hts/README.md`.
+
 ## 5. Auth gaps the UI must handle
 
-HTS has **no built-in authentication or authorization middleware** — there is
-no auth layer in `create_app`. Any HTS deployment relies on a reverse proxy,
-service mesh, or private network boundary.
+HTS has no user authentication or authorization. Its only gate is the
+optional shared bearer token `HTS_API_TOKEN` (off by default, #2878). Any
+HTS deployment without it relies on a reverse proxy, service mesh, or
+private network boundary.
 
 UI implications:
 
 - Destructive HTS routes (`POST/PUT/DELETE` on CodeSystem/ValueSet/ConceptMap,
-  `POST /import`, `POST /`) are unauthenticated at the server. Editor and
-  admin pages **must** be gated by deployment-level auth before production;
-  render a top-of-page warning banner in dev-mode builds.
+  `POST /import`) are unauthenticated at the server unless `HTS_API_TOKEN`
+  is set; then they, and `POST /ui/hts/import`, answer `401` with
+  `WWW-Authenticate: Bearer` and an OperationOutcome (code `login`) without
+  `Authorization: Bearer <token>`; so does `$closure` on both its routes,
+  which maintains closure tables HTS keeps. Read routes and the read
+  operations sent by `POST` (the read-only `POST /` batch included) stay open.
+  A server-side proxy that writes must send the token; `/ui/hts/import`
+  passes the caller's `Authorization` header on to `POST /import`. Editor
+  and admin pages **must** be gated by deployment-level auth before
+  production; render a top-of-page warning banner in dev-mode builds.
 - CORS default is `HTS_ENABLE_CORS=true` with origin `*`. Direct
   browser-to-HTS calls will succeed cross-origin but they leak the HTS URL.
   Prefer the server-side proxy pattern in §6.
 - When HTS is reached through HFS (via `HFS_TERMINOLOGY_SERVER` for search
-  modifier pre-processing or validation), only HFS routes carry auth. There
-  is no HFS FHIR route that transparently proxies HTS operations today
-  (confirmed by [HTS auth-gap review](22d3fbbc-ff61-4c26-a7ea-a4726aaba59e)).
+  modifier pre-processing or validation), only HFS routes carry auth.
+- HFS forwards `CodeSystem/$lookup|$validate-code|$subsumes`,
+  `ValueSet/$expand|$validate-code` (also on `ValueSet/[id]`) and
+  `ConceptMap/$translate` to HTS (#4230), under the caller's HFS scopes and
+  without the caller's credentials. `$closure`, `$batch-validate-code` and
+  imports are not forwarded. See `crates/rest/README.md`, "Terminology
+  Operations".
 
 ## 6. UI integration in `crates/ui`
 
@@ -224,7 +339,8 @@ Do not ship a browser-side HTS client. The workspace already has three
 in-process clients:
 
 - [helios_rest::terminology::TerminologyServiceClient](../../crates/rest/src/terminology.rs)
-  — `$expand` only (used for search `:in` / `:below` / `:above` modifiers)
+  — `$expand` for search `:in` / `:below` / `:above` modifiers, and the
+  forwarding of clients' terminology operations
 - [helios_fhirpath::TerminologyClient](../../crates/fhirpath/src/terminology_client.rs)
   — broadest coverage: `$expand`, `$lookup`, `$validate-code` (CS + VS),
   `$subsumes`, `$translate`
@@ -239,6 +355,26 @@ Server-side handlers in `crates/ui/src/hts/*.rs` should either:
 2. Copy the [`editor::expand`](../../crates/ui/src/editor.rs) reqwest
    pattern (no proxy, short timeout, degrade to 204) when a bespoke shape is
    needed.
+
+Every such handler asks HTS with the server's own credentials, so nothing
+downstream judges the caller: the handler must. Read
+`terminology_access::current()`
+([crates/ui/src/terminology_access.rs](../../crates/ui/src/terminology_access.rs))
+before the outbound call, and make the call only for a kind the caller may
+search: `value_set` for ValueSet content, `concept_map` for ConceptMap
+content. The value is set once per request by `scope_request_authorization`
+in `crates/ui/src/lib.rs`, which wraps every `/ui` route except the assets:
+
+- Authentication off: both kinds.
+- Authentication on, no browser sign-in (bearer-only posture): neither.
+- Signed-in session: a kind needs an unrestricted Search grant on it
+  (`user/ValueSet.rs`, `user/*.rs`, `system/*.rs`). A `patient/` scope or a
+  grant without search gives nothing. A session whose token or tenant claim
+  the FHIR API refuses gets neither, whatever its scopes.
+
+`/ui/editor/expand` answers `204` without the ValueSet grant and sends no
+request to HTS (#3773). The SQL Library *Reads from* lookup applies the same
+rule (#3075).
 
 For `$batch-validate-code` and `$closure` there is **no existing client
 anywhere in HFS**. New UI code must add a fresh reqwest call — mirror the
@@ -304,7 +440,7 @@ partials, not a shared toast. For HTS:
 |---|---|---|
 | `GET /ui/editor` | `editor::page` | Full-page editor shell |
 | `POST /ui/editor/render` | `editor::render_body` | Editor body fragment: applies one structural mutation to the posted document, revalidates against embedded core packs, and re-renders |
-| `GET /ui/editor/expand` | `editor::expand` | Server-side `$expand` proxy; JSON `{codes:[…]}`; 204 on failure |
+| `GET /ui/editor/expand` | `editor::expand` | Server-side `$expand` proxy; JSON `{codes:[…]}`; 204 when no terminology server is configured, when the caller may not search `ValueSet`, or on failure |
 
 Everything else in [ui-design-map.md](ui-design-map.md) is greenfield.
 
@@ -371,15 +507,17 @@ Before requesting review on any `/ui/hts/*` change:
       JSON) handled with a generic banner
 - [ ] `result=false` on `$validate-code` / `$translate` rendered as a neutral
       "no match" state, not an error
-- [ ] `displayLanguage` explicitly sent for `$subsumes`, `$translate`,
-      `$closure`, and `$batch-validate-code` (they do **not** read
-      `Accept-Language` uniformly)
+- [ ] `displayLanguage` explicitly sent for `$subsumes`, `$translate` and
+      `$closure` (they do **not** read `Accept-Language` uniformly)
 - [ ] Tenant + locale propagated to HTS via header or explicit param
+- [ ] Every server-side HTS call is made only for a kind
+      `terminology_access::current()` grants the caller (§6.2)
 - [ ] Structured Coding / CodeableConcept inputs use POST; only bare
       `system|code` uses GET
 - [ ] Expansion pagination uses `count`/`offset`; tree mode ignores paging;
       `X-TOO-COSTLY-THRESHOLD` surfaced when the user requests larger pages
-- [ ] `$closure` UI clearly labeled stateless / non-persistent
+- [ ] `$closure` UI shows the table name and version, and says that the table
+      is kept by HTS until it is disposed of
 - [ ] Root batch UI restricted to the three supported entry URLs; transaction
       bundles labeled non-atomic
 - [ ] `/import` UI JSON-only (no XML); errors surfaced from the non-FHIR
@@ -414,7 +552,8 @@ Any UI that surfaces these must reflect the reality, not the advertised metadata
 - `_sort`, `_include`, `_id`, `_elements`, chained params, modifiers, and
   accurate `_total` are not implemented.
 - Root `transaction` bundles are **not atomic**.
-- `$closure` is stateless — prior requests are not persisted or merged.
+- `$closure` answers `404` for a table that was not initialised; a
+  name-only request (re-)initialises and empties the table.
 - GET operation inputs are strings only.
 - POST operation query parameters are not merged with body Parameters.
 - Errors do not honor XML negotiation.
@@ -423,7 +562,7 @@ Any UI that surfaces these must reflect the reality, not the advertised metadata
 
 ## 11. References
 
-- [endpoints-quickref.md](endpoints-quickref.md) — grouped 42-route matrix
+- [endpoints-quickref.md](endpoints-quickref.md) — grouped 44-route matrix
 - [ui-design-map.md](ui-design-map.md) — per-operation UI surfaces
 - [crates/hts/src/server.rs](../../crates/hts/src/server.rs) — the route table
   reference (parameter matrices, error mapping, bundled data, source map)

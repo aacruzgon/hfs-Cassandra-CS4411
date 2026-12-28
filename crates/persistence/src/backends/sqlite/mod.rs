@@ -72,17 +72,22 @@ mod bulk_export;
 mod bulk_provider;
 mod bulk_submit;
 mod login_sessions;
+mod private_fs;
 mod schema;
 pub mod search;
 mod search_impl;
 mod sof_terminology;
 mod storage;
+mod subscription_authority;
 mod sync_failures;
 mod transaction;
 mod user_settings;
 mod wal;
 
 pub use backend::{SqliteBackend, SqliteBackendConfig};
+pub use private_fs::{
+    WideDbFile, create_private_db_file, create_private_dir_all, warn_wide_db_files, wide_db_files,
+};
 pub use wal::WalMaintenance;
 
 pub use transaction::SqliteTransaction;

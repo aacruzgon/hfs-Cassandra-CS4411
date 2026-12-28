@@ -27,7 +27,7 @@
 //! What a confined request may not do at all (system or type history, other
 //! patients' compartments, conditional writes, operations the handlers cannot
 //! confine) is refused by the middleware before any handler runs; see
-//! `middleware::auth::patient_compartment_path_check`.
+//! `middleware::auth::patient_compartment_check`.
 //!
 //! [`confine_query`]: PatientCompartment::confine_query
 //! [`assert_member`]: PatientCompartment::assert_member
@@ -41,10 +41,11 @@ use axum::http::request::Parts;
 use helios_auth::AccessScope;
 use helios_fhir::FhirVersion;
 use helios_persistence::core::patient_compartment::PatientCompartmentMatcher;
+use helios_persistence::error::{ResourceError, StorageError};
 use helios_persistence::search::SearchParameterRegistry;
 use helios_persistence::types::{
-    CompartmentMembership, SearchParamType, SearchParameter, SearchPrefix, SearchQuery,
-    SearchValue, StoredResource,
+    CompartmentMembership, ContainedMode, SearchParamType, SearchParameter, SearchPrefix,
+    SearchQuery, SearchValue, StoredResource,
 };
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -150,9 +151,61 @@ impl PatientCompartment {
             .get("resourceType")
             .and_then(Value::as_str)
             .unwrap_or("resource");
-        Err(self.outside_compartment(format!(
+        Err(self.not_a_member(what, resource_type))
+    }
+
+    /// The `403` [`assert_member`](Self::assert_member) answers with.
+    fn not_a_member(&self, what: &str, resource_type: &str) -> RestError {
+        self.outside_compartment(format!(
             "{what} of this {resource_type} is not permitted: the token's patient/ scope is confined to the launch patient's compartment and the resource is not in it"
-        )))
+        ))
+    }
+
+    /// Refuses, with `403`, an interaction that reached a deleted resource or
+    /// the version that deleted it. `Ok` when the request is not confined.
+    ///
+    /// `what` names the interaction, as for
+    /// [`assert_member`](Self::assert_member).
+    ///
+    /// A tombstone has no payload to judge membership on, so a confined
+    /// request cannot be shown to own it. The refusal is the one
+    /// [`assert_member`](Self::assert_member) gives for a live resource
+    /// outside the compartment, word for word, so the delete of another
+    /// patient's resource does not change what the token is told.
+    pub fn refuse_deleted(&self, what: &str, resource_type: &str) -> RestResult<()> {
+        if self.is_confined() {
+            return Err(self.not_a_member(what, resource_type));
+        }
+        Ok(())
+    }
+
+    /// Converts the storage error of an instance read into the client error.
+    ///
+    /// Under a confined request [`ResourceError::Gone`] is refused as
+    /// [`refuse_deleted`](Self::refuse_deleted) refuses it; every other case
+    /// goes through [`RestError::gone_as_configured`].
+    pub fn read_error(&self, err: StorageError, return_gone: bool) -> RestError {
+        if let StorageError::Resource(ResourceError::Gone { resource_type, .. }) = &err
+            && let Err(refusal) = self.refuse_deleted("read", resource_type)
+        {
+            return refusal;
+        }
+        RestError::gone_as_configured(err, return_gone)
+    }
+
+    /// Converts the storage error of the read that precedes an update, a
+    /// patch or an instance history (`what`) into the client error (#3643).
+    ///
+    /// Under a confined request [`ResourceError::Gone`] is refused as
+    /// [`refuse_deleted`](Self::refuse_deleted) refuses it; every other case
+    /// is the plain conversion of the storage error.
+    pub fn current_state_error(&self, err: StorageError, what: &str) -> RestError {
+        if let StorageError::Resource(ResourceError::Gone { resource_type, .. }) = &err
+            && let Err(refusal) = self.refuse_deleted(what, resource_type)
+        {
+            return refusal;
+        }
+        err.into()
     }
 
     /// Confines a type-level [`SearchQuery`] to the compartment.
@@ -170,8 +223,7 @@ impl PatientCompartment {
             return Ok(());
         };
         if query.resource_type == "Patient" {
-            pin_to_patient(query, patient_id);
-            return Ok(());
+            return self.pin_to_patient(query, patient_id);
         }
         let params = helios_fhir::get_compartment_params(version, "Patient", &query.resource_type);
         if params.is_empty() {
@@ -200,7 +252,7 @@ impl PatientCompartment {
     /// compartment filter.
     ///
     /// The middleware admits only the launch patient's own compartment
-    /// (`patient_compartment_path_check`); a confined request naming any other
+    /// (`patient_compartment_check`); a confined request naming any other
     /// compartment is refused here too, rather than trusted. The path's
     /// filter confines every member type but one: the Patient compartment
     /// lists Patient through `link`, so `GET /Patient/{launch}/Patient` would
@@ -224,8 +276,31 @@ impl PatientCompartment {
             ));
         }
         if query.resource_type == "Patient" {
-            pin_to_patient(query, patient_id);
+            self.pin_to_patient(query, patient_id)?;
         }
+        Ok(())
+    }
+
+    /// Pins a Patient query to the launch patient's id. The extra `_id`
+    /// parameter is ANDed with any the client sent, so `_id=<other>` matches
+    /// nothing rather than leaking.
+    ///
+    /// A `_contained` search is refused with `403`: there `_id` names a
+    /// contained resource by its *local* id, so the pin would select whichever
+    /// contained Patient happens to carry the launch patient's id, in any
+    /// resource of the tenant, and no contained Patient is the launch patient.
+    fn pin_to_patient(&self, query: &mut SearchQuery, patient_id: &str) -> RestResult<()> {
+        if query.contained != ContainedMode::Off {
+            return Err(self.outside_compartment(
+                "search on contained Patient resources is not permitted: the token's patient/ scope is confined to the launch patient, which is not a contained resource".to_string(),
+            ));
+        }
+        query.parameters.push(SearchParameter {
+            name: "_id".to_string(),
+            param_type: SearchParamType::Token,
+            values: vec![SearchValue::new(SearchPrefix::Eq, patient_id)],
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -253,18 +328,6 @@ impl PatientCompartment {
     pub fn outside_compartment(&self, message: String) -> RestError {
         RestError::Forbidden { message }
     }
-}
-
-/// Pins a Patient query to one patient's id. The extra `_id` parameter is
-/// ANDed with any the client sent, so `_id=<other>` matches nothing rather
-/// than leaking.
-fn pin_to_patient(query: &mut SearchQuery, patient_id: &str) {
-    query.parameters.push(SearchParameter {
-        name: "_id".to_string(),
-        param_type: SearchParamType::Token,
-        values: vec![SearchValue::new(SearchPrefix::Eq, patient_id)],
-        ..Default::default()
-    });
 }
 
 impl<S> FromRequestParts<S> for PatientCompartment
@@ -463,5 +526,107 @@ mod tests {
             .confine_compartment_query("Encounter", "e1", &mut unconfined)
             .unwrap();
         assert!(unconfined.parameters.is_empty());
+    }
+
+    fn gone() -> StorageError {
+        StorageError::Resource(ResourceError::Gone {
+            resource_type: "Observation".to_string(),
+            id: "o2".to_string(),
+            deleted_at: None,
+        })
+    }
+
+    fn forbidden_message(err: RestError) -> String {
+        match err {
+            RestError::Forbidden { message } => message,
+            other => panic!("expected Forbidden, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_confined_read_of_a_deleted_resource_is_refused_like_a_live_one_outside() {
+        let scope = PatientCompartment::confined_to("p1");
+        let live = forbidden_message(
+            scope
+                .assert_member(
+                    registry,
+                    FhirVersion::R4,
+                    &json!({
+                        "resourceType": "Observation",
+                        "id": "o2",
+                        "subject": {"reference": "Patient/p2"}
+                    }),
+                    "read",
+                )
+                .unwrap_err(),
+        );
+
+        for return_gone in [true, false] {
+            assert_eq!(
+                forbidden_message(scope.read_error(gone(), return_gone)),
+                live
+            );
+        }
+        assert_eq!(
+            forbidden_message(scope.refuse_deleted("read", "Observation").unwrap_err()),
+            live
+        );
+    }
+
+    #[test]
+    fn a_confined_write_or_history_of_a_deleted_resource_is_refused_like_a_live_one_outside() {
+        let scope = PatientCompartment::confined_to("p1");
+        for what in ["update", "patch", "history"] {
+            let live = forbidden_message(
+                scope
+                    .assert_member(
+                        registry,
+                        FhirVersion::R4,
+                        &json!({
+                            "resourceType": "Observation",
+                            "id": "o2",
+                            "subject": {"reference": "Patient/p2"}
+                        }),
+                        what,
+                    )
+                    .unwrap_err(),
+            );
+            assert_eq!(
+                forbidden_message(scope.current_state_error(gone(), what)),
+                live
+            );
+        }
+
+        assert!(matches!(
+            PatientCompartment::unconfined().current_state_error(gone(), "patch"),
+            RestError::Gone { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unconfined_read_of_a_deleted_resource_keeps_the_configured_answer() {
+        let scope = PatientCompartment::unconfined();
+        assert!(scope.refuse_deleted("read", "Observation").is_ok());
+        assert!(matches!(
+            scope.read_error(gone(), true),
+            RestError::Gone { .. }
+        ));
+        assert!(matches!(
+            scope.read_error(gone(), false),
+            RestError::NotFound { .. }
+        ));
+    }
+
+    #[test]
+    fn a_confined_read_passes_other_storage_errors_through() {
+        let scope = PatientCompartment::confined_to("p1");
+        let not_found = StorageError::Resource(ResourceError::NotFound {
+            resource_type: "Observation".to_string(),
+            id: "nope".to_string(),
+        });
+        assert!(matches!(
+            scope.read_error(not_found, true),
+            RestError::NotFound { .. }
+        ));
     }
 }

@@ -130,6 +130,10 @@ When `$validate-code` (or backend `validate_code`) receives `version=current`:
    - rows **with concepts** rank before empty stubs
    - rows from the package that **owns** the canonical URL rank before re-published
      copies (`authority_rank` — see §2a)
+   - for `http://snomed.info/sct`, releases of the default edition
+     (`HTS_SNOMED_DEFAULT_EDITION`, International by default) rank before other
+     editions' releases, whose version URIs would otherwise outsort them by module id
+     (#4049)
    - then highest `version` string, then stable `id`
 2. **`resolve_code_system*`** treats `current` as “pick the first candidate after
    ordering” instead of literal string equality.
@@ -212,9 +216,81 @@ re-imported.
 The copies are **ranked, not discarded**: an explicit `version=4.0.1` still resolves
 to the core row, and `resource_json` stays byte-faithful to what the package shipped.
 
+### ConceptMaps and `$translate` (issue #3225)
+
+`concept_maps.authority_rank` is stamped by the same rule. `concept_maps.url` is
+unique, so the rank does not pick a row for a URL; it decides who may replace a stored
+map and who keeps its `id` (`check_authority`, `claims_id`), and which maps answer
+`$translate` when the request names no ConceptMap:
+
+- **With `url`** (or `/ConceptMap/{id}/$translate`): only that map answers, whatever
+  its rank.
+- **Without `url`**: HTS collects the matches from every map that passes the request's
+  filters (`system`, `targetSystem`, `date`, …), then keeps only the matches from the
+  maps of the strongest rank among them. When an owner-ranked map matches (a package's
+  own map, or one a native importer wrote, such as the SNOMED CT association-refset
+  ConceptMaps), maps of unknown provenance (`POST /import`, CRUD, CLI bundles) add
+  nothing to the answer, so an unattributed import cannot put its own targets beside
+  an owner's mapping. When only unknown-ranked maps match, they all answer, as before.
+
+The rank is compared across all the maps that match the request, not per target code
+system. An inactive SNOMED CT code that an association refset maps to its replacement
+is therefore answered by that refset alone, and a local map from the same code to
+another code system is left out unless the request narrows the maps with
+`targetSystem` or names the map with `url`.
+
+A ConceptMap row with a `NULL` rank (stored before `concept_maps.authority_rank`
+existed) reads as `1` `AUTHORITY_UNKNOWN` here, unlike the CodeSystem / ValueSet
+precedence above, which coalesces `NULL` to `0`. When the migration adds the column it
+clears the `.tgz` ledger entries, so bootstrap packages re-import and stamp their maps.
+The SNOMED CT association-refset maps a native importer stored earlier are ranked
+owner by a one-time backfill. A map still `NULL` afterwards came from outside both:
+REST or a bundle (ranked unknown when written today), or a package imported by hand
+with `hts import`, which regains its rank when it is imported again.
+Reading `NULL` as owner would let a legacy unattributed map answer beside a package's
+own map.
+
 ### Tests
 
 - `validate_code_version_current_resolves_loaded_edition` (SQLite integration test)
+
+### HL7 v2 tables importer rows stay unknown (issue #3159)
+
+The native importers that load a publisher's own distribution rank their CodeSystems
+`0` (`NATIVE_OWNED_SYSTEMS` in `src/import/mod.rs`). The HL7 v2 tables importer
+(`hts import <file> --format hl7-v2-tables`) is left out on purpose: it writes
+`http://terminology.hl7.org/CodeSystem/v2-<table>` with version `current` through the
+plain bundle path, so its rows are `1` `AUTHORITY_UNKNOWN`, and the one-time backfill
+for native importers does not promote them. That canonical base belongs to the THO
+package (`hl7.terminology`, `hl7.terminology.r4`, `hl7.terminology.r5`), whose own
+copies of these CodeSystems are ranked `0`.
+
+**These rows are not protected.** They have the rank of any unattributed import, so:
+
+- an unattributed import (`POST /import`, a bundle file) of the same
+  `(url, version)` (`…/v2-<table>|current`) replaces their content;
+- an unattributed import of the same URL under another version adds a second rank-`1`
+  row, and an unversioned read then falls through to the version tier, so a version
+  string that sorts above `current` answers.
+
+**On a server that also loads THO, THO's rows win.** THO publishes these CodeSystems
+under its own version strings rather than `current`, so the two sources give two rows
+for one URL. (Were the versions equal, the sources would share one row, and THO would
+hold it: its import outranks the importer's, and the authority check refuses the
+importer's later writes.) An unversioned `$lookup` / `$validate-code`, and
+`version=current` (which takes the first row in precedence order rather than matching
+the string), order the rows by `cs_precedence_order_by`: when both rows are `complete` and have concepts, THO's rank
+`0` beats the importer's rank `1`. Only where THO's copy of a table is not `complete`
+or has no concepts does the importer's row answer, through the content and
+has-concepts tiers. A read pinned to another version still returns that version.
+
+**A default deployment has no importer rows.** The bundled seed
+(`crates/hts/scripts/download-bundled-terminologies.sh`, baked into the release archive
+and the Docker image, where `HTS_BOOTSTRAP_DIR=/app/terminology-data`) ships the three
+THO packages and no separate v2 tables file: the v2 tables come from THO, at rank `0`.
+Bootstrap sync also never selects this importer, because format auto-detection has no
+rule for `hl7-v2-tables`; the importer only runs on an explicit `--format
+hl7-v2-tables`. A server started without `HTS_BOOTSTRAP_DIR` loads neither.
 
 ---
 
@@ -264,6 +340,12 @@ IG Publisher validates Library `contentType` bindings by POSTing to
 `ValueSet/$validate-code` with:
 
 - **`code`** (bare code, no `system`) — e.g. `text/cql`, `application/elm+json`
+  together with `inferSystem=true`, which the HL7 validator sends for a
+  `code` element (checked in the terminology client of validator 7.0.10: it
+  sends a `coding`, or a `code` with `inferSystem=true`, never a bare code).
+  A bare `code` with neither `system` nor `inferSystem=true`
+  is refused with 400, as the terminology ecosystem IG requires (#4128): the
+  server cannot tell what code system the code is from.
 - **`valueSet`** — inline copy of the core `mimetypes` ValueSet from the FHIR
   package (compose: `include[{ system: urn:ietf:bcp:13 }]`)
 - **No top-level `url` parameter** — triggers the inline ValueSet path
@@ -306,7 +388,8 @@ curl -s -X POST 'http://127.0.0.1:9091/ValueSet/$validate-code' \
   -H 'Content-Type: application/fhir+json' \
   -d '{"resourceType":"Parameters","parameter":[
     {"name":"url","valueUri":"http://hl7.org/fhir/ValueSet/mimetypes"},
-    {"name":"code","valueCode":"text/cql"}
+    {"name":"code","valueCode":"text/cql"},
+    {"name":"inferSystem","valueBoolean":true}
   ]}'
 
 # Inline — Publisher Library contentType shape (no url param)
@@ -314,6 +397,7 @@ curl -s -X POST 'http://127.0.0.1:9091/ValueSet/$validate-code' \
   -H 'Content-Type: application/fhir+json' \
   -d '{"resourceType":"Parameters","parameter":[
     {"name":"code","valueCode":"text/cql"},
+    {"name":"inferSystem","valueBoolean":true},
     {"name":"valueSet","resource":{
       "resourceType":"ValueSet",
       "url":"http://hl7.org/fhir/ValueSet/mimetypes",

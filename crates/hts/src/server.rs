@@ -24,7 +24,7 @@
 //! handler from capturing requests that end with an operation suffix.
 
 use crate::operations::batch::batch_handler;
-use crate::operations::batch_validate::vs_batch_validate_handler;
+use crate::operations::batch_validate::{cs_batch_validate_handler, vs_batch_validate_handler};
 use axum::extract::DefaultBodyLimit;
 use axum::{
     Router,
@@ -64,6 +64,7 @@ use crate::operations::validate_code::{
     get_validate_code_handler, get_vs_validate_by_id, get_vs_validate_code_handler,
     validate_code_handler, vs_validate_by_id_post, vs_validate_code_handler,
 };
+use crate::slots::SLOT_WAIT;
 use crate::state::AppState;
 use crate::traits::TerminologyBackend;
 
@@ -77,6 +78,14 @@ use crate::traits::TerminologyBackend;
 /// compatible method routers per path.
 async fn root_redirect() -> Response {
     Redirect::permanent("/ui/hts").into_response()
+}
+
+/// `state` with the request limits of `config`.
+fn configured<B>(config: &HtsConfig, state: AppState<B>) -> AppState<B>
+where
+    B: TerminologyBackend,
+{
+    state.with_batch_slots(config.batch_slots as usize, SLOT_WAIT)
 }
 
 /// Build the Axum application router with all middleware and routes.
@@ -93,7 +102,17 @@ pub fn create_app<B>(config: &HtsConfig, state: AppState<B>) -> Router
 where
     B: TerminologyBackend + BundleImportBackend + Clone,
 {
+    let state = configured(config, state);
     let cors = build_cors(config);
+
+    let allowed_hosts = crate::allowed_hosts::from_settings(&config.host, &config.allowed_hosts);
+    if !allowed_hosts.is_enforced() && config.allowed_hosts.trim().is_empty() {
+        tracing::warn!(
+            host = %config.host,
+            "The Host header of requests is not checked on this bind address; \
+             set HTS_ALLOWED_HOSTS to the names this server is reached by"
+        );
+    }
 
     if state.max_expansion_size_ceiling < state.max_expansion_size {
         tracing::warn!(
@@ -165,7 +184,10 @@ where
             // Starts empty; the Home page's own 15 s poll fills it.
             metrics_ring: Default::default(),
         });
-        Some(helios_hts_ui::router(ui_state))
+        Some(helios_hts_ui::router_with_frame_ancestors(
+            ui_state,
+            &ui_frame_ancestors(std::env::var("HTS_UI_FRAME_ANCESTORS").ok().as_deref()),
+        ))
     } else {
         None
     };
@@ -185,6 +207,10 @@ where
         .route(
             "/CodeSystem/$validate-code",
             get(get_validate_code_handler::<B>).post(validate_code_handler::<B>),
+        )
+        .route(
+            "/CodeSystem/$batch-validate-code",
+            post(cs_batch_validate_handler::<B>),
         )
         .route(
             "/CodeSystem/$subsumes",
@@ -210,6 +236,9 @@ where
             "/ConceptMap/$translate",
             get(get_translate_handler::<B>).post(translate_handler::<B>),
         )
+        // `$closure` is a system-level operation ([base]/$closure); the
+        // narrative of the specification posts it to ConceptMap as well.
+        .route("/$closure", post(closure_handler::<B>))
         .route("/ConceptMap/$closure", post(closure_handler::<B>))
         // ── Resource CRUD + Search ────────────────────────────────────────────────
         // GET /CodeSystem searches; POST /CodeSystem creates.
@@ -308,6 +337,14 @@ where
         router
     };
 
+    // `HTS_API_TOKEN`: writes, the UI import included, need the bearer token.
+    let router = match crate::api_token::ApiToken::from_config(config.api_token.as_deref()) {
+        Some(token) => router.layer(axum::middleware::from_fn(move |request, next| {
+            crate::api_token::require_for_writes(token.clone(), request, next)
+        })),
+        None => router,
+    };
+
     router
         // Raise the body-size limit from axum's 2 MiB default to the
         // configured ceiling. The decompression layer below replaces the
@@ -322,6 +359,16 @@ where
         .layer(CompressionLayer::new())
         // Observability: `/metrics` (state-free) + per-request metrics/trace span.
         .merge(helios_observability::metrics::router())
+        // Refuse a request addressed to a host this server does not answer
+        // to, on every route, `/ui` and `/metrics` included.
+        .layer(axum::middleware::from_fn(move |request, next| {
+            crate::allowed_hosts::refuse_unknown_hosts(allowed_hosts.clone(), request, next)
+        }))
+        // A panic in a handler is answered with 500 and an OperationOutcome
+        // instead of a closed connection; the layers below see that 500.
+        .layer(axum::middleware::from_fn(
+            helios_observability::panics::catch_panic,
+        ))
         .layer(axum::middleware::from_fn(
             helios_observability::middleware::track,
         ))
@@ -338,6 +385,23 @@ where
             TraceLayer::new_for_http()
                 .make_span_with(helios_observability::middleware::request_span),
         )
+}
+
+/// The pages allowed to show the UI inside a frame, from the value of
+/// `HTS_UI_FRAME_ANCESTORS`: nobody when it is unset or empty, otherwise
+/// `self` and the exact origins it lists. A list with an entry that is
+/// neither is refused as a whole, with a warning, and nobody may frame the UI.
+fn ui_frame_ancestors(setting: Option<&str>) -> helios_hts_ui::FrameAncestors {
+    match helios_hts_ui::FrameAncestors::parse(setting.unwrap_or_default()) {
+        Ok(policy) => policy,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "HTS_UI_FRAME_ANCESTORS is not a list of origins; no page may frame the UI"
+            );
+            helios_hts_ui::FrameAncestors::none()
+        }
+    }
 }
 
 /// Recursively size a directory in bytes. Small utility used at HTS-UI
@@ -420,5 +484,50 @@ fn build_cors(config: &HtsConfig) -> CorsLayer {
                 header::AUTHORIZATION,
                 header::CONTENT_ENCODING,
             ])
+    }
+}
+
+#[cfg(test)]
+mod ui_frame_ancestors_tests {
+    use super::ui_frame_ancestors;
+
+    #[test]
+    fn nobody_may_frame_the_ui_unless_the_setting_lists_an_origin() {
+        assert!(ui_frame_ancestors(None).is_none());
+        assert!(ui_frame_ancestors(Some("")).is_none());
+        assert_eq!(
+            ui_frame_ancestors(Some("https://portal.example.org")).content_security_policy(),
+            "frame-ancestors https://portal.example.org"
+        );
+    }
+
+    #[test]
+    fn a_setting_with_a_bad_entry_lets_nobody_frame_the_ui() {
+        assert!(ui_frame_ancestors(Some("self, *")).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod configured_tests {
+    use super::configured;
+    use crate::backends::sqlite::SqliteTerminologyBackend;
+    use crate::config::HtsConfig;
+    use crate::state::AppState;
+
+    #[tokio::test]
+    async fn the_batch_slots_follow_the_setting() {
+        for slots in [1, 6] {
+            let config = HtsConfig {
+                batch_slots: slots,
+                ..HtsConfig::default()
+            };
+            let backend = SqliteTerminologyBackend::in_memory().unwrap();
+            let state = configured(&config, AppState::new(backend));
+            let held: Vec<_> = (0..slots)
+                .map(|_| state.batch_slots().try_acquire().expect("a free slot"))
+                .collect();
+            assert!(state.batch_slots().try_acquire().is_none());
+            drop(held);
+        }
     }
 }

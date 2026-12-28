@@ -98,7 +98,7 @@ pub mod writer;
 
 // Re-export main types
 pub use chain_resolver::{
-    ChainHopGuard, ChainResolveOptions, TerminologyExpander, TerminologyExpansion,
+    ChainHopGuard, ChainResolveOptions, TerminologyExpander, TerminologyExpansion, chain_hop_types,
     query_has_chains, resolve_chains, resolve_chains_with,
 };
 pub use composite_value::validate_composite_values;
@@ -124,8 +124,8 @@ pub use implied_system::{
     NO_TOKEN_SYSTEM, implied_code_system, narrow_implied_code_systems,
     narrow_parameter_implied_code_systems,
 };
-pub use in_resolver::{query_has_in, resolve_in};
-pub use list_resolver::{query_has_list, resolve_list};
+pub use in_resolver::{query_has_in, resolve_in, resolve_in_with};
+pub use list_resolver::{MembershipGuard, query_has_list, resolve_list, resolve_list_with};
 pub use loader::SearchParameterLoader;
 pub use metadata_modifier::reject_unsupported_metadata_modifier;
 pub use numeric_value::{
@@ -134,7 +134,8 @@ pub use numeric_value::{
 };
 pub use range::{
     Cmp, QUANTITY_OPEN_HIGH, QUANTITY_OPEN_LOW, QuantityBound, QuantityIntervalPredicate,
-    approx_range, canonical_range, implicit_precision, implicit_range, quantity_interval_predicate,
+    approx_range, canonical_range, implicit_precision, implicit_range,
+    mapped_quantity_interval_predicate, quantity_interval_predicate,
 };
 pub use registry::{
     RegistryUpdate, SearchParameterDefinition, SearchParameterRegistry, SearchParameterSource,
@@ -153,9 +154,45 @@ pub use seeder::{
 pub use tenant_registries::{StoredParamLoader, TenantSearchRegistries};
 pub use text_fold::fold_text;
 pub use type_qualifier::ResourceTypeScope;
-pub use uri::compute_parent_uris;
+pub use uri::{
+    MAX_ABOVE_VALUE_BYTES, MAX_PARENT_URIS, compute_parent_uris, validate_uri_above_values,
+};
 pub use value_parser::{
     EMPTY_VALUE_REASON, has_empty_value, modifier_requires_terminology, param_requires_terminology,
     parse_typed_values, split_unescaped_commas, validate_modifier, validate_value_presence,
 };
 pub use writer::SearchIndexWriter;
+
+/// Returns the `resource_type` scope entries that must be marked dirty in
+/// `search_index_dirty` when a `SearchParameter` resource is created, updated,
+/// deleted, restored, or purged.
+///
+/// Any `SearchParameter` targeting `Resource`, `DomainResource`, an empty/missing
+/// `base` array, or non-string `base` entries marks `"*"` (tenant-wide);
+/// otherwise each distinct concrete `base` type is returned.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn search_parameter_dirty_types(resource: &serde_json::Value) -> Vec<String> {
+    let Some(bases) = resource.get("base").and_then(serde_json::Value::as_array) else {
+        return vec!["*".to_string()];
+    };
+    if bases.is_empty() {
+        return vec!["*".to_string()];
+    }
+    let mut out = Vec::with_capacity(bases.len());
+    for entry in bases {
+        let Some(base) = entry.as_str() else {
+            return vec!["*".to_string()];
+        };
+        if base.is_empty() || base == "Resource" || base == "DomainResource" {
+            return vec!["*".to_string()];
+        }
+        if !out.iter().any(|existing: &String| existing == base) {
+            out.push(base.to_string());
+        }
+    }
+    if out.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        out
+    }
+}

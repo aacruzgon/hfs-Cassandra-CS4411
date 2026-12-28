@@ -15,8 +15,15 @@ jobs:
   deploy:
     name: ${{ inputs.server }}
     # Deploy alone: the org deploy runner is registered with --no-default-labels,
-    # so no [self-hosted, ...] CI job can land on it.
+    # so no [self-hosted, ...] CI job lands on it by accident. The label is not
+    # an access control: any workflow file can name it. What keeps other jobs
+    # off this runner is its org runner group ("deploy"), which must be
+    # restricted to the repositories and workflows that deploy.
     runs-on: [Deploy]
+    # Holds DEPLOY_SSH_KEY (see the deploy step). Its protection rules are set
+    # in the repository settings: allow only `v*` tags to deploy, and add
+    # required reviewers if a release should wait for one.
+    environment: deploy
     steps:
       # Resolve the asset here, but download it with curl: the archive is ~1 GB,
       # and getReleaseAsset buffers the whole body in Node (twice, with
@@ -91,20 +98,56 @@ jobs:
           # variable name (FHIRPATH_/SOF_/HFS_TERMINOLOGY_SERVER); sof and hfs propagate
           # theirs into the embedded FHIRPath engine. Since #217 there is no built-in
           # default, so an unset value is not a fallback -- %terminologies, memberOf,
-          # subsumes and the :in/:not-in search modifiers all fail outright.
+          # subsumes and the :in and token :below/:above search modifiers all fail outright.
           # HTS serves operations at the root of its base URL: no /r4 or /r5 segment.
           TERMINOLOGY_SERVER_URL: https://hts.heliossoftware.com
           # LLM provider key for hfs natural-language search. Only the hfs leg receives
           # it. It is never written into the unit file (world-readable, and echoed by
           # `systemctl show`); see the EnvironmentFile step below.
           HFS_NL_SEARCH_API_KEY: ${{ inputs.server == 'hfs' && secrets.HFS_NL_SEARCH_API_KEY || '' }}
+          # Shared bearer token for the hts routes that change terminology content
+          # (#3708). Only the hts leg receives it, and like the key above it goes
+          # to a root-only EnvironmentFile, never into the unit file.
+          HTS_API_TOKEN: ${{ inputs.server == 'hts' && secrets.HTS_API_TOKEN || '' }}
+          # Shared bearer tokens for sof-server and fhirpath-server (#3710), each
+          # given to its own leg only and written to a root-only EnvironmentFile.
+          # Both are optional. A browser client that calls the server directly
+          # cannot hold a token, so leave a secret unset for a server such a
+          # client uses.
+          SOF_SERVER_API_TOKEN: ${{ inputs.server == 'sof-server' && secrets.SOF_SERVER_API_TOKEN || '' }}
+          FHIRPATH_SERVER_API_TOKEN: ${{ inputs.server == 'fhirpath-server' && secrets.FHIRPATH_SERVER_API_TOKEN || '' }}
+          # The private key the deploy hosts trust, as a secret of the `deploy`
+          # environment, so only a job that passes that environment's rules can
+          # read it. Optional while the hosts still trust the runner's own key:
+          # unset, ssh falls back to that key. Once this is set and works,
+          # remove the runner's key from the hosts' authorized_keys.
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
-          # Define SSH command with proper options (runner's own key is trusted by targets)
-          SSH_CMD="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $DEPLOY_PORT $DEPLOY_USER@$DEPLOY_HOST"
-          SCP_CMD="scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P $DEPLOY_PORT"
+          SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+          if [ -n "$DEPLOY_SSH_KEY" ]; then
+            KEY_FILE=$(mktemp "$RUNNER_TEMP/deploy-key.XXXXXX")
+            trap 'rm -f "$KEY_FILE"' EXIT
+            printf '%s\n' "$DEPLOY_SSH_KEY" > "$KEY_FILE"
+            SSH_OPTS="$SSH_OPTS -i $KEY_FILE -o IdentitiesOnly=yes"
+          fi
+          SSH_CMD="ssh $SSH_OPTS -p $DEPLOY_PORT $DEPLOY_USER@$DEPLOY_HOST"
+          SCP_CMD="scp $SSH_OPTS -P $DEPLOY_PORT"
 
-          # Create deployment directory on remote
-          $SSH_CMD "sudo mkdir -p /opt/$SERVER_NAME"
+          # The server runs as its own system account, not as the deploy
+          # account: the deploy account has sudo on this host, so a server
+          # running as it would be one `sudo` away from root. The account has
+          # no shell, no home and no sudo rights.
+          SERVICE_USER="$SERVER_NAME"
+          # The binary lives outside the working directory, in a root-owned
+          # one, so the server cannot replace the program it is started from.
+          BIN_DIR="/usr/local/lib/$SERVER_NAME"
+
+          # Create the working and binary directories on remote
+          $SSH_CMD "sudo mkdir -p /opt/$SERVER_NAME $BIN_DIR && sudo chown root:root $BIN_DIR && sudo chmod 0755 $BIN_DIR"
+
+          # Create the service account (first deploy only)
+          $SSH_CMD "id -u $SERVICE_USER > /dev/null 2>&1 || \
+                    sudo useradd --system --user-group --no-create-home --home-dir /opt/$SERVER_NAME --shell /usr/sbin/nologin $SERVICE_USER"
 
           # Stop existing service (if running)
           $SSH_CMD "sudo systemctl stop $SERVER_NAME || true"
@@ -119,9 +162,14 @@ jobs:
             $SSH_CMD "sudo rm -f /opt/$SERVER_NAME/data/hts.db /opt/$SERVER_NAME/data/hts.db-wal /opt/$SERVER_NAME/data/hts.db-shm"
           fi
 
-          # Backup current version
-          $SSH_CMD "sudo cp /opt/$SERVER_NAME/$SERVER_NAME \
-             /opt/$SERVER_NAME/$SERVER_NAME.backup || true"
+          # Backup current version. Up to v0.2.13 the binary was in the
+          # working directory; the first deploy after that moves it out.
+          $SSH_CMD "if sudo test -f $BIN_DIR/$SERVER_NAME; then
+            sudo install -o root -g root -m 0755 $BIN_DIR/$SERVER_NAME $BIN_DIR/$SERVER_NAME.backup
+          elif sudo test -f /opt/$SERVER_NAME/$SERVER_NAME; then
+            sudo install -o root -g root -m 0755 /opt/$SERVER_NAME/$SERVER_NAME $BIN_DIR/$SERVER_NAME.backup
+          fi
+          sudo rm -f /opt/$SERVER_NAME/$SERVER_NAME /opt/$SERVER_NAME/$SERVER_NAME.backup"
 
           # Copy new binary to remote
           $SCP_CMD $SERVER_NAME $DEPLOY_USER@$DEPLOY_HOST:/tmp/
@@ -137,67 +185,120 @@ jobs:
             $SCP_CMD -r terminology-data $DEPLOY_USER@$DEPLOY_HOST:/tmp/hts-terminology-data
           fi
 
-          # Move binary to final location and set permissions
-          $SSH_CMD "sudo mv /tmp/$SERVER_NAME /opt/$SERVER_NAME/ && \
-                    sudo chown $DEPLOY_USER:$DEPLOY_USER /opt/$SERVER_NAME/$SERVER_NAME && \
-                    sudo chmod +x /opt/$SERVER_NAME/$SERVER_NAME"
+          # Install the binary root-owned: the service account can run it but
+          # not change it.
+          $SSH_CMD "sudo install -o root -g root -m 0755 /tmp/$SERVER_NAME $BIN_DIR/$SERVER_NAME && \
+                    rm -f /tmp/$SERVER_NAME"
 
           # Deploy data directory if present
           $SSH_CMD "if [ -d /tmp/hfs-data ]; then
             sudo rm -rf /opt/$SERVER_NAME/data
             sudo mv /tmp/hfs-data /opt/$SERVER_NAME/data
-            sudo chown -R $DEPLOY_USER:$DEPLOY_USER /opt/$SERVER_NAME/data
           fi"
 
           # Deploy bundled terminology distributions (hts) for bootstrap-on-startup
           $SSH_CMD "if [ -d /tmp/hts-terminology-data ]; then
             sudo rm -rf /opt/$SERVER_NAME/terminology-data
             sudo mv /tmp/hts-terminology-data /opt/$SERVER_NAME/terminology-data
-            sudo chown -R $DEPLOY_USER:$DEPLOY_USER /opt/$SERVER_NAME/terminology-data
           fi"
 
-          # Ensure the directory is owned by deploy user so the service can write data files (e.g. fhir.db)
-          $SSH_CMD "sudo chown $DEPLOY_USER:$DEPLOY_USER /opt/$SERVER_NAME"
+          # The working directory and all of it belong to the service account,
+          # so the server can write its data files (e.g. fhir.db, exports).
+          # Recursive: it also takes over what earlier releases left there
+          # owned by the deploy account.
+          $SSH_CMD "sudo chown -R $SERVICE_USER:$SERVICE_USER /opt/$SERVER_NAME"
+
+          # Replace one NAME=value line of /etc/<dir>/<dir>.env, a root-only
+          # EnvironmentFile. The value goes over stdin, so it is in no command
+          # line; the other lines of the file are kept, and the new file is
+          # renamed over the old one so a failed write leaves the old file.
+          # usage: write_env_secret <dir> <NAME> <value>
+          write_env_secret() {
+            printf '%s=%s\n' "$2" "$3" | \
+              $SSH_CMD "sudo sh -c 'set -e; umask 077; mkdir -p /etc/$1; cd /etc/$1; touch $1.env; { cat; sed /^$2=/d $1.env; } > $1.env.new; mv $1.env.new $1.env'"
+          }
 
           # Build the systemd unit definition for this server
           if [ "$SERVER_NAME" = "fhirpath-server" ]; then
             SERVICE_DESCRIPTION="FHIRPath Server"
-            SERVICE_EXEC_START="/opt/$SERVER_NAME/$SERVER_NAME --host 0.0.0.0"
-            SERVICE_ENV="Environment=\"FHIRPATH_SERVER_HOST=0.0.0.0\"\nEnvironment=\"FHIRPATH_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\""
+            SERVICE_EXEC_START="$BIN_DIR/$SERVER_NAME --host 0.0.0.0"
+            SERVICE_ENV="Environment=\"FHIRPATH_SERVER_HOST=0.0.0.0\"\nEnvironment=\"FHIRPATH_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\"\nEnvironmentFile=-/etc/fhirpath-server/fhirpath-server.env"
+
+            # With the secret set every route but /health and /metrics needs the
+            # token. With it unset the file is left alone and, with no token at
+            # all, the server answers any caller and logs a warning at startup.
+            if [ -n "$FHIRPATH_SERVER_API_TOKEN" ]; then
+              write_env_secret fhirpath-server FHIRPATH_SERVER_API_TOKEN "$FHIRPATH_SERVER_API_TOKEN"
+            fi
           elif [ "$SERVER_NAME" = "sof-server" ]; then
             SERVICE_DESCRIPTION="SQL-on-FHIR Server"
-            SERVICE_EXEC_START="/opt/$SERVER_NAME/$SERVER_NAME --host 0.0.0.0"
-            SERVICE_ENV="Environment=\"SOF_SERVER_HOST=0.0.0.0\"\nEnvironment=\"SOF_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\""
+            SERVICE_EXEC_START="$BIN_DIR/$SERVER_NAME --host 0.0.0.0"
+            SERVICE_ENV="Environment=\"SOF_SERVER_HOST=0.0.0.0\"\nEnvironment=\"SOF_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\"\nEnvironmentFile=-/etc/sof-server/sof-server.env"
+
+            # As for fhirpath-server above. sof-server reads what
+            # SOF_SERVER_SOURCE_PREFIXES lists with the server's own credentials.
+            if [ -n "$SOF_SERVER_API_TOKEN" ]; then
+              write_env_secret sof-server SOF_SERVER_API_TOKEN "$SOF_SERVER_API_TOKEN"
+            fi
           elif [ "$SERVER_NAME" = "hfs" ]; then
             SERVICE_DESCRIPTION="Helios FHIR Server"
-            SERVICE_EXEC_START="/opt/$SERVER_NAME/$SERVER_NAME --host 0.0.0.0"
+            SERVICE_EXEC_START="$BIN_DIR/$SERVER_NAME --host 0.0.0.0"
+            # Authentication is off by design (#2742). This instance is a public
+            # demo with no real data: its database is wiped on every deploy and
+            # reseeded with the test corpus below. HFS enforces no access control
+            # here; any restriction belongs to the reverse proxy in front of
+            # HFS_PUBLIC_URL. Do not copy this unit for a deployment that holds
+            # real data. To turn auth on here, add
+            # HFS_AUTH_ENABLED=true and the other HFS_AUTH_* settings to
+            # /etc/hfs/hfs.env (kept across deploys, see below) and give the seed
+            # step a bearer token, or its unauthenticated $bulk-submit gets 401.
             # HFS_SUBSCRIPTIONS_ENABLED is off by default; the release binary is built
             # with --all-features, so the `subscriptions` feature is already compiled in.
             SERVICE_ENV="Environment=\"HFS_SERVER_HOST=0.0.0.0\"\nEnvironment=\"HFS_BASE_URL=${HFS_PUBLIC_URL}\"\nEnvironment=\"HFS_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\"\nEnvironment=\"HFS_SUBSCRIPTIONS_ENABLED=true\"\nEnvironment=\"HFS_NL_SEARCH_MODEL=claude-opus-4-8\"\nEnvironmentFile=-/etc/hfs/hfs.env"
 
             # Secrets live in a root-only EnvironmentFile, fed over stdin so the key
-            # never appears in a command line, the unit file, or the repo. With the
-            # secret unset the file is left alone, so a hand-managed key on the server
-            # survives deploys; the leading "-" above makes a missing file non-fatal.
+            # never appears in a command line, the unit file, or the repo. Only the
+            # HFS_NL_SEARCH_API_KEY line is replaced: other lines, such as HFS_AUTH_*
+            # set by the operator, are kept. The new file is renamed over the old one,
+            # so a failed write leaves the old file in place. With the secret unset the
+            # file is left alone, so a hand-managed key on the server survives deploys;
+            # the leading "-" above makes a missing file non-fatal.
             if [ -n "$HFS_NL_SEARCH_API_KEY" ]; then
               printf 'HFS_NL_SEARCH_API_KEY=%s\n' "$HFS_NL_SEARCH_API_KEY" | \
-                $SSH_CMD "sudo sh -c 'umask 077; mkdir -p /etc/hfs; cat > /etc/hfs/hfs.env'"
+                $SSH_CMD "sudo sh -c 'set -e; umask 077; mkdir -p /etc/hfs; cd /etc/hfs; touch hfs.env; { cat; sed /^HFS_NL_SEARCH_API_KEY=/d hfs.env; } > hfs.env.new; mv hfs.env.new hfs.env'"
             fi
           elif [ "$SERVER_NAME" = "hts" ]; then
             SERVICE_DESCRIPTION="Helios Terminology Server"
             # hts uses a subcommand CLI: host/port/db flags live under `run`
             # (top-level `hts` only takes an optional subcommand), unlike the
             # other servers which accept --host at the top level.
-            SERVICE_EXEC_START="/opt/$SERVER_NAME/$SERVER_NAME run --host 0.0.0.0"
+            SERVICE_EXEC_START="$BIN_DIR/$SERVER_NAME run --host 0.0.0.0"
             # SQLite backend (default); DB lives under the service WorkingDirectory (/opt/hts/data/hts.db).
             # HTS_BOOTSTRAP_DIR points at the bundled terminology distributions so
             # the server auto-imports them on startup (idempotent via the
             # bootstrap_imports ledger, which the DB reset above clears each deploy).
-            SERVICE_ENV="Environment=\"HTS_SERVER_HOST=0.0.0.0\"\nEnvironment=\"HTS_STORAGE_BACKEND=sqlite\"\nEnvironment=\"HTS_DATABASE_URL=/opt/$SERVER_NAME/data/hts.db\"\nEnvironment=\"HTS_BOOTSTRAP_DIR=/opt/$SERVER_NAME/terminology-data\""
+            SERVICE_ENV="Environment=\"HTS_SERVER_HOST=0.0.0.0\"\nEnvironment=\"HTS_STORAGE_BACKEND=sqlite\"\nEnvironment=\"HTS_DATABASE_URL=/opt/$SERVER_NAME/data/hts.db\"\nEnvironment=\"HTS_BOOTSTRAP_DIR=/opt/$SERVER_NAME/terminology-data\"\nEnvironmentFile=-/etc/hts/hts.env"
+
+            # With the HTS_API_TOKEN secret set, resource writes and POST /import
+            # need the token; reads stay open. With it unset the file is left
+            # alone, so a token set by hand on the server survives deploys, and
+            # with no token at all every route stays open (hts logs a warning at
+            # startup). The bootstrap import below reads local files and needs
+            # no token.
+            if [ -n "$HTS_API_TOKEN" ]; then
+              write_env_secret hts HTS_API_TOKEN "$HTS_API_TOKEN"
+            fi
           fi
 
           # Always (re)write the unit so env changes (e.g. HTS_BOOTSTRAP_DIR)
           # are reconciled on every deploy rather than only on first install.
+          #
+          # The sandbox: the server cannot gain privileges through setuid
+          # programs such as sudo (NoNewPrivileges), sees the whole file system
+          # read-only except its working directory (ProtectSystem=strict with
+          # ReadWritePaths), and has a /tmp of its own (PrivateTmp). A path
+          # outside /opt/<server> that the server must write, for example one
+          # set in /etc/<server>/<server>.env, needs its own ReadWritePaths.
           $SSH_CMD "sudo tee /etc/systemd/system/$SERVER_NAME.service > /dev/null <<EOF
           [Unit]
           Description=$SERVICE_DESCRIPTION
@@ -205,12 +306,16 @@ jobs:
 
           [Service]
           Type=simple
-          User=$DEPLOY_USER
-          Group=$DEPLOY_USER
+          User=$SERVICE_USER
+          Group=$SERVICE_USER
           WorkingDirectory=/opt/$SERVER_NAME
           ExecStart=$SERVICE_EXEC_START
           Restart=always
           RestartSec=5
+          NoNewPrivileges=yes
+          ProtectSystem=strict
+          ReadWritePaths=/opt/$SERVER_NAME
+          PrivateTmp=yes
           $(echo -e "$SERVICE_ENV")
 
           [Install]
@@ -238,7 +343,9 @@ jobs:
       # Consumer: it fetches the manifest and its NDJSON files from S3 itself,
       # so this only kicks the submission off. The corpus is ~19M resources and
       # ingests for hours, so the job does not wait for it to finish; follow it
-      # with POST /$bulk-submit-status or on the UI's Import page.
+      # with POST /$bulk-submit-status or on the UI's Import page. The POST
+      # carries no credential because the public demo runs with auth off by
+      # design (see the hfs unit above).
       - name: Seed hfs via $bulk-submit
         if: inputs.server == 'hfs'
         env:

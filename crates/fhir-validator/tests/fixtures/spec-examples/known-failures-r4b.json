@@ -1305,100 +1305,28 @@
       "reason": "Genuine defect in the published example, not an engine bug: it declares `meta.profile` `shareablecodesystem`/`shareablevalueset` and omits an element that profile requires (a few also omit base-required `status`)."
     },
     {
-      "file": "observation-example-bloodpressure-cancel.json",
+      "file": "devicemetric-example.json",
       "issues": 1,
       "kinds": [
-        "slice-cardinality"
+        "reference-target"
       ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
+      "reason": "Genuine defect in the published example, not an engine bug: `DeviceMetric.parent` points to type DeviceDefinition, and the element allows only Device. Reported since #3612 enforces reference target types."
     },
     {
-      "file": "observation-example-bloodpressure-dar.json",
-      "issues": 1,
+      "file": "evidencevariable-example-Wardlaw2014Analysis1.16.3EvidenceSet.json",
+      "issues": 6,
       "kinds": [
-        "slice-cardinality"
+        "reference-target"
       ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
+      "reason": "Genuine defect in the published example, not an engine bug: `EvidenceVariable.characteristic.definitionReference` points to type Evidence, and the element allows only Group, EvidenceVariable. Reported since #3612 enforces reference target types."
     },
     {
-      "file": "observation-example-bloodpressure.json",
+      "file": "observation-example-clinical-gender.json",
       "issues": 1,
       "kinds": [
-        "slice-cardinality"
+        "reference-target"
       ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-bmi.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-body-height.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-body-length.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-body-temperature.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-head-circumference.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-heart-rate.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-respiratory-rate.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-satO2.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
-    },
-    {
-      "file": "observation-example-vitals-panel.json",
-      "issues": 1,
-      "kinds": [
-        "slice-cardinality"
-      ],
-      "reason": "Documented engine limitation: only `pattern` slice discriminators are evaluated, so a value-based slice matches nothing and its minimum is reported as unmet (the vital-signs `Observation.category` slice; the examples do carry `category`)."
+      "reason": "Genuine defect in the published example, not an engine bug: `Observation.performer` points to type Encounter, and the element allows only Practitioner, PractitionerRole, Organization, CareTeam, Patient, RelatedPerson. Reported since #3612 enforces reference target types."
     },
     {
       "file": "questionnaireresponse-extensions-QuestionnaireResponse-item-subject.json",

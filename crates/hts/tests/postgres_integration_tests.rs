@@ -561,6 +561,118 @@ async fn lookup_display_language_preferred() {
 }
 
 #[tokio::test]
+async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
+    let backend = fresh_backend().await;
+    let cs_url = format!("{}cs", base_url!("lkp-rel"));
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let bundle = serde_json::json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [{
+            "resource": {
+                "resourceType": "CodeSystem",
+                "id": format!("cs-{uid}"),
+                "url": cs_url,
+                "language": "en",
+                "version": "1.0",
+                "status": "active",
+                "content": "complete",
+                "concept": [{
+                    "code": "parent",
+                    "display": "Parent",
+                    "designation": [
+                        {"language": "es", "value": "Padre"},
+                        {"language": "de", "value": "Eltern"}
+                    ],
+                    "concept": [{
+                        "code": "middle",
+                        "display": "Middle",
+                        "designation": [{"language": "de", "value": "Mitte"}],
+                        "concept": [
+                            {
+                                "code": "child-a",
+                                "display": "Child A",
+                                "designation": [{"language": "de-CH", "value": "Kind A"}]
+                            },
+                            {
+                                "code": "child-b",
+                                "display": "Child B",
+                                "designation": [{"language": "es", "value": "Hijo B"}]
+                            }
+                        ]
+                    }]
+                }]
+            }
+        }]
+    });
+    backend
+        .import_bundle(&ctx(), &serde_json::to_vec(&bundle).unwrap())
+        .await
+        .expect("Seed import should succeed");
+
+    let tenant = ctx();
+    let lookup = |language: &str, properties: &[&str]| {
+        CodeSystemOperations::lookup(
+            &backend,
+            &tenant,
+            LookupRequest {
+                system: cs_url.clone(),
+                code: "middle".into(),
+                display_language: Some(language.into()),
+                properties: properties.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            },
+        )
+    };
+    let resp = lookup("de", &[]).await.unwrap();
+
+    assert_eq!(resp.display.as_deref(), Some("Mitte"));
+    assert_eq!(resp.default_display.as_deref(), Some("Middle"));
+    let descriptions: Vec<(&str, Option<&str>)> = resp
+        .properties
+        .iter()
+        .filter(|p| p.code == "parent" || p.code == "child")
+        .map(|p| (p.value.as_str(), p.description.as_deref()))
+        .collect();
+    assert_eq!(
+        descriptions,
+        [
+            ("parent", Some("Eltern")),
+            // A stored dialect of the language asked for.
+            ("child-a", Some("Kind A")),
+            // No German designation: the code system's display.
+            ("child-b", Some("Child B")),
+        ]
+    );
+
+    // A list of languages is tried in order, for each related code.
+    let listed = lookup("fr, es;q=0.9, de;q=0.5", &["parent", "child"])
+        .await
+        .unwrap();
+    let descriptions: Vec<(&str, Option<&str>)> = listed
+        .properties
+        .iter()
+        .map(|p| (p.value.as_str(), p.description.as_deref()))
+        .collect();
+    assert_eq!(
+        descriptions,
+        [
+            ("parent", Some("Padre")),
+            ("child-a", Some("Kind A")),
+            ("child-b", Some("Hijo B")),
+        ]
+    );
+    // Related codes are left out when `property` does not ask for them.
+    let inactive_only = lookup("de", &["inactive"]).await.unwrap();
+    assert!(
+        inactive_only
+            .properties
+            .iter()
+            .all(|p| p.code == "inactive")
+    );
+}
+
+#[tokio::test]
 async fn lookup_unknown_system_returns_not_found() {
     let backend = fresh_backend().await;
 
@@ -1507,8 +1619,8 @@ async fn expand_max_expansion_size_returns_too_costly() {
         .unwrap_err();
 
     assert!(
-        matches!(err, HtsError::TooCostly(_)),
-        "Should return TooCostly when expansion exceeds limit, got: {err:?}"
+        matches!(err, HtsError::ExpansionTooCostly(_)),
+        "Should return ExpansionTooCostly when expansion exceeds limit, got: {err:?}"
     );
 }
 
@@ -2039,8 +2151,29 @@ async fn translate_code_only_no_system() {
     let base = base_url!("tr-nosys");
     seed_concept_map(&backend, &base).await;
 
-    // No system filter — should still find the mapping
+    // A code without a code system: the map the request names says which
+    // code system it is in.
     let resp = ConceptMapOperations::translate(
+        &backend,
+        &ctx(),
+        TranslateRequest {
+            url: Some(format!("{base}cm")),
+            code: "100".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(resp.result, "the named map settles the code system");
+    assert_eq!(
+        resp.matches[0].source_system.as_deref(),
+        Some(format!("{base}src").as_str())
+    );
+
+    // Without a map either, the code names no concept (#4129; before, every
+    // map was searched for the code, whatever its code system).
+    let err = ConceptMapOperations::translate(
         &backend,
         &ctx(),
         TranslateRequest {
@@ -2049,110 +2182,87 @@ async fn translate_code_only_no_system() {
         },
     )
     .await
-    .unwrap();
-
-    assert!(
-        resp.result,
-        "Code-only lookup should find first matching mapping"
-    );
-    assert!(!resp.matches.is_empty());
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        helios_hts::error::HtsError::InvalidRequest(_)
+    ));
 }
 
-#[tokio::test]
-async fn closure_empty_input_returns_empty_map() {
-    let backend = fresh_backend().await;
-
-    let resp = ConceptMapOperations::closure(
-        &backend,
-        &ctx(),
-        ClosureRequest {
-            name: "empty-closure".into(),
-            concept: vec![],
-            version: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    let groups = resp
-        .concept_map
-        .as_ref()
-        .and_then(|cm| cm["group"].as_array())
-        .map(|g| g.len())
-        .unwrap_or(0);
-    assert_eq!(groups, 0, "Empty input should produce no groups");
+/// The entries of a `$closure` answer as (version, [(narrower, [broader…])…]).
+fn closure_entries(
+    resp: &helios_hts::types::ClosureResponse,
+    system: &str,
+) -> (u64, Vec<(String, Vec<String>)>) {
+    use helios_hts::types::CLOSURE_RELATION;
+    let map = serde_json::to_value(&resp.concept_map).unwrap();
+    assert_eq!(map["version"], resp.version.to_string());
+    let groups = map["group"].as_array().cloned().unwrap_or_default();
+    assert!(groups.len() <= 1, "{map}");
+    let elements = groups
+        .first()
+        .map(|group| {
+            assert_eq!(group["source"], system);
+            assert_eq!(group["target"], system);
+            group["element"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|element| {
+                    let targets = element["target"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|target| {
+                            assert_eq!(target[CLOSURE_RELATION.0], CLOSURE_RELATION.1);
+                            target["code"].as_str().unwrap().to_string()
+                        })
+                        .collect();
+                    (element["code"].as_str().unwrap().to_string(), targets)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (resp.version, elements)
 }
 
-#[tokio::test]
-async fn closure_unrelated_codes_produce_no_pairs() {
-    let backend = fresh_backend().await;
-    let (base, uid) = test_ctx!("cl-unrelated");
+/// `$closure` entries as written in a test: (narrower, [broader…]).
+type ClosurePairs<'a> = &'a [(&'a str, &'a [&'a str])];
 
+fn closure_pairs(pairs: ClosurePairs<'_>) -> Vec<(String, Vec<String>)> {
+    pairs
+        .iter()
+        .map(|(code, targets)| {
+            (
+                code.to_string(),
+                targets.iter().map(|t| t.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+fn closure_adding(name: &str, system: &str, codes: &[&str]) -> ClosureRequest {
+    ClosureRequest {
+        name: name.into(),
+        concept: codes
+            .iter()
+            .map(|code| CodingConcept {
+                system: system.into(),
+                code: (*code).into(),
+                display: None,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Imports the code system `{base}cs`: A > B > C, and D on its own.
+async fn seed_closure_hierarchy(backend: &PostgresTerminologyBackend, base: &str, uid: &str) {
     let bundle = serde_json::json!({
         "resourceType": "Bundle", "type": "collection",
         "entry": [{"resource": {
             "resourceType": "CodeSystem", "id": format!("cs-{uid}"),
-            "url": format!("{base}cs"), "name": "CLCS",
-            "status": "active", "content": "complete",
-            "concept": [
-                {"code": "A", "display": "A"},
-                {"code": "B", "display": "B"}
-            ]
-        }}]
-    });
-    backend
-        .import_bundle(&ctx(), &serde_json::to_vec(&bundle).unwrap())
-        .await
-        .unwrap();
-
-    let resp = ConceptMapOperations::closure(
-        &backend,
-        &ctx(),
-        ClosureRequest {
-            name: "unrelated-closure".into(),
-            concept: vec![
-                CodingConcept {
-                    system: format!("{base}cs"),
-                    code: "A".into(),
-                    display: None,
-                },
-                CodingConcept {
-                    system: format!("{base}cs"),
-                    code: "B".into(),
-                    display: None,
-                },
-            ],
-            version: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    let groups = resp
-        .concept_map
-        .as_ref()
-        .and_then(|cm| cm["group"].as_array())
-        .map(|g| g.len())
-        .unwrap_or(0);
-    assert_eq!(
-        groups, 0,
-        "Unrelated codes should produce no hierarchy pairs"
-    );
-}
-
-/// A -> B -> C plus an unrelated D: every ancestor lists its descendants among
-/// the input codes, in input order, and a code sent twice is paired once.
-#[tokio::test]
-async fn closure_three_level_hierarchy_pairs_each_code_once() {
-    let backend = fresh_backend().await;
-    let (base, uid) = test_ctx!("cl-hier");
-    let system = format!("{base}cs");
-
-    let bundle = serde_json::json!({
-        "resourceType": "Bundle", "type": "collection",
-        "entry": [{"resource": {
-            "resourceType": "CodeSystem", "id": format!("cs-{uid}"),
-            "url": system, "name": "CLHier",
+            "url": format!("{base}cs"), "name": "CLHier",
             "status": "active", "content": "complete",
             "hierarchyMeaning": "is-a",
             "concept": [
@@ -2169,75 +2279,288 @@ async fn closure_three_level_hierarchy_pairs_each_code_once() {
         .import_bundle(&ctx(), &serde_json::to_vec(&bundle).unwrap())
         .await
         .unwrap();
-
-    let coding = |code: &str| CodingConcept {
-        system: system.clone(),
-        code: code.into(),
-        display: None,
-    };
-    let resp = ConceptMapOperations::closure(
-        &backend,
-        &ctx(),
-        ClosureRequest {
-            name: "hierarchy-closure".into(),
-            // C first and twice; "nope" is not in the system.
-            concept: ["C", "A", "D", "B", "C", "nope"].map(coding).into(),
-            version: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    let concept_map = resp.concept_map.unwrap();
-    assert_eq!(
-        concept_map["group"],
-        serde_json::json!([{
-            "source": system,
-            "target": system,
-            "element": [
-                {"code": "A", "target": [
-                    {"code": "C", "equivalence": "subsumes"},
-                    {"code": "B", "equivalence": "subsumes"}
-                ]},
-                {"code": "B", "target": [
-                    {"code": "C", "equivalence": "subsumes"}
-                ]}
-            ]
-        }])
-    );
 }
 
 #[tokio::test]
-async fn closure_unknown_system_skipped() {
+async fn closure_initialisation_returns_an_empty_map_at_version_0() {
     let backend = fresh_backend().await;
+    let (_base, uid) = test_ctx!("cl-init");
 
+    let resp = ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&uid, "", &[]))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.version, 0);
+    assert!(resp.concept_map.group.is_empty());
+    assert!(
+        serde_json::to_value(&resp.concept_map)
+            .unwrap()
+            .get("group")
+            .is_none(),
+        "an empty group array is not valid FHIR"
+    );
+}
+
+/// A table that was not initialised, or has been disposed of, is not found.
+#[tokio::test]
+async fn closure_on_a_table_that_was_not_initialised_is_not_found() {
+    let backend = fresh_backend().await;
+    let (base, uid) = test_ctx!("cl-unknown");
+    let system = format!("{base}cs");
+
+    let resync = ClosureRequest {
+        name: uid.clone(),
+        version: Some("0".into()),
+        ..Default::default()
+    };
+    for req in [closure_adding(&uid, &system, &["A"]), resync] {
+        let err = ConceptMapOperations::closure(&backend, &ctx(), req)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HtsError::NotFound(_)), "{err:?}");
+    }
+}
+
+/// A -> B -> C plus an unrelated D, built one concept at a time: each answer
+/// holds the entries that concept made, with the narrower code as the source;
+/// the version moves only when a concept is new; a resync replays what came
+/// after a version; and a table that is disposed of is gone.
+#[tokio::test]
+async fn closure_table_is_built_resynchronised_and_disposed_of() {
+    let backend = fresh_backend().await;
+    let (base, uid) = test_ctx!("cl-hier");
+    let system = format!("{base}cs");
+    seed_closure_hierarchy(&backend, &base, &uid).await;
+    let call = |req: ClosureRequest| {
+        let backend = &backend;
+        let system = &system;
+        async move {
+            ConceptMapOperations::closure(backend, &ctx(), req)
+                .await
+                .map(|resp| closure_entries(&resp, system))
+        }
+    };
+
+    assert_eq!(
+        call(closure_adding(&uid, &system, &[])).await.unwrap(),
+        (0, vec![])
+    );
+    let steps: [(&[&str], u64, ClosurePairs<'_>); 6] = [
+        (&["B"], 1, &[]),
+        (&["C"], 2, &[("C", &["B"])]),
+        (&["A"], 3, &[("B", &["A"]), ("C", &["A"])]),
+        // D relates to nothing, and "nope" is not in the code system.
+        (&["D", "nope"], 4, &[]),
+        (&["C", "A"], 4, &[]),
+        (&["C", "D", "C"], 4, &[]),
+    ];
+    for (codes, version, expected) in steps {
+        assert_eq!(
+            call(closure_adding(&uid, &system, codes)).await.unwrap(),
+            (version, closure_pairs(expected)),
+            "{codes:?}"
+        );
+    }
+
+    let resync = |version: &str| ClosureRequest {
+        name: uid.clone(),
+        version: Some(version.into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        call(resync("2")).await.unwrap(),
+        (4, closure_pairs(&[("B", &["A"]), ("C", &["A"])]))
+    );
+    assert_eq!(
+        call(resync("0")).await.unwrap(),
+        (4, closure_pairs(&[("B", &["A"]), ("C", &["A", "B"])]))
+    );
+    assert_eq!(call(resync("4")).await.unwrap(), (4, vec![]));
+    let err = call(resync("5")).await.unwrap_err();
+    assert!(matches!(err, HtsError::InvalidRequest(_)), "{err:?}");
+
+    // `reset` starts the table over with the concepts sent with it.
+    let reset = ClosureRequest {
+        reset: true,
+        ..closure_adding(&uid, &system, &["C", "A"])
+    };
+    assert_eq!(
+        call(reset).await.unwrap(),
+        (1, closure_pairs(&[("C", &["A"])]))
+    );
+    assert_eq!(
+        call(resync("0")).await.unwrap(),
+        (1, closure_pairs(&[("C", &["A"])]))
+    );
+
+    let dispose = ClosureRequest {
+        name: uid.clone(),
+        dispose: true,
+        ..Default::default()
+    };
+    assert_eq!(call(dispose.clone()).await.unwrap(), (0, vec![]));
+    assert_eq!(call(dispose).await.unwrap(), (0, vec![]));
+    let err = call(closure_adding(&uid, &system, &["B"]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HtsError::NotFound(_)), "{err:?}");
+}
+
+/// A code system sent when the table is initialised is kept with it and
+/// answers for its URL on later calls, in place of the stored hierarchy.
+#[tokio::test]
+async fn closure_keeps_the_code_system_sent_at_initialisation() {
+    let backend = fresh_backend().await;
+    let (base, uid) = test_ctx!("cl-kept");
+    let system = format!("{base}cs");
+    seed_closure_hierarchy(&backend, &base, &uid).await;
+
+    let init = ClosureRequest {
+        name: uid.clone(),
+        tx_resources: vec![serde_json::json!({
+            "resourceType": "CodeSystem",
+            "url": system,
+            "content": "complete",
+            "concept": [{"code": "D", "concept": [{"code": "A"}]}]
+        })],
+        ..Default::default()
+    };
+    ConceptMapOperations::closure(&backend, &ctx(), init)
+        .await
+        .unwrap();
+    // Stored: B is below A, D is alone. Kept with the table: A is below D.
     let resp = ConceptMapOperations::closure(
         &backend,
         &ctx(),
-        ClosureRequest {
-            name: "unknown-sys-closure".into(),
-            concept: vec![CodingConcept {
-                system: "http://no.such.system/cs".into(),
-                code: "X".into(),
-                display: None,
-            }],
-            version: None,
-        },
+        closure_adding(&uid, &system, &["A", "B", "D"]),
     )
     .await
     .unwrap();
-
-    // Should not error; groups will be empty.
-    let groups = resp
-        .concept_map
-        .as_ref()
-        .and_then(|cm| cm["group"].as_array())
-        .map(|g| g.len())
-        .unwrap_or(0);
     assert_eq!(
-        groups, 0,
-        "Unknown system should produce no pairs and no error"
+        closure_entries(&resp, &system),
+        (1, closure_pairs(&[("A", &["D"])]))
     );
+
+    // A table without it reads the stored hierarchy.
+    let plain = format!("{uid}-plain");
+    ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&plain, "", &[]))
+        .await
+        .unwrap();
+    let resp = ConceptMapOperations::closure(
+        &backend,
+        &ctx(),
+        closure_adding(&plain, &system, &["A", "B", "D"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        closure_entries(&resp, &system),
+        (1, closure_pairs(&[("B", &["A"])]))
+    );
+}
+
+/// With room for one more table, initialisations of different names that
+/// arrive together make exactly one: the count and the insert are one step
+/// for every name. Runs in a database of its own, as the limit is for the
+/// whole database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closure_table_limit_holds_for_initialisations_that_arrive_together() {
+    const LIMIT: i64 = 1_000;
+    const CALLERS: usize = 16;
+
+    let shared = db_url().await;
+    let db = format!("hts_{}", uuid::Uuid::new_v4().simple());
+    let (admin, conn) = tokio_postgres::connect(shared, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    admin
+        .batch_execute(&format!("CREATE DATABASE {db}"))
+        .await
+        .expect("create database");
+    let (base, _) = shared.rsplit_once('/').expect("database URL has a path");
+    let url = format!("{base}/{db}");
+
+    let backend = PostgresTerminologyBackend::new(&url).await.expect("init");
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    client
+        .execute(
+            "INSERT INTO closure_tables (name)
+             SELECT 'filler-' || n FROM generate_series(1, $1::bigint) AS n",
+            &[&(LIMIT - 1)],
+        )
+        .await
+        .expect("fill the database to one table short of the limit");
+
+    // Each caller first makes a call that changes nothing, so that it has an
+    // open pooled connection, and all then initialise at the same moment:
+    // opening connections one after the other would space the calls out.
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(CALLERS));
+    let calls: Vec<_> = (0..CALLERS)
+        .map(|i| {
+            let backend = backend.clone();
+            let start = start.clone();
+            tokio::spawn(async move {
+                let name = format!("racer-{i}");
+                let dispose = ClosureRequest {
+                    name: name.clone(),
+                    dispose: true,
+                    ..Default::default()
+                };
+                ConceptMapOperations::closure(&backend, &ctx(), dispose).await?;
+                start.wait().await;
+                ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&name, "", &[]))
+                    .await
+            })
+        })
+        .collect();
+    let mut made = 0;
+    for call in calls {
+        match call.await.expect("the call does not panic") {
+            Ok(_) => made += 1,
+            Err(err) => assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}"),
+        }
+    }
+    assert_eq!(made, 1, "one caller gets the last table");
+    let tables: i64 = client
+        .query_one("SELECT COUNT(*) FROM closure_tables", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(tables, LIMIT);
+
+    // A table that exists is initialised again at the limit.
+    ConceptMapOperations::closure(&backend, &ctx(), closure_adding("filler-1", "", &[]))
+        .await
+        .expect("re-initialising is not one more table");
+
+    drop(backend);
+    drop(client);
+    let _ = admin
+        .batch_execute(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .await;
+}
+
+/// Codes of a code system the server does not have are kept in the table and
+/// relate to nothing.
+#[tokio::test]
+async fn closure_concepts_of_an_unknown_system_relate_to_nothing() {
+    let backend = fresh_backend().await;
+    let (_base, uid) = test_ctx!("cl-nosys");
+    let system = "http://no.such.system/cs";
+
+    ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&uid, "", &[]))
+        .await
+        .unwrap();
+    let resp =
+        ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&uid, system, &["X", "Y"]))
+            .await
+            .unwrap();
+
+    assert_eq!(closure_entries(&resp, system), (1, vec![]));
 }
 
 #[tokio::test]
@@ -3044,4 +3367,144 @@ async fn compose_ops_not_in_on_concept_excludes_codes() {
         .await;
         assert_eq!(codes, expected, "concept not-in {value}");
     }
+}
+
+// ── Unranked content report ────────────────────────────────────────────────────
+
+/// A row with no `authority_rank` is counted and listed until it is ranked.
+#[tokio::test]
+async fn unranked_content_reports_rows_without_a_rank() {
+    use helios_hts::backends::UnrankedContent;
+
+    let backend = fresh_backend().await;
+    let (base, uid) = test_ctx!("unranked");
+    let url = format!("{base}CodeSystem/legacy");
+    let id = format!("unranked-{uid}");
+    let client = backend.pool().get().await.expect("connection");
+    client
+        .execute(
+            "INSERT INTO code_systems (id, url, created_at, updated_at) \
+             VALUES ($1, $2, 'x', 'x')",
+            &[&id, &url],
+        )
+        .await
+        .expect("insert unranked row");
+
+    let unranked = backend.unranked_content().await.expect("unranked content");
+    assert!(unranked.code_systems >= 1, "{unranked:?}");
+    assert!(!unranked.is_empty());
+    assert!(unranked.sample_urls.len() <= UnrankedContent::SAMPLE_LIMIT);
+    if unranked.sample_urls.len() < UnrankedContent::SAMPLE_LIMIT {
+        assert!(unranked.sample_urls.contains(&url), "{unranked:?}");
+    }
+
+    client
+        .execute(
+            "UPDATE code_systems SET authority_rank = 1 WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .expect("rank the row");
+    let ranked = backend.unranked_content().await.expect("unranked content");
+    assert!(!ranked.sample_urls.contains(&url), "{ranked:?}");
+
+    client
+        .execute("DELETE FROM code_systems WHERE id = $1", &[&id])
+        .await
+        .expect("remove the row");
+}
+
+/// The startup migration (#4049) relabels SNOMED CT rows imported with a bare
+/// release date as the International Edition, once.
+#[tokio::test]
+async fn snomed_edition_version_migration_relabels_legacy_rows() {
+    const INT_20240101: &str = "http://snomed.info/sct/900000000000207008/version/20240101";
+
+    let shared = db_url().await;
+    let db = format!("hts_{}", uuid::Uuid::new_v4().simple());
+    let (admin, conn) = tokio_postgres::connect(shared, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    admin
+        .batch_execute(&format!("CREATE DATABASE {db}"))
+        .await
+        .expect("create database");
+    let (base, _) = shared.rsplit_once('/').expect("database URL has a path");
+    let url = format!("{base}/{db}");
+
+    // The schema (and with it the migration) is applied once here; rows
+    // written by an older server are simulated by removing the marker.
+    drop(PostgresTerminologyBackend::new(&url).await.expect("init"));
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    client
+        .batch_execute(
+            "DELETE FROM bootstrap_imports WHERE path = '#migration:snomed-edition-versions-4049';
+             INSERT INTO code_systems (id, url, version, name, status, content, created_at, updated_at, resource_json) VALUES
+               ('snomed-ct', 'http://snomed.info/sct', '20240101', 'SNOMED', 'active', 'complete', 'x', 'x',
+                '{\"resourceType\":\"CodeSystem\",\"id\":\"snomed-ct\",\"url\":\"http://snomed.info/sct\",\"version\":\"20240101\",\"status\":\"active\",\"content\":\"complete\"}'),
+               ('vsac-stub', 'http://snomed.info/sct', '20230101', 'SNOMED', 'active', 'not-present', 'x', 'x', NULL),
+               ('loinc-legacy', 'http://loinc.org', '20240101', 'LOINC', 'active', 'complete', 'x', 'x', NULL);
+             INSERT INTO concepts (system_id, code, display)
+               VALUES ('snomed-ct', '123456001', 'Foo');",
+        )
+        .await
+        .expect("seed legacy rows");
+
+    let backend = PostgresTerminologyBackend::new(&url)
+        .await
+        .expect("migrate");
+
+    let version_of = async |id: &str| -> String {
+        client
+            .query_one("SELECT version FROM code_systems WHERE id = $1", &[&id])
+            .await
+            .expect("row")
+            .get(0)
+    };
+    assert_eq!(version_of("snomed-ct").await, INT_20240101);
+    assert_eq!(version_of("vsac-stub").await, "20230101");
+    assert_eq!(version_of("loinc-legacy").await, "20240101");
+    let resource_version: String = client
+        .query_one(
+            "SELECT resource_json->>'version' FROM code_systems WHERE id = 'snomed-ct'",
+            &[],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert_eq!(resource_version, INT_20240101);
+
+    // The bare date still reaches the relabelled release.
+    let resp = backend
+        .lookup(
+            &ctx(),
+            LookupRequest {
+                system: "http://snomed.info/sct".into(),
+                code: "123456001".into(),
+                version: Some("20240101".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("lookup by bare date");
+    assert_eq!(resp.version.as_deref(), Some(INT_20240101));
+
+    // Runs once.
+    client
+        .execute(
+            "UPDATE code_systems SET version = '20240101' WHERE id = 'snomed-ct'",
+            &[],
+        )
+        .await
+        .expect("reset");
+    drop(
+        PostgresTerminologyBackend::new(&url)
+            .await
+            .expect("restart"),
+    );
+    assert_eq!(version_of("snomed-ct").await, "20240101");
 }

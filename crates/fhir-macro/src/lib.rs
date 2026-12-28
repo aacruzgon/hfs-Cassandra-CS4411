@@ -340,10 +340,12 @@ pub fn fhir_serde_derive(input: TokenStream) -> TokenStream {
                     where
                         S: serde::Serializer,
                     {
-                        ::helios_serde_support::erased_serde::serialize(
-                            __fhir_erase_ser(&__FhirSerShim(self)),
-                            serializer,
-                        )
+                        ::helios_serde_support::with_stack_for_nesting(|| {
+                            ::helios_serde_support::erased_serde::serialize(
+                                __fhir_erase_ser(&__FhirSerShim(self)),
+                                serializer,
+                            )
+                        })
                     }
                 }
             };
@@ -355,9 +357,11 @@ pub fn fhir_serde_derive(input: TokenStream) -> TokenStream {
                 where
                     S: serde::Serializer,
                 {
-                    #[allow(unused_variables)]
-                    let __value = self;
-                    #serialize_impl
+                    ::helios_serde_support::with_stack_for_nesting(|| {
+                        #[allow(unused_variables)]
+                        let __value = self;
+                        #serialize_impl
+                    })
                 }
             }
         }
@@ -377,7 +381,9 @@ pub fn fhir_serde_derive(input: TokenStream) -> TokenStream {
             where
                 D: serde::Deserializer<'de>,
             {
-                #deserialize_impl
+                ::helios_serde_support::with_stack_for_nesting(move || {
+                    #deserialize_impl
+                })
             }
         }
 
@@ -1020,12 +1026,13 @@ fn generate_serialize_impl(data: &Data, name: &Ident) -> proc_macro2::TokenStrea
                         let field_is_flattened = is_flattened(field);
 
                         let field_serializing_code = if field_is_flattened {
-                            // For flattened fields, use FlatMapSerializer
+                            // For flattened fields, write the field's entries into
+                            // this map. The serializer is ours: serde's own lives in
+                            // its private module, whose name changes between releases.
                             quote! {
-                                // Use serde::Serialize::serialize with FlatMapSerializer
                                 serde::Serialize::serialize(
                                     &#field_access,
-                                    serde::__private::ser::FlatMapSerializer(&mut state)
+                                    ::helios_serde_support::FlatMapSerializer(&mut state)
                                 )?;
                             }
                         } else if is_vec && is_fhir_element {

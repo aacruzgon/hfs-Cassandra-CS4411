@@ -2722,7 +2722,7 @@ mod tests {
         Box::pin(futures::future::poll_fn(move |cx| {
             if !done {
                 done = true;
-                let mut advance = Box::pin(tokio::time::advance(by));
+                let mut advance = std::pin::pin!(tokio::time::advance(by));
                 let _ = advance.as_mut().poll(cx);
             }
             std::task::Poll::<()>::Pending

@@ -29,6 +29,9 @@
 
 #![cfg(feature = "elasticsearch")]
 
+#[path = "common/elasticsearch_timeout.rs"]
+mod elasticsearch_timeout;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -252,6 +255,7 @@ impl SubmitInputFetcher for InMemoryFetcher {
     async fn fetch_manifest(
         &self,
         _tenant: &helios_persistence::TenantId,
+        _owner: Option<&str>,
         _url: &str,
         _headers: &[(String, String)],
         _oauth: &[String],
@@ -263,6 +267,7 @@ impl SubmitInputFetcher for InMemoryFetcher {
     async fn open_file_stream(
         &self,
         _tenant: &helios_persistence::TenantId,
+        _owner: Option<&str>,
         url: &str,
         _headers: &[(String, String)],
         _requires_access_token: bool,
@@ -1530,6 +1535,8 @@ mod es_integration {
             ElasticsearchBackend::with_shared_registry(
                 ElasticsearchConfig {
                     nodes: vec![node.url.clone()],
+                    request_timeout_ms:
+                        crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
                     index_prefix: format!("hfs_{}", Uuid::new_v4().simple()),
                     number_of_replicas: 0,
                     ..Default::default()
@@ -1866,6 +1873,8 @@ mod es_integration {
             ElasticsearchBackend::with_shared_registry(
                 ElasticsearchConfig {
                     nodes: vec![node.url.clone()],
+                    request_timeout_ms:
+                        crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
                     index_prefix: format!("hfs_{}", Uuid::new_v4().simple()),
                     number_of_replicas: 0,
                     ..Default::default()
@@ -2033,6 +2042,8 @@ mod es_integration {
             ElasticsearchBackend::with_shared_registry(
                 ElasticsearchConfig {
                     nodes: vec![node.url.clone()],
+                    request_timeout_ms:
+                        crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
                     index_prefix: format!("hfs_{}", Uuid::new_v4().simple()),
                     number_of_replicas: 0,
                     ..Default::default()

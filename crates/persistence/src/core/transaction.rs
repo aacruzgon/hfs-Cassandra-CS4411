@@ -26,6 +26,17 @@ use super::storage::{
 /// still inside its transaction. An error carries the complete FHIR outcome.
 #[async_trait]
 pub trait PatchCandidateValidator: Send + Sync {
+    /// Adjusts the candidate before it is validated and stored. `current` is
+    /// the stored content the patch was applied to.
+    fn prepare_patch_candidate(
+        &self,
+        _version: helios_fhir::FhirVersion,
+        _resource_type: &str,
+        _current: &Value,
+        _candidate: &mut Value,
+    ) {
+    }
+
     /// Return the full OperationOutcome when the candidate cannot be stored.
     async fn validate_patch_candidate(
         &self,
@@ -108,10 +119,16 @@ pub(crate) async fn prepare_bundle_patch(
     })?;
     let patch = super::decode_bundle_patch_resource(document, bundle_version)
         .map_err(patch_failure_entry)?;
-    let candidate =
+    let mut candidate =
         super::apply_patch_for_version(current.content(), &patch, current.fhir_version())
             .map_err(patch_failure_entry)?;
     if let Some(validator) = validator {
+        validator.prepare_patch_candidate(
+            current.fhir_version(),
+            resource_type,
+            current.content(),
+            &mut candidate,
+        );
         validator
             .validate_patch_candidate(tenant, current.fhir_version(), resource_type, &candidate)
             .await
@@ -505,6 +522,22 @@ pub struct BundleEntry {
     /// through its instance parser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Vec<SearchParameter>>,
+    /// A `PUT` entry that may update but never create (#3611); `false` for
+    /// every other entry.
+    ///
+    /// Set by the caller when the deployment does not accept client-assigned
+    /// ids for the entry's resource type. An entry that finds a current
+    /// resource updates it as usual. One that finds none — the id was never
+    /// stored, the resource is deleted, or the criteria matched nothing — is
+    /// refused with [`update_create_refused_entry`](crate::core::update_create_refused_entry)
+    /// instead of being created or restored, and the transaction rolls back
+    /// with [`TransactionError::UpdateCreateRefused`].
+    ///
+    /// The decision is the executor's because only it sees the row inside the
+    /// transaction: a check made before the transaction opens can be overtaken
+    /// by a delete, by this bundle's own or anyone else's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_only: bool,
 }
 
 /// HTTP method for bundle entries.

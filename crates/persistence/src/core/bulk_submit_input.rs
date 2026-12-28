@@ -6,6 +6,8 @@
 //! concrete HTTP implementation (built on `reqwest`) lives in the `helios-rest`
 //! crate to keep `helios-persistence` free of an HTTP-client dependency.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
@@ -91,21 +93,36 @@ pub enum FileTokenError {
         origin: String,
     },
     /// The request's destination is neither the token endpoint's origin nor a
-    /// trusted provider origin, so the token obtained there was withheld.
+    /// destination the operator named for that token endpoint, so the token
+    /// obtained there was withheld.
     UntrustedDestination {
         /// Origin of the URL the request was for.
         destination: String,
         /// Origin of the token endpoint that issued the token.
         token_origin: String,
     },
-    /// The Data Provider at `origin` is not mapped to the submission's
+    /// A URL at `origin` is not at a location mapped to the submission's
     /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), so HFS does not spend its
-    /// outbound client identity there on that tenant's behalf.
+    /// outbound client identity, or a token obtained with it, there on that
+    /// tenant's behalf.
     UnboundProvider {
-        /// The metadata URL or token endpoint, reduced to its origin.
+        /// The metadata URL, the token endpoint or the request's
+        /// destination, reduced to its origin.
         origin: String,
         /// The tenant the submission belongs to.
         tenant: String,
+    },
+    /// A URL is at a Data Provider location the operator restricted to
+    /// listed clients (`HFS_BULK_SUBMIT_PROVIDER_CLIENTS`, #3249), and the
+    /// client that owns the submission is not one of them, so HFS does not
+    /// spend its outbound client identity there on that client's behalf.
+    UnboundClient {
+        /// The restricted location: an origin, or an origin and a path
+        /// prefix.
+        location: String,
+        /// The submission's recorded owner (the token `sub` of the client
+        /// that kicked it off); `None` when no owner is recorded.
+        client: Option<String>,
     },
     /// Discovery or the token request did not yield a token.
     Unavailable(String),
@@ -124,12 +141,30 @@ impl std::fmt::Display for FileTokenError {
             } => write!(
                 f,
                 "the token is withheld from {destination}: it is not the token endpoint's origin \
-                 ({token_origin}) and HFS_BULK_SUBMIT_TRUSTED_PROVIDERS does not list it"
+                 ({token_origin}) and HFS_BULK_SUBMIT_TRUSTED_PROVIDERS does not name it as a \
+                 destination of that provider ({token_origin}=>{destination})"
             ),
             Self::UnboundProvider { origin, tenant } => write!(
                 f,
                 "{origin} is not a Data Provider of tenant '{tenant}': map it in \
                  HFS_BULK_SUBMIT_PROVIDER_TENANTS ({origin}={tenant})"
+            ),
+            Self::UnboundClient {
+                location,
+                client: Some(client),
+            } => write!(
+                f,
+                "{location} admits only the clients listed for it in \
+                 HFS_BULK_SUBMIT_PROVIDER_CLIENTS, and client '{client}', which owns the \
+                 submission, is not one of them ({location}={client})"
+            ),
+            Self::UnboundClient {
+                location,
+                client: None,
+            } => write!(
+                f,
+                "{location} admits only the clients listed for it in \
+                 HFS_BULK_SUBMIT_PROVIDER_CLIENTS, and the submission has no recorded owner"
             ),
             Self::Unavailable(reason) => write!(f, "no token could be obtained: {reason}"),
         }
@@ -156,15 +191,24 @@ pub trait FileTokenProvider: Send + Sync {
     /// travel to a host the submitter chose. `tenant` is the tenant the
     /// submission belongs to: HFS uses its outbound identity only at a
     /// provider the operator mapped to that tenant, and a token obtained for
-    /// one tenant is never served to another.
+    /// one tenant is never served to another. `owner` is the submission's
+    /// recorded owner, the token `sub` of the client that kicked it off
+    /// (`None` when none is recorded): at a provider location the operator
+    /// restricted to listed clients, HFS uses its identity only for a listed
+    /// owner (#3249).
     async fn token(
         &self,
         tenant: &TenantId,
+        owner: Option<&str>,
         oauth_metadata_urls: &[String],
         scope: &str,
         destination: &str,
     ) -> Result<String, FileTokenError>;
 }
+
+/// What [`SubmitInputFetcher::open_file_stream`] yields: the reader over the
+/// file and its total size in bytes when the source advertises one.
+pub type OpenedFile = (Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>);
 
 /// Fetches the remote manifest and streams the NDJSON files it references.
 #[async_trait]
@@ -177,11 +221,12 @@ pub trait SubmitInputFetcher: Send + Sync {
     /// lists, so implementations decrypt the response before parsing it.
     ///
     /// `tenant` is the tenant the submission belongs to, the one any token
-    /// is obtained for (see [`FileTokenProvider::token`]); the same holds for
-    /// the other methods.
+    /// is obtained for, and `owner` the client that owns the submission (see
+    /// [`FileTokenProvider::token`]); the same holds for the other methods.
     async fn fetch_manifest(
         &self,
         tenant: &TenantId,
+        owner: Option<&str>,
         url: &str,
         request_headers: &[(String, String)],
         oauth_metadata_urls: &[String],
@@ -198,15 +243,47 @@ pub trait SubmitInputFetcher: Send + Sync {
     /// and transparently decompress, and — when `requires_access_token` is true —
     /// attach a read-scoped bearer token. `encryption_key` carries the
     /// `fileEncryptionKey` descriptor for JWE-encrypted files.
+    #[allow(clippy::too_many_arguments)]
     async fn open_file_stream(
         &self,
         tenant: &TenantId,
+        owner: Option<&str>,
         url: &str,
         request_headers: &[(String, String)],
         requires_access_token: bool,
         oauth_metadata_urls: &[String],
         encryption_key: Option<&Value>,
     ) -> StorageResult<(Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>)>;
+
+    /// [`Self::open_file_stream`], together with the part of the call spent
+    /// queued for a resource the process shares between submissions (the
+    /// encrypted-file memory budget of the HTTP fetcher), whether the open
+    /// succeeded or not. The worker leaves that time out of what a failed
+    /// open costs the manifest (#3796). The default reports no such time.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_file_stream_timed(
+        &self,
+        tenant: &TenantId,
+        owner: Option<&str>,
+        url: &str,
+        request_headers: &[(String, String)],
+        requires_access_token: bool,
+        oauth_metadata_urls: &[String],
+        encryption_key: Option<&Value>,
+    ) -> (StorageResult<OpenedFile>, Duration) {
+        let opened = self
+            .open_file_stream(
+                tenant,
+                owner,
+                url,
+                request_headers,
+                requires_access_token,
+                oauth_metadata_urls,
+                encryption_key,
+            )
+            .await;
+        (opened, Duration::ZERO)
+    }
 
     /// Returns the advertised size in bytes of the file at `url` without
     /// opening its body, or `None` when the source cannot cheaply say (no
@@ -221,6 +298,7 @@ pub trait SubmitInputFetcher: Send + Sync {
     async fn file_size(
         &self,
         _tenant: &TenantId,
+        _owner: Option<&str>,
         _url: &str,
         _request_headers: &[(String, String)],
         _requires_access_token: bool,
@@ -295,6 +373,79 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
     redact_urls_in(&parts.join(": "))
 }
 
+/// Exact names of the headers a caller may not put on a request the server
+/// makes on its behalf, in lower case with `-` as the separator.
+const REFUSED_OUTBOUND_HEADERS: [&str; 25] = [
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "forwarded",
+    "x-forwarded",
+    "x-host",
+    "x-original-host",
+    "x-real-ip",
+    "x-client-ip",
+    "true-client-ip",
+    "x-cluster-client-ip",
+    "cf-connecting-ip",
+    "fastly-client-ip",
+    "x-original-forwarded-for",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-original-method",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+];
+
+/// Name prefixes refused the same way: every `Proxy-*`, `X-Forwarded-*` and
+/// `X-Envoy-*` header.
+const REFUSED_OUTBOUND_HEADER_PREFIXES: [&str; 3] = ["proxy-", "x-forwarded-", "x-envoy-"];
+
+/// Whether a caller-supplied header name is never sent on a request the
+/// server makes for that caller: a `$bulk-submit` `fileRequestHeader` or a
+/// Subscription `channel.header`.
+///
+/// `Host` decides which backend answers on an origin that routes by it, so a
+/// check made on the URL would judge one host while another answered.
+/// `Content-Length` and `Transfer-Encoding` reframe the request, and
+/// `Connection`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade` and `Proxy-*` are
+/// hop-by-hop. The forwarding headers (`Forwarded`, `X-Forwarded`,
+/// `X-Forwarded-*`, `X-Host`, `X-Original-Host`, `X-Original-Forwarded-For`),
+/// the client-address headers (`X-Real-IP`, `X-Client-IP`, `True-Client-IP`,
+/// `X-Cluster-Client-IP`, `CF-Connecting-IP`, `Fastly-Client-IP`), the URL
+/// and method rewrite headers (`X-Original-URL`, `X-Rewrite-URL`,
+/// `X-Original-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method`,
+/// `X-Method-Override`) and every `X-Envoy-*` header change the host, client
+/// address, path or method on a receiver whose proxy or framework trusts
+/// them. Credentials (`Authorization`, API keys) are not refused.
+///
+/// The list names the spellings in common use and is not complete: a
+/// receiver behind a proxy that trusts another header has to strip it there.
+///
+/// The name is trimmed and compared ASCII case-insensitively with `_` read
+/// as `-`, as some gateways and CGI-style stacks treat the two alike. A
+/// caller adds the names specific to its own request on top of this list.
+pub fn is_refused_outbound_header(name: &str) -> bool {
+    let name: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '_' => '-',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect();
+    REFUSED_OUTBOUND_HEADERS.contains(&name.as_str())
+        || REFUSED_OUTBOUND_HEADER_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
 /// Maps a submission to the stable [`ExportJobId`] used as the output-store key
 /// for its status-manifest artifacts (so artifacts are grouped per submission and
 /// cleanable via `ExportOutputStore::delete_job_outputs`).
@@ -314,6 +465,107 @@ pub fn submission_output_job_id(id: &SubmissionId) -> ExportJobId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_routing_framing_and_forwarding_headers_are_refused() {
+        for name in [
+            "Host",
+            "host",
+            "HOST",
+            " Host ",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Keep-Alive",
+            "TE",
+            "Trailer",
+            "Upgrade",
+            "Proxy-Authorization",
+            "proxy-connection",
+            "PROXY-",
+            "Forwarded",
+            "forwarded",
+            "X-Forwarded-Host",
+            "x-forwarded-host",
+            "X-FORWARDED-FOR",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Port",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-Server",
+            " X-Forwarded-Host ",
+            "X-Real-IP",
+            "x-real-ip",
+            "X-Original-URL",
+            "x-original-url",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-HTTP-Method",
+            "X-Method-Override",
+            "X-Forwarded",
+            "X-Host",
+            "X-Original-Host",
+            "X-Original-Forwarded-For",
+            "X-Client-IP",
+            "True-Client-IP",
+            "X-Cluster-Client-IP",
+            "CF-Connecting-IP",
+            "Fastly-Client-IP",
+            "X-Original-Method",
+            "X-Envoy-Original-Path",
+            "x-envoy-external-address",
+            "X_Forwarded_Host",
+            "x_real_ip",
+            "X_HTTP_Method_Override",
+            "Content_Length",
+            "Proxy_Authorization",
+        ] {
+            assert!(is_refused_outbound_header(name), "{name}");
+        }
+        for name in [
+            "Authorization",
+            "X-Api-Key",
+            "X-Custom",
+            "Accept",
+            "Hostname",
+            "Range",
+            "If-Range",
+            "Accept-Encoding",
+            "X-Proxy-Hint",
+            "Proxy",
+            "X-Forward",
+            "X-Hostname",
+            "X-Envoy",
+            "X-Client-ID",
+            "X-Real-IP-Hint",
+            "X-Original-URL-Hint",
+            "Forwarded-For",
+            "",
+            "abcde\u{e9}",
+            "prox\u{e9}-",
+            "proxy\u{e9}-x",
+            "x-forwarde\u{e9}-",
+            "x-forwarded\u{e9}",
+        ] {
+            assert!(!is_refused_outbound_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_listed_outbound_header_is_refused() {
+        for name in REFUSED_OUTBOUND_HEADERS {
+            assert!(is_refused_outbound_header(name), "{name}");
+            assert!(
+                is_refused_outbound_header(&name.to_ascii_uppercase()),
+                "{name}"
+            );
+        }
+        for prefix in REFUSED_OUTBOUND_HEADER_PREFIXES {
+            assert!(
+                is_refused_outbound_header(&format!("{prefix}x")),
+                "{prefix}"
+            );
+        }
+    }
 
     #[test]
     fn a_manifest_needs_an_output_array() {

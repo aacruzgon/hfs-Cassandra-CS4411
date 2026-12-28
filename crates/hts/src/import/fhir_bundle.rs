@@ -8,6 +8,8 @@
 //! the order guaranteed by [`crate::import::bundle_parser::parse_bundle`].
 
 #[cfg(feature = "sqlite")]
+use crate::backends::concept_closure::{MAX_REST_CLOSURE_ROWS, refusal_of, rest_refusal_of};
+#[cfg(feature = "sqlite")]
 use crate::backends::resource_identity::ResourceKind;
 #[cfg(feature = "sqlite")]
 use crate::backends::sqlite::schema;
@@ -38,19 +40,27 @@ use std::collections::HashSet;
 pub(crate) fn import_bundle_sync(
     pool: &Pool<SqliteConnectionManager>,
     data: &[u8],
+    max_closure_rows: usize,
 ) -> Result<ImportStats, HtsError> {
     let parsed = bundle_parser::parse_bundle(data)?;
-    import_parsed_sync(pool, &parsed)
+    import_parsed_sync(pool, &parsed, max_closure_rows)
 }
 
 /// Insert an already-parsed bundle into SQLite. Shared by
 /// [`import_bundle_sync`] and the direct
 /// [`BundleImportBackend::import_parsed`](crate::import::BundleImportBackend::import_parsed)
 /// path used by the chunked filesystem importers.
+///
+/// A bundle with a code system whose closure would take more than
+/// `max_closure_rows` rows is refused as a whole with
+/// [`HtsError::TooCostly`] and stores nothing: without its closure the system
+/// would answer `$subsumes` and hierarchy filters wrongly. A system whose
+/// closure is deferred is checked when the load is finalized.
 #[cfg(feature = "sqlite")]
 pub(crate) fn import_parsed_sync(
     pool: &Pool<SqliteConnectionManager>,
     parsed: &ParsedBundle,
+    max_closure_rows: usize,
 ) -> Result<ImportStats, HtsError> {
     let mut conn = pool
         .get()
@@ -65,51 +75,47 @@ pub(crate) fn import_parsed_sync(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| HtsError::StorageError(format!("Begin transaction: {e}")))?;
-    let systems_needing_closure = write_parsed_bundle(&tx, parsed, &mut stats)?;
+    let written = write_parsed_bundle(&tx, parsed, &mut stats)?;
+    // Exactly the (url, version) rows this bundle wrote, not every row sharing
+    // the URL: a small stub sharing a canonical with a large loaded system
+    // (e.g. `http://snomed.info/sct`) must not trigger a rebuild of the large
+    // one.
+    let mut systems_needing_closure = Vec::new();
+    for (url, version) in &written {
+        if let Some(sid) = system_with_concepts(&tx, url, version.as_deref()) {
+            schema::ensure_closure_within(&tx, &sid, max_closure_rows)
+                .map_err(|e| refusal_of(url, e))?;
+            systems_needing_closure.push(sid);
+        }
+    }
     tx.commit()
         .map_err(|e| HtsError::StorageError(format!("Commit transaction: {e}")))?;
 
-    // Rebuild the closure of exactly the (url, version) rows this bundle wrote,
-    // not every row sharing the URL: a small stub sharing a canonical with a
-    // large loaded system (e.g. `http://snomed.info/sct`) must not trigger a
-    // rebuild of the large one.
-    for (url, version) in &systems_needing_closure {
-        rebuild_closure_for(&conn, url, version.as_deref());
+    // The build opens its own transaction. A failure is logged, not returned:
+    // the import itself has committed, and `migrate_concept_closure` at the
+    // next startup retries any system that is left without closure rows.
+    for sid in &systems_needing_closure {
+        if let Err(e) = schema::build_concept_closure(&conn, sid) {
+            tracing::warn!(system_id = %sid, error = %e, "Failed to build concept closure after import");
+        }
     }
 
     Ok(stats)
 }
 
-/// Rebuild `concept_closure` for the `code_systems` row at (`url`, `version`)
-/// when it has hierarchy edges. Must run outside any open transaction:
-/// [`schema::build_concept_closure`] opens its own `BEGIN IMMEDIATE`.
-///
-/// Failures are logged, not returned: the import itself has committed, and
-/// `migrate_concept_closure` at the next startup retries any system that is
-/// left without closure rows.
+/// The id of the `code_systems` row at (`url`, `version`) when it has
+/// concepts, with or without hierarchy edges: without them its closure is
+/// each concept as its own ancestor (#4131).
 #[cfg(feature = "sqlite")]
-fn rebuild_closure_for(conn: &Connection, url: &str, version: Option<&str>) {
-    let system_id: Option<String> = conn
-        .query_row(
-            "SELECT id FROM code_systems
-             WHERE url = ?1 AND COALESCE(version, '') = COALESCE(?2, '')",
-            rusqlite::params![url, version],
-            |r| r.get(0),
-        )
-        .ok();
-    let Some(sid) = system_id else { return };
-    let has_hierarchy: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM concept_hierarchy WHERE system_id = ?1 LIMIT 1)",
-            rusqlite::params![sid],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if has_hierarchy {
-        if let Err(e) = schema::build_concept_closure(conn, &sid) {
-            tracing::warn!(system_id = %sid, error = %e, "Failed to build concept closure after import");
-        }
-    }
+fn system_with_concepts(conn: &Connection, url: &str, version: Option<&str>) -> Option<String> {
+    conn.query_row(
+        "SELECT id FROM code_systems
+         WHERE url = ?1 AND COALESCE(version, '') = COALESCE(?2, '')
+           AND EXISTS(SELECT 1 FROM concepts WHERE system_id = code_systems.id)",
+        rusqlite::params![url, version],
+        |r| r.get(0),
+    )
+    .ok()
 }
 
 /// Write a [`ParsedBundle`] into the SQLite normalized tables.
@@ -144,10 +150,8 @@ fn write_parsed_bundle(
             Ok(())
         };
         if let Err(error) = ownership {
-            stats.count_owner_refusal(&error);
-            stats
-                .errors
-                .push(format!("CodeSystem '{url}' import failed: {error}"));
+            stats.count_owner_refusal(&error, "CodeSystem", &cs.id, &cs.url, cs.version.as_deref());
+            stats.record_failure("CodeSystem", url, &error);
             continue;
         }
         // Chunked loaders rebuild existing systems once after their final
@@ -157,14 +161,19 @@ fn write_parsed_bundle(
              WHERE s.url = ?1)",
             [url], |row| row.get::<_, bool>(0),
         ).map_err(|error| HtsError::StorageError(error.to_string()))?;
-        match write_code_system(conn, cs, stats, parsed.fresh_load, parsed.defer_closure) {
+        match write_code_system(
+            conn,
+            cs,
+            stats,
+            parsed.fresh_load,
+            parsed.defer_closure,
+            false,
+        ) {
             Ok(()) if needs_closure => {
                 systems_needing_closure.push((cs.url.clone(), cs.version.clone()))
             }
             Ok(()) => {}
-            Err(error) => stats
-                .errors
-                .push(format!("CodeSystem '{url}' import failed: {error}")),
+            Err(error) => stats.record_failure("CodeSystem", url, &error),
         }
     }
     for vs in &parsed.value_sets {
@@ -181,12 +190,10 @@ fn write_parsed_bundle(
             Ok(())
         };
         if let Err(e) = &ownership {
-            stats.count_owner_refusal(e);
+            stats.count_owner_refusal(e, "ValueSet", &vs.id, &vs.url, vs.version.as_deref());
         }
         if let Err(e) = ownership.and_then(|()| write_value_set(conn, vs, stats)) {
-            stats
-                .errors
-                .push(format!("ValueSet '{url}' import failed: {e}"));
+            stats.record_failure("ValueSet", url, &e);
         }
     }
     for cm in &parsed.concept_maps {
@@ -203,18 +210,45 @@ fn write_parsed_bundle(
             Ok(())
         };
         if let Err(e) = &ownership {
-            stats.count_owner_refusal(e);
+            stats.count_owner_refusal(e, "ConceptMap", &cm.id, &cm.url, cm.version.as_deref());
         }
         if let Err(e) = ownership.and_then(|()| write_concept_map(conn, cm, stats)) {
-            stats
-                .errors
-                .push(format!("ConceptMap '{url}' import failed: {e}"));
+            stats.record_failure("ConceptMap", url, &e);
         }
     }
     Ok(systems_needing_closure)
 }
 
 // ── CodeSystem write ──────────────────────────────────────────────────────────
+
+/// True when `cs` is a supplement that declares properties and is stored as
+/// `resource_json`, which is what it is written as now (a periodic re-import,
+/// an identical `PUT`): the write then changes nothing a stored expansion
+/// could depend on. The version id and time that a REST write is given are
+/// not content. One statement, for such supplements only.
+#[cfg(feature = "sqlite")]
+fn supplement_stored_as(
+    conn: &Connection,
+    cs: &ParsedCodeSystem,
+    resource_json: &str,
+) -> Result<bool, HtsError> {
+    if !crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT json_remove(resource_json, '$.meta.versionId', '$.meta.lastUpdated') \
+                  = json_remove(?3, '$.meta.versionId', '$.meta.lastUpdated') \
+             FROM code_systems \
+             WHERE url = ?1 AND COALESCE(version, '') = COALESCE(?2, '')",
+            rusqlite::params![cs.url, cs.version, resource_json],
+            |row| row.get::<_, Option<bool>>(0),
+        )
+        .optional()
+        .map_err(|e| HtsError::StorageError(e.to_string()))?
+        .flatten()
+        .unwrap_or(false))
+}
 
 #[cfg(feature = "sqlite")]
 fn write_code_system(
@@ -230,6 +264,9 @@ fn write_code_system(
     // already has is kept and marked stale instead of dropped. See
     // [`ParsedBundle::defer_closure`].
     defer_closure: bool,
+    // `true` when the caller has just deleted the row this write replaces and
+    // [`supplement_stored_as`] was true for it.
+    replaces_same_supplement: bool,
 ) -> Result<(), HtsError> {
     let now = utc_now();
 
@@ -295,6 +332,11 @@ fn write_code_system(
     stored_resource["id"] = serde_json::Value::String(public_id);
     let resource_json = serde_json::to_string(&stored_resource)
         .map_err(|error| HtsError::StorageError(error.to_string()))?;
+    // Asked before the row is written.
+    let drops_expansions =
+        crate::backends::supplement_filters::declares_properties(&cs.resource_json)
+            && !replaces_same_supplement
+            && !supplement_stored_as(conn, cs, &resource_json)?;
 
     // Upsert keyed on (url, version): a re-import of the same version updates
     // the existing row rather than creating a new one or wiping sibling
@@ -347,7 +389,8 @@ fn write_code_system(
            content        = ?4,
            resource_json  = ?5,
            updated_at     = ?6,
-           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9)
+           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9),
+           use_refusal    = ?10
          WHERE url = ?7 AND COALESCE(version, '') = COALESCE(?8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -363,6 +406,7 @@ fn write_code_system(
             cs.url,
             cs.version,
             cs.authority_rank,
+            crate::modifiers::column_value(&cs.resource_json),
         ],
     )
     .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -396,10 +440,18 @@ fn write_code_system(
          (concept_id, language, use_system, use_code, value)
          VALUES (?1, ?2, ?3, ?4, ?5)";
 
-    // Codes whose old parent edges this write has already cleared. A bundle
-    // can list the same code more than once, and the second occurrence must
-    // not wipe the edges the first one just inserted.
-    let mut edges_cleared: HashSet<&str> = HashSet::new();
+    // Replace the edges of the concepts this write holds rather than adding
+    // to them, so a re-import that moves a concept to a new parent (or
+    // reverses an edge) does not leave the old edge behind, which can form a
+    // cycle (#2129). Done for every concept before any edge is written: an
+    // edge can be stated by its parent (a `child` property), and the parent
+    // may come before the child in the bundle. Skipped on a fresh load
+    // (nothing to delete).
+    let batch_codes = if skip_child_delete {
+        None
+    } else {
+        Some(clear_replaced_edges(conn, &system_id, cs)?)
+    };
 
     for concept in &cs.concepts {
         let concept_id: i64 = conn
@@ -412,23 +464,9 @@ fn write_code_system(
             })
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-        // Replace this concept's parent edges rather than adding to them, so
-        // a re-import that moves a concept to a new parent (or reverses an
-        // edge) does not leave the old edge behind, which can form a cycle
-        // (#2129). Safe across chunked loads for the same reason as the
-        // property delete below: a concept and all its parents arrive in one
-        // batch. Skipped on a fresh load (nothing to delete).
-        if !skip_child_delete && edges_cleared.insert(concept.code.as_str()) {
-            conn.prepare_cached(
-                "DELETE FROM concept_hierarchy WHERE system_id = ?1 AND child_code = ?2",
-            )
-            .and_then(|mut s| s.execute(rusqlite::params![system_id, concept.code]))
-            .map_err(|e| HtsError::StorageError(e.to_string()))?;
-        }
-
-        // Hierarchy from nesting or "parent" property.
-        if let Some(ref parent) = concept.parent_code {
-            insert_hierarchy(conn, &system_id, parent, &concept.code)?;
+        // Hierarchy: nesting, `parent` properties and `child` properties.
+        for (parent, child) in concept.edges() {
+            insert_hierarchy(conn, &system_id, parent, child)?;
         }
 
         // Properties.
@@ -463,13 +501,6 @@ fn write_code_system(
                     ])
                 })
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-            // Extra hierarchy edge from a "parent" property.
-            if prop.is_parent_edge {
-                if let Some(ref pv) = prop.parent_code_value {
-                    insert_hierarchy(conn, &system_id, pv, &concept.code)?;
-                }
-            }
         }
 
         // Designations — replace for the same reason. This is what makes a
@@ -501,11 +532,16 @@ fn write_code_system(
         stats.concepts += 1;
     }
 
+    if let Some(batch_codes) = &batch_codes {
+        restore_edges_stated_by_parents(conn, &system_id, cs, batch_codes)?;
+    }
+
     // A plain write drops the closure; the caller rebuilds it as soon as the
     // transaction commits. A deferred (chunked) write keeps the closure the
-    // system already has and marks it stale: readers keep answering from it
-    // until the load's finalize or the next startup rebuilds it, instead of
-    // answering not-subsumed for every pair while the load is in flight.
+    // system already has and marks it stale until the load's finalize or the
+    // next startup rebuilds it. `$subsumes` keeps answering from it, instead of
+    // not-subsumed for every pair while the load is in flight; `$expand` and
+    // `$validate-code` read the hierarchy edges.
     if defer_closure {
         // Not ignored: a kept closure with no marker would never be rebuilt.
         conn.execute(
@@ -518,6 +554,9 @@ fn write_code_system(
             "DELETE FROM concept_closure WHERE system_id = ?1",
             rusqlite::params![system_id],
         );
+        // The caller measures the hierarchy again, if any is left.
+        crate::backends::sqlite::schema::clear_refused_closure(conn, &system_id)
+            .map_err(|e| HtsError::StorageError(e.to_string()))?;
     }
 
     // Invalidate this system's concept FTS so a later filtered $expand rebuilds
@@ -551,6 +590,9 @@ fn write_code_system(
     );
 
     invalidate_expansion_cache_for_system(conn, &cs.url)?;
+    if drops_expansions {
+        invalidate_expansions_for_property_supplement(conn)?;
+    }
 
     // The process-wide URL→system_id cache may have memoised a now-stale row
     // (e.g. an empty stub that this import is about to replace, or a
@@ -563,6 +605,129 @@ fn write_code_system(
     stats.code_systems += 1;
     Ok(())
 }
+
+/// Remove the stored edges that a write of `cs` replaces, and return the
+/// codes it writes as a JSON array.
+///
+/// An edge belongs to the concept that states it. The child states the edges
+/// to the concept it is nested in and to its `parent` property values, so
+/// every edge *into* a concept of this write goes; the write then states
+/// them again. A parent states an edge with a `child` property: the ones a
+/// concept of this write stated before go too, unless the child is not part
+/// of the write and states the same edge itself.
+#[cfg(feature = "sqlite")]
+fn clear_replaced_edges(
+    conn: &Connection,
+    system_id: &str,
+    cs: &ParsedCodeSystem,
+) -> Result<String, HtsError> {
+    let db = |e: rusqlite::Error| HtsError::StorageError(e.to_string());
+    let mut codes: Vec<&str> = Vec::with_capacity(cs.concepts.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(cs.concepts.len());
+    for concept in &cs.concepts {
+        if seen.insert(concept.code.as_str()) {
+            codes.push(concept.code.as_str());
+        }
+    }
+    let batch_codes =
+        serde_json::to_string(&codes).map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let child_properties = serde_json::to_string(cs.hierarchy_properties.child_codes())
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let parent_properties = serde_json::to_string(cs.hierarchy_properties.parent_codes())
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+
+    // Before the incoming edges go: the edges these concepts stated with a
+    // `child` property the last time they were written.
+    let stated_before: Vec<(String, String)> = conn
+        .prepare_cached(
+            "SELECT c.code, p.value
+             FROM   json_each(?2) b
+             JOIN   concepts c ON c.system_id = ?1 AND c.code = b.value
+             JOIN   concept_properties p ON p.concept_id = c.id
+             WHERE  p.property IN (SELECT value FROM json_each(?3))
+               AND  p.value_type = 'code'",
+        )
+        .and_then(|mut s| {
+            s.query_map(
+                rusqlite::params![system_id, batch_codes, child_properties],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect()
+        })
+        .map_err(db)?;
+    for (parent, child) in &stated_before {
+        if seen.contains(child.as_str()) {
+            continue;
+        }
+        conn.prepare_cached(
+            "DELETE FROM concept_hierarchy
+             WHERE  system_id = ?1 AND parent_code = ?2 AND child_code = ?3
+               AND  NOT EXISTS (
+                        SELECT 1 FROM concepts c
+                        JOIN   concept_properties p ON p.concept_id = c.id
+                        WHERE  c.system_id = ?1 AND c.code = ?3
+                          AND  p.property IN (SELECT value FROM json_each(?4))
+                          AND  p.value_type = 'code' AND p.value = ?2)",
+        )
+        .and_then(|mut s| {
+            s.execute(rusqlite::params![
+                system_id,
+                parent,
+                child,
+                parent_properties
+            ])
+        })
+        .map_err(db)?;
+    }
+
+    let mut clear = conn
+        .prepare_cached("DELETE FROM concept_hierarchy WHERE system_id = ?1 AND child_code = ?2")
+        .map_err(db)?;
+    for code in &codes {
+        clear
+            .execute(rusqlite::params![system_id, code])
+            .map_err(db)?;
+    }
+    Ok(batch_codes)
+}
+
+/// Write again the edges into the concepts of this write that a concept
+/// stored earlier states with a `child` property: [`clear_replaced_edges`]
+/// removed them with the other edges into these concepts, and the concept
+/// that states them is not part of the write (it was in another part of a
+/// chunked load, say). The concepts of the write state their own edges.
+///
+/// The statement starts from the codes of the write and finds the properties
+/// that name them through the `(property, value)` index.
+#[cfg(feature = "sqlite")]
+fn restore_edges_stated_by_parents(
+    conn: &Connection,
+    system_id: &str,
+    cs: &ParsedCodeSystem,
+    batch_codes: &str,
+) -> Result<(), HtsError> {
+    let child_properties = serde_json::to_string(cs.hierarchy_properties.child_codes())
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    conn.prepare_cached(RESTORE_EDGES_STATED_BY_PARENTS_SQL)
+        .and_then(|mut s| s.execute(rusqlite::params![system_id, batch_codes, child_properties]))
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    Ok(())
+}
+
+/// See [`restore_edges_stated_by_parents`]. `CROSS JOIN` keeps the codes of
+/// the write on the outside whatever the statistics say.
+#[cfg(feature = "sqlite")]
+pub(crate) const RESTORE_EDGES_STATED_BY_PARENTS_SQL: &str = "
+    INSERT OR IGNORE INTO concept_hierarchy (system_id, parent_code, child_code)
+    SELECT ?1, c.code, p.value
+    FROM   json_each(?3) k
+    CROSS JOIN json_each(?2) b
+    CROSS JOIN concept_properties p INDEXED BY idx_concept_properties_value
+    CROSS JOIN concepts c
+    WHERE  p.property = k.value AND p.value = b.value AND p.value_type = 'code'
+      AND  c.id = p.concept_id AND c.system_id = ?1 AND c.code <> p.value
+      AND  c.code NOT IN (SELECT value FROM json_each(?2))
+";
 
 #[cfg(feature = "sqlite")]
 fn insert_hierarchy(
@@ -699,7 +864,8 @@ fn write_value_set(
            compose_json   = ?4,
            resource_json  = ?5,
            updated_at     = ?6,
-           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9)
+           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9),
+           use_refusal    = ?10
          WHERE url = ?7 AND COALESCE(version, '') = COALESCE(?8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -715,6 +881,7 @@ fn write_value_set(
             vs.url,
             vs.version,
             vs.authority_rank,
+            crate::modifiers::column_value(&vs.resource_json),
         ],
     )
     .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -787,8 +954,8 @@ fn write_concept_map(
     let upsert = format!(
         "INSERT INTO concept_maps
          (id, url, version, name, title, source_uri, target_uri, status, resource_json, created_at,
-          authority_rank)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+          authority_rank, use_refusal)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
            version        = excluded.version,
            name           = excluded.name,
@@ -797,6 +964,7 @@ fn write_concept_map(
            target_uri     = excluded.target_uri,
            status         = excluded.status,
            resource_json  = excluded.resource_json,
+           use_refusal    = excluded.use_refusal,
            authority_rank = MIN(COALESCE(concept_maps.authority_rank, {unclaimed}),
                                 excluded.authority_rank)",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -814,17 +982,60 @@ fn write_concept_map(
                 cm.status,
                 resource_json,
                 now,
-                cm.authority_rank
+                cm.authority_rank,
+                crate::modifiers::column_value(&cm.resource_json)
             ])
         })
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    write_concept_map_content(conn, &map_id, cm)?;
+
+    stats.concept_maps += 1;
+    Ok(())
+}
+
+/// Replace the groups and elements stored for the map `map_id` with those of
+/// `cm`, and mark the map as indexed for `$translate`
+/// (`concept_maps.groups_indexed`).
+///
+/// Used by the import and by the migration that indexes the maps of a
+/// database written before `concept_map_groups` existed
+/// ([`crate::backends::sqlite::translate_store`]).
+#[cfg(feature = "sqlite")]
+pub(crate) fn write_concept_map_content(
+    conn: &Connection,
+    map_id: &str,
+    cm: &ParsedConceptMap,
+) -> Result<(), HtsError> {
+    let storage = |e: rusqlite::Error| HtsError::StorageError(e.to_string());
     conn.prepare_cached("DELETE FROM concept_map_elements WHERE map_id = ?1")
-        .and_then(|mut s| s.execute([&map_id]))
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+        .and_then(|mut s| s.execute([map_id]))
+        .map_err(storage)?;
+    conn.prepare_cached("DELETE FROM concept_map_groups WHERE map_id = ?1")
+        .and_then(|mut s| s.execute([map_id]))
+        .map_err(storage)?;
+
+    for group in &cm.groups {
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO concept_map_groups
+             (map_id, source_system, target_system, source_version, target_version, unmapped)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .and_then(|mut s| {
+            s.execute(rusqlite::params![
+                map_id,
+                group.source_system,
+                group.target_system,
+                group.source_version,
+                group.target_version,
+                group.unmapped
+            ])
+        })
+        .map_err(storage)?;
+    }
 
     const INSERT_ELEMENT_SQL: &str = "INSERT OR IGNORE INTO concept_map_elements
-         (map_id, source_system, source_code, target_system, target_code, equivalence)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+         (map_id, source_system, source_code, target_system, target_code, equivalence, extra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
     for el in &cm.elements {
         conn.prepare_cached(INSERT_ELEMENT_SQL)
             .and_then(|mut s| {
@@ -834,13 +1045,15 @@ fn write_concept_map(
                     el.source_code,
                     el.target_system,
                     el.target_code,
-                    el.equivalence
+                    el.equivalence,
+                    el.extra
                 ])
             })
-            .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            .map_err(storage)?;
     }
-
-    stats.concept_maps += 1;
+    conn.prepare_cached("UPDATE concept_maps SET groups_indexed = 1 WHERE id = ?1")
+        .and_then(|mut s| s.execute([map_id]))
+        .map_err(storage)?;
     Ok(())
 }
 
@@ -872,9 +1085,9 @@ fn release_concept_map_id(
     }
 }
 
-/// Move a stored map, with its elements, from `old_id` to the unused `new_id`.
-/// `concept_map_elements.map_id` has no `ON UPDATE CASCADE`, so the elements
-/// wait on a placeholder row while the map's primary key changes.
+/// Move a stored map, with its groups and elements, from `old_id` to the
+/// unused `new_id`. Their `map_id` has no `ON UPDATE CASCADE`, so they wait on
+/// a placeholder row while the map's primary key changes.
 #[cfg(feature = "sqlite")]
 fn rekey_concept_map(conn: &Connection, old_id: &str, new_id: &str) -> Result<(), HtsError> {
     let parked = format!("urn:uuid:{}", uuid::Uuid::new_v4());
@@ -891,6 +1104,10 @@ fn rekey_concept_map(conn: &Connection, old_id: &str, new_id: &str) -> Result<()
         &[&parked, &old_id],
     )?;
     run(
+        "UPDATE concept_map_groups SET map_id = ?1 WHERE map_id = ?2",
+        &[&parked, &old_id],
+    )?;
+    run(
         "UPDATE concept_maps SET id = ?1,
            resource_json = CASE WHEN resource_json IS NULL THEN NULL
                                 ELSE json_set(resource_json, '$.id', ?1) END
@@ -899,6 +1116,10 @@ fn rekey_concept_map(conn: &Connection, old_id: &str, new_id: &str) -> Result<()
     )?;
     run(
         "UPDATE concept_map_elements SET map_id = ?1 WHERE map_id = ?2",
+        &[&new_id, &parked],
+    )?;
+    run(
+        "UPDATE concept_map_groups SET map_id = ?1 WHERE map_id = ?2",
         &[&new_id, &parked],
     )?;
     run("DELETE FROM concept_maps WHERE id = ?1", &[&parked])?;
@@ -962,6 +1183,39 @@ pub(crate) fn invalidate_expansion_cache_for_system(
     Ok(())
 }
 
+/// Drop the stored expansions a supplement that declares properties may have
+/// made incomplete.
+///
+/// Compose filters read the property values of the supplements in use
+/// (`backends::supplement_filters`). An expansion that such a filter
+/// contributed to is never stored, so removing or changing a supplement
+/// leaves nothing stale. Writing one is different: an expansion stored
+/// before may lack the codes the supplement's values now select, in a value
+/// set of the supplemented code system or in any value set that imports
+/// one, and the rows do not say which. All of them go; they are a cache.
+/// (`?fhir_vs` expansions have no property filters and stay.)
+#[cfg(feature = "sqlite")]
+pub(crate) fn invalidate_expansions_for_property_supplement(
+    conn: &Connection,
+) -> Result<(), HtsError> {
+    let storage = |error: rusqlite::Error| HtsError::StorageError(error.to_string());
+    conn.execute("DELETE FROM value_set_expansions", [])
+        .map_err(storage)?;
+    for table in ["implicit_expansion_fts", "implicit_expansion_word_fts"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE url LIKE 'inline-compose:%'"),
+            [],
+        )
+        .map_err(storage)?;
+    }
+    conn.execute(
+        "DELETE FROM implicit_expansion_cache WHERE url LIKE 'inline-compose:%'",
+        [],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
 /// Delete one CodeSystem and its child rows by public logical ID.
 #[cfg(feature = "sqlite")]
 pub(crate) fn delete_code_system(conn: &Connection, id: &str) -> Result<(), HtsError> {
@@ -994,6 +1248,8 @@ pub(crate) fn delete_code_system(conn: &Connection, id: &str) -> Result<(), HtsE
             [sid],
         )
         .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        crate::backends::sqlite::schema::clear_refused_closure(conn, sid)
+            .map_err(|error| HtsError::StorageError(error.to_string()))?;
         for table in [
             "concepts_fts",
             "concepts_word_fts",
@@ -1039,13 +1295,17 @@ pub(crate) fn delete_concept_map(conn: &Connection, id: &str) -> Result<(), HtsE
     Ok(())
 }
 
-/// Strict replacement on the caller's active resource transaction.
+/// Strict replacement on the caller's active resource transaction. A code
+/// system whose closure would take more than `max_closure_rows` rows, or more
+/// than [`MAX_REST_CLOSURE_ROWS`], is refused with [`HtsError::TooCostly`]; the
+/// caller rolls back.
 #[cfg(feature = "sqlite")]
 pub(crate) fn write_resource_in_transaction(
     conn: &Connection,
     resource_type: &str,
     content: &serde_json::Value,
     replace_id: Option<&str>,
+    max_closure_rows: usize,
 ) -> Result<(), HtsError> {
     let parsed = crate::import::parse_crud_resource(resource_type, content)?;
     let kind = ResourceKind::from_resource_type(resource_type).ok_or_else(|| {
@@ -1100,12 +1360,18 @@ pub(crate) fn write_resource_in_transaction(
             ));
         }
     }
+    // Asked before the row is deleted. A write holds one resource.
+    let mut replaces_same_supplement = false;
     if let Some(id) = replace_id {
+        if let [cs] = parsed.code_systems.as_slice() {
+            replaces_same_supplement =
+                supplement_stored_as(conn, cs, &cs.resource_json.to_string())?;
+        }
         delete_resource_in_transaction(conn, kind, id)?;
     }
     let mut stats = ImportStats::default();
     for cs in &parsed.code_systems {
-        write_code_system(conn, cs, &mut stats, false, false)?;
+        write_code_system(conn, cs, &mut stats, false, false, replaces_same_supplement)?;
         let sid: String = conn
             .query_row(
                 "SELECT id FROM code_systems WHERE url = ?1 AND \
@@ -1114,8 +1380,9 @@ pub(crate) fn write_resource_in_transaction(
                 |row| row.get(0),
             )
             .map_err(|error| HtsError::StorageError(error.to_string()))?;
-        schema::build_concept_closure_in_transaction(conn, &sid)
-            .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        let max_rows = max_closure_rows.min(MAX_REST_CLOSURE_ROWS);
+        schema::write_concept_closure(conn, &sid, max_rows)
+            .map_err(|e| rest_refusal_of(&cs.url, e))?;
     }
     for vs in &parsed.value_sets {
         write_value_set(conn, vs, &mut stats)?;
@@ -1179,10 +1446,78 @@ fn utc_now() -> String {
 /// a CodeSystem, so a 1:1 use of `id` would collide on the PK. Suffixing the
 /// version makes the storage id deterministic per (url, version) without
 /// forcing callers to thread the URL through.
+///
+/// A SNOMED CT edition version URI
+/// (`http://snomed.info/sct/{module}/version/{date}`, see
+/// [`crate::snomed_edition`]) is shortened to `{module}/{date}`, and to the
+/// bare `{date}` for the International Edition. The storage id is repeated as
+/// `system_id` in every concept, hierarchy, closure and full-text row, and
+/// SNOMED CT is the largest system by far, so the 50 constant bytes of the
+/// URI would be paid millions of times per release. The module and the date
+/// are all that tells two such URIs apart. The International form is also the
+/// id such a release had before edition URIs (`snomed-ct|20250101`), which is
+/// the id a migrated row keeps.
 pub(crate) fn storage_id_for(fhir_id: &str, version: Option<&str>) -> String {
+    use crate::snomed_edition::{EditionVersion, INTERNATIONAL_EDITION};
     match version {
-        Some(v) if !v.is_empty() => format!("{fhir_id}|{v}"),
+        Some(v) if !v.is_empty() => match crate::snomed_edition::parse(v) {
+            Some(EditionVersion {
+                module: INTERNATIONAL_EDITION,
+                date: Some(date),
+            }) => format!("{fhir_id}|{date}"),
+            Some(EditionVersion {
+                module,
+                date: Some(date),
+            }) => format!("{fhir_id}|{module}/{date}"),
+            _ => format!("{fhir_id}|{v}"),
+        },
         _ => fhir_id.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod storage_id_tests {
+    use super::storage_id_for;
+
+    #[test]
+    fn storage_id_suffixes_the_version() {
+        assert_eq!(storage_id_for("version", None), "version");
+        assert_eq!(storage_id_for("version", Some("")), "version");
+        assert_eq!(storage_id_for("version", Some("1.0.0")), "version|1.0.0");
+        assert_eq!(
+            storage_id_for("snomed-ct", Some("20250101")),
+            "snomed-ct|20250101"
+        );
+    }
+
+    /// A SNOMED CT edition version URI keeps only its module and date (the
+    /// date alone for the International Edition), so the
+    /// id that every concept and closure row repeats stays short. Two editions
+    /// of one date, and two dates of one edition, still get distinct ids.
+    #[test]
+    fn storage_id_shortens_a_snomed_edition_version_uri() {
+        let int = storage_id_for(
+            "snomed-ct",
+            Some("http://snomed.info/sct/900000000000207008/version/20250101"),
+        );
+        // The International Edition keeps the id it had before edition URIs.
+        assert_eq!(int, "snomed-ct|20250101");
+        let de = storage_id_for(
+            "snomed-ct",
+            Some("http://snomed.info/sct/11000274103/version/20250101"),
+        );
+        let de_newer = storage_id_for(
+            "snomed-ct",
+            Some("http://snomed.info/sct/11000274103/version/20251115"),
+        );
+        assert_eq!(de, "snomed-ct|11000274103/20250101");
+        assert_ne!(de, de_newer);
+        // An edition URI without a release is not a stored version; it is
+        // kept as it is, like any other version string.
+        assert_eq!(
+            storage_id_for("x", Some("http://snomed.info/sct/11000274103")),
+            "x|http://snomed.info/sct/11000274103"
+        );
     }
 }
 
@@ -1746,8 +2081,14 @@ mod tests {
             let resource = hierarchical_cs();
             for replace_id in [None, resource["id"].as_str()] {
                 let tx = conn.unchecked_transaction().unwrap();
-                super::write_resource_in_transaction(&tx, "CodeSystem", &resource, replace_id)
-                    .unwrap();
+                super::write_resource_in_transaction(
+                    &tx,
+                    "CodeSystem",
+                    &resource,
+                    replace_id,
+                    super::MAX_REST_CLOSURE_ROWS,
+                )
+                .unwrap();
                 tx.commit().unwrap();
             }
         }

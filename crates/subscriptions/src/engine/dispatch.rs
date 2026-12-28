@@ -3,7 +3,7 @@ use super::EngineCore;
 use crate::manager::{GenerationToken, SubscriptionSnapshot, SubscriptionStatusCode};
 use crate::{ResourceEvent, SubscriptionConfig};
 use futures::FutureExt;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     Arc, Mutex, Weak,
@@ -24,11 +24,18 @@ fn key(snapshot: &SubscriptionSnapshot) -> Key {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchSnapshot {
     pub event_queue_capacity: usize,
+    pub event_queue_capacity_per_tenant: usize,
     pub max_pending_notifications: usize,
     pub per_subscription_queue_capacity: usize,
     pub max_pending_notifications_per_tenant: usize,
     pub dispatch_concurrency: usize,
+    /// Channel attempts one tenant may hold at once. When it is below
+    /// `dispatch_concurrency`, a tenant that already holds a slot also leaves
+    /// the last free slot to tenants that hold none.
+    pub dispatch_concurrency_per_tenant: usize,
     pub handshake_concurrency: usize,
+    /// Activation slots one tenant may hold at once.
+    pub handshake_concurrency_per_tenant: usize,
     pub ingress_queued: usize,
     pub evaluating_events: usize,
     pub resident_notifications: usize,
@@ -39,6 +46,9 @@ pub struct DispatchSnapshot {
     pub pending_activations: usize,
     pub active_activations: usize,
     pub dropped_ingress_full: u64,
+    /// Resource events refused because their tenant already held its share
+    /// of the ingress queue.
+    pub dropped_ingress_tenant_full: u64,
     pub dropped_ingress_closed: u64,
     pub dropped_global_full: u64,
     pub dropped_tenant_full: u64,
@@ -96,12 +106,14 @@ struct EventWork {
 struct IngressGuard {
     state: Weak<SchedulerState>,
     permit: Option<OwnedSemaphorePermit>,
+    tenant: String,
 }
 impl IngressGuard {
     fn begin_evaluation(mut self, state: &Arc<SchedulerState>) -> EvaluationGuard {
         {
             let mut inner = state.lock();
             inner.stats.ingress_queued -= 1;
+            inner.release_tenant_ingress(&self.tenant);
             inner.stats.evaluating_events += 1;
         }
         // recv() already returned mpsc capacity. Retain our ingress slot until
@@ -116,7 +128,9 @@ impl IngressGuard {
 impl Drop for IngressGuard {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {
-            state.lock().stats.ingress_queued -= 1;
+            let mut inner = state.lock();
+            inner.stats.ingress_queued -= 1;
+            inner.release_tenant_ingress(&self.tenant);
         }
     }
 }
@@ -174,6 +188,8 @@ impl Drop for ResidentGuard {
 struct DeliveryJob {
     snapshot: SubscriptionSnapshot,
     bundle: serde_json::Value,
+    /// The resource type of the notification's focus.
+    focus_type: String,
     event_number: u64,
     resident: ResidentGuard,
     _completion: Option<CompletionTicket>,
@@ -187,11 +203,99 @@ struct Queue {
 struct Activation {
     snapshot: SubscriptionSnapshot,
     running: bool,
+    /// Its place among its tenant's pending activations.
+    arrival: u64,
     completion: watch::Sender<bool>,
 }
 impl Drop for Activation {
     fn drop(&mut self) {
         self.completion.send_replace(true);
+    }
+}
+/// The order in which pending work of several tenants gets a slot. Each
+/// tenant's items are kept in arrival order, and the tenants that have any take
+/// turns.
+struct TenantTurns<T> {
+    /// Items by arrival. Holds only tenants with a pending item.
+    pending: HashMap<String, BTreeMap<u64, T>>,
+    /// The tenants in `pending`, next turn first.
+    turns: VecDeque<String>,
+    /// Slots held per tenant, against the tenant's share.
+    running: HashMap<String, usize>,
+    next_arrival: u64,
+}
+/// Pending activations, as Subscription ids. `running` counts against
+/// `handshake_concurrency_per_tenant`.
+type ActivationOrder = TenantTurns<String>;
+impl<T> Default for TenantTurns<T> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            turns: VecDeque::new(),
+            running: HashMap::new(),
+            next_arrival: 0,
+        }
+    }
+}
+impl TenantTurns<String> {
+    /// Adds a pending activation behind its tenant's others.
+    fn push(&mut self, key: &Key) -> u64 {
+        self.enqueue(&key.0, key.1.clone())
+    }
+}
+impl<T> TenantTurns<T> {
+    /// Adds a pending item behind its tenant's others.
+    fn enqueue(&mut self, tenant: &str, item: T) -> u64 {
+        let arrival = self.next_arrival;
+        self.next_arrival += 1;
+        let pending = self.pending.entry(tenant.to_string()).or_default();
+        if pending.is_empty() {
+            self.turns.push_back(tenant.to_string());
+        }
+        pending.insert(arrival, item);
+        arrival
+    }
+    /// Removes a pending item and returns it. `None` when it is not pending.
+    fn remove(&mut self, tenant: &str, arrival: u64) -> Option<T> {
+        let pending = self.pending.get_mut(tenant)?;
+        let item = pending.remove(&arrival);
+        if pending.is_empty() {
+            self.pending.remove(tenant);
+            self.turns.retain(|t| t != tenant);
+        }
+        item
+    }
+    /// Takes the oldest item of the first tenant in turn that runs fewer than
+    /// `share`, and counts it as running. A tenant at its share keeps its turn.
+    fn start_next(&mut self, share: usize) -> Option<(String, T)> {
+        self.start_next_where(|running| running < share)
+    }
+    /// Takes the oldest item of the first tenant in turn whose running count
+    /// is `eligible`, and counts it as running. A tenant that is not eligible
+    /// keeps its turn.
+    fn start_next_where(&mut self, eligible: impl Fn(usize) -> bool) -> Option<(String, T)> {
+        let turn = self
+            .turns
+            .iter()
+            .position(|t| eligible(self.running.get(t).copied().unwrap_or(0)))?;
+        let tenant = self.turns.remove(turn)?;
+        let pending = self.pending.get_mut(&tenant)?;
+        let (_, item) = pending.pop_first()?;
+        if pending.is_empty() {
+            self.pending.remove(&tenant);
+        } else {
+            self.turns.push_back(tenant.clone());
+        }
+        *self.running.entry(tenant.clone()).or_default() += 1;
+        Some((tenant, item))
+    }
+    fn finish(&mut self, tenant: &str) {
+        if let Some(count) = self.running.get_mut(tenant) {
+            *count -= 1;
+            if *count == 0 {
+                self.running.remove(tenant);
+            }
+        }
     }
 }
 struct Inner {
@@ -200,8 +304,92 @@ struct Inner {
     /// Resident notifications per tenant, against
     /// `max_pending_notifications_per_tenant`.
     tenant_resident: HashMap<String, usize>,
+    attempt_slots: AttemptSlots,
+    /// Resource events waiting for evaluation per tenant, against
+    /// `event_queue_capacity_per_tenant`.
+    tenant_ingress: HashMap<String, usize>,
     activations: HashMap<Key, Activation>,
+    /// Orders the entries of `activations` that are not running.
+    activation_order: ActivationOrder,
     closed: bool,
+}
+/// The channel attempt slots and the attempts that wait for one. Tenants with
+/// waiting attempts take turns, and each tenant's own get theirs in arrival
+/// order.
+struct AttemptSlots {
+    free: usize,
+    /// Slots one tenant may hold at once (`dispatch_concurrency_per_tenant`).
+    share: usize,
+    /// Free slots left for tenants that hold none (#3634).
+    reserve: usize,
+    /// Waiting attempts. `running` counts the slots each tenant holds.
+    order: TenantTurns<oneshot::Sender<()>>,
+}
+impl AttemptSlots {
+    fn new(concurrency: usize, share: usize) -> Self {
+        Self {
+            free: concurrency,
+            share,
+            // A share of every slot asks for no isolation between tenants.
+            reserve: usize::from(share < concurrency),
+            order: TenantTurns::default(),
+        }
+    }
+    /// Hands the free slots to waiting attempts. A tenant gets a slot while it
+    /// holds fewer than `share`, and one that already holds a slot leaves the
+    /// last `reserve` free.
+    fn grant(&mut self) {
+        while self.free > 0 {
+            let (free, share, reserve) = (self.free, self.share, self.reserve);
+            let Some((_, waiter)) = self
+                .order
+                .start_next_where(|held| held < share && (held == 0 || free > reserve))
+            else {
+                break;
+            };
+            self.free -= 1;
+            // A waiter leaves `order` under the state lock before its receiver
+            // is dropped, so the receiver of a waiter found here is alive.
+            let _ = waiter.send(());
+        }
+    }
+}
+impl Inner {
+    fn release_tenant_ingress(&mut self, tenant: &str) {
+        if let Some(count) = self.tenant_ingress.get_mut(tenant) {
+            *count -= 1;
+            if *count == 0 {
+                self.tenant_ingress.remove(tenant);
+            }
+        }
+    }
+    /// Removes an activation, and its place in the order if it was pending.
+    fn remove_activation(&mut self, key: &Key) -> Option<Activation> {
+        let activation = self.activations.remove(key)?;
+        if !activation.running {
+            self.stats.pending_activations -= 1;
+            self.activation_order.remove(&key.0, activation.arrival);
+        }
+        Some(activation)
+    }
+    /// Marks the next pending activation within its tenant's share as running.
+    fn start_next_activation(&mut self) -> Option<(Key, SubscriptionSnapshot)> {
+        if self.closed {
+            return None;
+        }
+        let key = self
+            .activation_order
+            .start_next(self.stats.handshake_concurrency_per_tenant)?;
+        let Some(activation) = self.activations.get_mut(&key) else {
+            self.activation_order.finish(&key.0);
+            return None;
+        };
+        activation.running = true;
+        let snapshot = activation.snapshot.clone();
+        self.stats.pending_activations -= 1;
+        self.stats.active_activations += 1;
+        Some((key, snapshot))
+    }
 }
 
 pub(super) struct SchedulerState {
@@ -209,7 +397,6 @@ pub(super) struct SchedulerState {
     shutdown: watch::Sender<bool>,
     activation_wake: Notify,
     ingress_slots: Arc<Semaphore>,
-    attempts: Arc<Semaphore>,
     worker_slots: Arc<Semaphore>,
     activation_slots: Arc<Semaphore>,
 }
@@ -233,6 +420,7 @@ impl SchedulerState {
             let mut inner = self.lock();
             inner.closed = true;
             inner.stats.pending_activations = 0;
+            inner.activation_order = ActivationOrder::default();
             (
                 std::mem::take(&mut inner.queues),
                 std::mem::take(&mut inner.activations),
@@ -240,7 +428,6 @@ impl SchedulerState {
         };
         self.shutdown.send_replace(true);
         self.ingress_slots.close();
-        self.attempts.close();
         self.worker_slots.close();
         self.activation_slots.close();
         // Job guards acquire the mutex; destroy queues after releasing it.
@@ -268,13 +455,10 @@ impl SchedulerState {
                 .get(&k)
                 .is_some_and(|a| a.snapshot.generation.is_cancelled())
             {
-                inner.activations.remove(&k)
+                inner.remove_activation(&k)
             } else {
                 None
             };
-            if activation.as_ref().is_some_and(|a| !a.running) {
-                inner.stats.pending_activations -= 1;
-            }
             (queue, activation)
         };
         let removed = queue.is_some() || activation.is_some();
@@ -304,15 +488,14 @@ impl SchedulerState {
             {
                 return existing.completion.subscribe();
             }
-            removed = inner.activations.remove(&k);
-            if removed.as_ref().is_some_and(|a| !a.running) {
-                inner.stats.pending_activations -= 1;
-            }
+            removed = inner.remove_activation(&k);
+            let arrival = inner.activation_order.push(&k);
             inner.activations.insert(
                 k,
                 Activation {
                     snapshot,
                     running: false,
+                    arrival,
                     completion,
                 },
             );
@@ -383,11 +566,13 @@ impl SchedulerState {
             });
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn submit(
         self: &Arc<Self>,
         core: &Arc<EngineCore>,
         snapshot: SubscriptionSnapshot,
         bundle: serde_json::Value,
+        focus_type: String,
         event_number: u64,
         resident: ResidentGuard,
         completion: Option<CompletionTicket>,
@@ -397,6 +582,7 @@ impl SchedulerState {
         let mut job = Some(DeliveryJob {
             snapshot,
             bundle,
+            focus_type,
             event_number,
             resident,
             _completion: completion,
@@ -445,6 +631,7 @@ impl SchedulerState {
                         &job.bundle,
                         "event-notification",
                         Some(job.event_number),
+                        Some(&job.focus_type),
                         &state,
                     ))
                     .catch_unwind()
@@ -494,11 +681,12 @@ impl SchedulerState {
         self: &Arc<Self>,
         snapshot: &SubscriptionSnapshot,
     ) -> Option<AttemptGuard> {
-        let permit = tokio::select! {
+        let mut lease = AttemptLease::join(self, &snapshot.subscription.tenant_id)?;
+        tokio::select! {
             biased;
             _ = self.closed() => return None,
             _ = snapshot.generation.cancelled() => return None,
-            permit = Arc::clone(&self.attempts).acquire_owned() => permit.ok()?,
+            granted = &mut lease.granted => granted.ok()?,
         };
         let mut inner = self.lock();
         if inner.closed || snapshot.generation.is_cancelled() {
@@ -507,7 +695,7 @@ impl SchedulerState {
         inner.stats.active_attempts += 1;
         Some(AttemptGuard {
             state: Arc::clone(self),
-            _permit: permit,
+            _lease: lease,
         })
     }
     pub(super) async fn run<F: std::future::Future>(
@@ -567,11 +755,49 @@ impl Drop for WorkerLease {
 }
 pub(super) struct AttemptGuard {
     state: Arc<SchedulerState>,
-    _permit: OwnedSemaphorePermit,
+    _lease: AttemptLease,
 }
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
         self.state.lock().stats.active_attempts -= 1;
+    }
+}
+/// One attempt's place among the attempt slots: a waiter until it is granted
+/// a slot, then the holder of that slot. Dropping it leaves the queue or
+/// frees the slot, and hands the free slots to the attempts that wait.
+struct AttemptLease {
+    state: Arc<SchedulerState>,
+    tenant: String,
+    arrival: u64,
+    granted: oneshot::Receiver<()>,
+}
+impl AttemptLease {
+    fn join(state: &Arc<SchedulerState>, tenant: &str) -> Option<Self> {
+        let mut inner = state.lock();
+        if inner.closed {
+            return None;
+        }
+        let (waiter, granted) = oneshot::channel();
+        let arrival = inner.attempt_slots.order.enqueue(tenant, waiter);
+        inner.attempt_slots.grant();
+        Some(Self {
+            state: Arc::clone(state),
+            tenant: tenant.to_string(),
+            arrival,
+            granted,
+        })
+    }
+}
+impl Drop for AttemptLease {
+    fn drop(&mut self) {
+        let mut inner = self.state.lock();
+        let slots = &mut inner.attempt_slots;
+        // A waiter that is no longer in the queue was granted its slot.
+        if slots.order.remove(&self.tenant, self.arrival).is_none() {
+            slots.order.finish(&self.tenant);
+            slots.free += 1;
+        }
+        slots.grant();
     }
 }
 /// A running activation. Dropping it removes the activation's entry, which
@@ -588,12 +814,13 @@ impl Drop for ActivationLease {
         let removed = {
             let mut inner = self.state.lock();
             inner.stats.active_activations -= 1;
+            inner.activation_order.finish(&self.key.0);
             if inner
                 .activations
                 .get(&self.key)
                 .is_some_and(|a| a.snapshot.generation.same_generation(&self.generation))
             {
-                inner.activations.remove(&self.key)
+                inner.remove_activation(&self.key)
             } else {
                 None
             }
@@ -619,13 +846,22 @@ impl SchedulerOwner {
                 inner: Mutex::new(Inner {
                     stats: DispatchSnapshot {
                         event_queue_capacity: config.event_queue_capacity,
+                        event_queue_capacity_per_tenant: config
+                            .event_queue_capacity_per_tenant
+                            .unwrap_or(config.event_queue_capacity),
                         max_pending_notifications: config.max_pending_notifications,
                         per_subscription_queue_capacity: config.per_subscription_queue_capacity,
                         max_pending_notifications_per_tenant: config
                             .max_pending_notifications_per_tenant
                             .unwrap_or(config.max_pending_notifications),
                         dispatch_concurrency: config.dispatch_concurrency,
+                        dispatch_concurrency_per_tenant: config
+                            .dispatch_concurrency_per_tenant
+                            .unwrap_or(config.dispatch_concurrency),
                         handshake_concurrency: config.handshake_concurrency,
+                        handshake_concurrency_per_tenant: config
+                            .handshake_concurrency_per_tenant
+                            .unwrap_or(config.handshake_concurrency),
                         ingress_queued: 0,
                         evaluating_events: 0,
                         resident_notifications: 0,
@@ -636,6 +872,7 @@ impl SchedulerOwner {
                         pending_activations: 0,
                         active_activations: 0,
                         dropped_ingress_full: 0,
+                        dropped_ingress_tenant_full: 0,
                         dropped_ingress_closed: 0,
                         dropped_global_full: 0,
                         dropped_tenant_full: 0,
@@ -646,13 +883,20 @@ impl SchedulerOwner {
                     },
                     queues: HashMap::new(),
                     tenant_resident: HashMap::new(),
+                    attempt_slots: AttemptSlots::new(
+                        config.dispatch_concurrency,
+                        config
+                            .dispatch_concurrency_per_tenant
+                            .unwrap_or(config.dispatch_concurrency),
+                    ),
+                    tenant_ingress: HashMap::new(),
                     activations: HashMap::new(),
+                    activation_order: ActivationOrder::default(),
                     closed: false,
                 }),
                 shutdown,
                 activation_wake: Notify::new(),
                 ingress_slots: Arc::new(Semaphore::new(config.event_queue_capacity)),
-                attempts: Arc::new(Semaphore::new(config.dispatch_concurrency)),
                 worker_slots: Arc::new(Semaphore::new(config.max_pending_notifications)),
                 activation_slots: Arc::new(Semaphore::new(config.handshake_concurrency)),
             }),
@@ -699,24 +943,7 @@ impl SchedulerOwner {
                     let Ok(permit) = Arc::clone(&state.activation_slots).try_acquire_owned() else {
                         break;
                     };
-                    let next = {
-                        let mut inner = state.lock();
-                        if inner.closed {
-                            None
-                        } else {
-                            let next = inner.activations.iter_mut().find(|(_, a)| !a.running).map(
-                                |(key, a)| {
-                                    a.running = true;
-                                    (key.clone(), a.snapshot.clone())
-                                },
-                            );
-                            if next.is_some() {
-                                inner.stats.pending_activations -= 1;
-                                inner.stats.active_activations += 1;
-                            }
-                            next
-                        }
-                    };
+                    let next = state.lock().start_next_activation();
                     let Some((k, snapshot)) = next else {
                         break;
                     };
@@ -759,8 +986,11 @@ impl SchedulerOwner {
         *started = true;
         true
     }
+    /// Admits one resource event of `tenant`, or sheds it without calling
+    /// `build` when the ingress queue, or the tenant's share of it, is full.
     pub(super) fn enqueue(
         &self,
+        tenant: &str,
         build: impl FnOnce() -> ResourceEvent,
         receipt: bool,
     ) -> Option<oneshot::Receiver<()>> {
@@ -770,12 +1000,12 @@ impl SchedulerOwner {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 self.state.lock().stats.dropped_ingress_full += 1;
-                warn!("Subscription resource event shed: ingress queue full (drop-new)");
+                warn!(tenant_id = %tenant, "Subscription resource event shed: ingress queue full (drop-new)");
                 return None;
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
                 self.state.lock().stats.dropped_ingress_closed += 1;
-                warn!("Subscription resource event shed: ingress closed");
+                warn!(tenant_id = %tenant, "Subscription resource event shed: ingress closed");
                 return None;
             }
         };
@@ -783,12 +1013,12 @@ impl SchedulerOwner {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.state.lock().stats.dropped_ingress_full += 1;
-                warn!("Subscription resource event shed: ingress queue full (drop-new)");
+                warn!(tenant_id = %tenant, "Subscription resource event shed: ingress queue full (drop-new)");
                 return None;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.state.lock().stats.dropped_ingress_closed += 1;
-                warn!("Subscription resource event shed: ingress closed");
+                warn!(tenant_id = %tenant, "Subscription resource event shed: ingress closed");
                 return None;
             }
         };
@@ -798,11 +1028,20 @@ impl SchedulerOwner {
                 inner.stats.dropped_ingress_closed += 1;
                 return None;
             }
+            if inner.tenant_ingress.get(tenant).copied().unwrap_or(0)
+                >= inner.stats.event_queue_capacity_per_tenant
+            {
+                inner.stats.dropped_ingress_tenant_full += 1;
+                warn!(tenant_id = %tenant, "Subscription resource event shed: tenant share of the ingress queue full (drop-new)");
+                return None;
+            }
+            *inner.tenant_ingress.entry(tenant.to_string()).or_default() += 1;
             inner.stats.ingress_queued += 1;
         }
         let ingress = IngressGuard {
             state: Arc::downgrade(&self.state),
             permit: Some(ingress_permit),
+            tenant: tenant.to_string(),
         };
         let (completion, receiver) = if receipt {
             let (ticket, receiver) = CompletionTicket::new();
@@ -913,10 +1152,14 @@ mod tests {
     async fn ingress_reserves_before_build_and_close_resolves_buffered_receipts() {
         let engine = engine(2);
         let owner = &engine.scheduler;
-        let receipt = owner.enqueue(event, true).unwrap();
+        let receipt = owner.enqueue("tenant", event, true).unwrap();
         assert!(
             owner
-                .enqueue(|| panic!("full admission must not clone/build"), false)
+                .enqueue(
+                    "tenant",
+                    || panic!("full admission must not clone/build"),
+                    false
+                )
                 .is_none()
         );
         assert_eq!(owner.state.snapshot().dropped_ingress_full, 1);
@@ -926,7 +1169,11 @@ mod tests {
         assert_eq!(owner.state.snapshot().ingress_queued, 0);
         assert!(
             owner
-                .enqueue(|| panic!("closed admission must not build"), false)
+                .enqueue(
+                    "tenant",
+                    || panic!("closed admission must not build"),
+                    false
+                )
                 .is_none()
         );
         assert_eq!(owner.state.snapshot().dropped_ingress_closed, 1);
@@ -935,7 +1182,7 @@ mod tests {
     async fn received_event_holds_ingress_budget_until_atomic_evaluation_handoff() {
         let engine = engine(2);
         let owner = &engine.scheduler;
-        let receipt = owner.enqueue(event, true).unwrap();
+        let receipt = owner.enqueue("tenant", event, true).unwrap();
         let mut receiver = owner.receiver.lock().unwrap().take().unwrap();
         let work = receiver.try_recv().unwrap(); // mpsc has released its slot
         assert_eq!(owner.sender.capacity(), 1);
@@ -949,6 +1196,7 @@ mod tests {
         assert!(
             owner
                 .enqueue(
+                    "tenant",
                     || panic!("received but not evaluating still owns the ingress slot"),
                     false
                 )
@@ -968,6 +1216,7 @@ mod tests {
         );
         let second = owner
             .enqueue(
+                "tenant",
                 || {
                     let snapshot = owner.state.snapshot();
                     assert_eq!(
@@ -994,9 +1243,91 @@ mod tests {
         assert!(owner.state.ingress_slots.is_closed());
         assert!(
             owner
-                .enqueue(|| panic!("closed ingress must not build"), false)
+                .enqueue("tenant", || panic!("closed ingress must not build"), false)
                 .is_none()
         );
+    }
+
+    fn event_of(tenant: &str) -> ResourceEvent {
+        ResourceEvent {
+            tenant_id: TenantId::new(tenant),
+            ..event()
+        }
+    }
+    fn queued_for(owner: &SchedulerOwner, tenant: &str) -> usize {
+        owner
+            .state
+            .lock()
+            .tenant_ingress
+            .get(tenant)
+            .copied()
+            .unwrap_or(0)
+    }
+    #[tokio::test]
+    async fn one_tenant_holds_at_most_its_share_of_the_ingress_queue() {
+        let engine = SubscriptionEngine::new(
+            SubscriptionConfig {
+                event_queue_capacity: 4,
+                event_queue_capacity_per_tenant: Some(2),
+                ..Default::default()
+            },
+            "http://localhost".into(),
+        );
+        let owner = &engine.scheduler;
+        assert_eq!(owner.state.snapshot().event_queue_capacity_per_tenant, 2);
+        for _ in 0..2 {
+            owner.enqueue("busy", || event_of("busy"), false);
+        }
+        for _ in 0..3 {
+            owner.enqueue(
+                "busy",
+                || panic!("a tenant at its share must not clone/build"),
+                false,
+            );
+        }
+        let snapshot = owner.state.snapshot();
+        assert_eq!(snapshot.ingress_queued, 2);
+        assert_eq!(snapshot.dropped_ingress_tenant_full, 3);
+        assert_eq!(snapshot.dropped_ingress_full, 0);
+
+        for _ in 0..2 {
+            owner.enqueue("quiet", || event_of("quiet"), false);
+        }
+        let snapshot = owner.state.snapshot();
+        assert_eq!(
+            snapshot.ingress_queued, 4,
+            "another tenant keeps the rest of the queue"
+        );
+        assert_eq!(queued_for(owner, "busy"), 2);
+        assert_eq!(queued_for(owner, "quiet"), 2);
+
+        owner.enqueue("quiet", || panic!("a full queue must not build"), false);
+        let snapshot = owner.state.snapshot();
+        assert_eq!(snapshot.dropped_ingress_full, 1);
+        assert_eq!(snapshot.dropped_ingress_tenant_full, 3);
+
+        let mut receiver = owner.receiver.lock().unwrap().take().unwrap();
+        let EventWork {
+            event: first,
+            completion: _,
+            ingress,
+        } = receiver.try_recv().unwrap();
+        assert_eq!(first.tenant_id.as_str(), "busy");
+        let evaluating = ingress.begin_evaluation(&owner.state);
+        assert_eq!(
+            queued_for(owner, "busy"),
+            1,
+            "an event under evaluation no longer counts against its tenant"
+        );
+        owner.enqueue("busy", || event_of("busy"), false);
+        assert_eq!(queued_for(owner, "busy"), 2);
+        assert_eq!(owner.state.snapshot().ingress_queued, 4);
+        assert_eq!(owner.state.snapshot().dropped_ingress_tenant_full, 3);
+
+        drop(evaluating);
+        drop(receiver);
+        assert_eq!(owner.state.snapshot().ingress_queued, 0);
+        assert!(owner.state.lock().tenant_ingress.is_empty());
     }
 
     #[test]
@@ -1071,7 +1402,15 @@ mod tests {
         let state = &engine.scheduler.state;
 
         let resident = state.reserve(&bad).unwrap();
-        state.submit(&engine.core, bad, json!({}), 1, resident, None);
+        state.submit(
+            &engine.core,
+            bad,
+            json!({}),
+            "Patient".into(),
+            1,
+            resident,
+            None,
+        );
         settle(|| {
             let s = state.snapshot();
             s.notification_workers == 0 && s.resident_notifications == 0
@@ -1080,7 +1419,15 @@ mod tests {
         assert!(state.lock().queues.is_empty(), "the queue is released");
 
         let resident = state.reserve(&good).unwrap();
-        state.submit(&engine.core, good, json!({}), 2, resident, None);
+        state.submit(
+            &engine.core,
+            good,
+            json!({}),
+            "Patient".into(),
+            2,
+            resident,
+            None,
+        );
         tokio::time::timeout(Duration::from_secs(5), async {
             while hook
                 .received_requests()
@@ -1125,7 +1472,15 @@ mod tests {
         // All three are queued before the worker is first polled.
         for n in 1..=3 {
             let resident = state.reserve(&bad).unwrap();
-            state.submit(&engine.core, bad.clone(), json!({}), n, resident, None);
+            state.submit(
+                &engine.core,
+                bad.clone(),
+                json!({}),
+                "Patient".into(),
+                n,
+                resident,
+                None,
+            );
         }
         settle(|| {
             let s = state.snapshot();
@@ -1294,6 +1649,7 @@ mod tests {
             &engine.core,
             snapshot.clone(),
             json!({}),
+            "Patient".into(),
             1,
             resident,
             Some(ticket),
@@ -1303,10 +1659,19 @@ mod tests {
         assert_eq!(state.snapshot().resident_notifications, 0);
         drop(lease);
         // A live job waits for an attempt slot; close must cancel the wait.
-        let _attempt = Arc::clone(&state.attempts).acquire_owned().await.unwrap();
+        let other = snapshot_with_endpoint(&engine, "b", "http://localhost/hook");
+        let _attempt = state.attempt(&other).await.unwrap();
         let resident = state.reserve(&snapshot).unwrap();
         let (ticket, receipt) = CompletionTicket::new();
-        state.submit(&engine.core, snapshot, json!({}), 2, resident, Some(ticket));
+        state.submit(
+            &engine.core,
+            snapshot,
+            json!({}),
+            "Patient".into(),
+            2,
+            resident,
+            Some(ticket),
+        );
         settle(|| state.snapshot().active_notifications == 1).await;
         state.close();
         tokio::time::timeout(Duration::from_secs(2), receipt)
@@ -1404,13 +1769,240 @@ mod tests {
         assert_eq!(engine.dispatch_snapshot().pending_activations, 0);
     }
 
+    #[test]
+    fn pending_activations_take_turns_by_tenant_in_arrival_order() {
+        let key = |tenant: &str, id: &str| (tenant.to_string(), id.to_string());
+        let mut order = ActivationOrder::default();
+        for id in ["1", "2", "3"] {
+            order.push(&key("noisy", id));
+        }
+        order.push(&key("quiet", "1"));
+        assert_eq!(order.start_next(1), Some(key("noisy", "1")));
+        order.finish("noisy");
+        assert_eq!(order.start_next(1), Some(key("quiet", "1")));
+        order.finish("quiet");
+        assert_eq!(order.start_next(1), Some(key("noisy", "2")));
+        order.finish("noisy");
+        assert_eq!(order.start_next(1), Some(key("noisy", "3")));
+        order.finish("noisy");
+        assert_eq!(order.start_next(1), None);
+        assert!(order.pending.is_empty() && order.turns.is_empty() && order.running.is_empty());
+    }
+
+    #[test]
+    fn a_tenant_at_its_activation_share_is_skipped_and_keeps_its_turn() {
+        let key = |tenant: &str, id: &str| (tenant.to_string(), id.to_string());
+        let mut order = ActivationOrder::default();
+        for id in ["1", "2", "3", "4"] {
+            order.push(&key("noisy", id));
+        }
+        assert_eq!(order.start_next(2), Some(key("noisy", "1")));
+        assert_eq!(order.start_next(2), Some(key("noisy", "2")));
+        assert_eq!(order.start_next(2), None, "the share is held");
+        order.push(&key("quiet", "1"));
+        order.push(&key("quiet", "2"));
+        assert_eq!(order.start_next(2), Some(key("quiet", "1")));
+        order.finish("noisy");
+        assert_eq!(order.start_next(2), Some(key("noisy", "3")));
+        assert_eq!(order.start_next(2), Some(key("quiet", "2")));
+    }
+
+    #[test]
+    fn a_removed_pending_activation_leaves_the_order() {
+        let key = |tenant: &str, id: &str| (tenant.to_string(), id.to_string());
+        let mut order = ActivationOrder::default();
+        let first = order.push(&key("a", "1"));
+        order.push(&key("a", "2"));
+        let only = order.push(&key("b", "1"));
+        order.push(&key("c", "1"));
+        order.remove("a", first);
+        order.remove("b", only);
+        assert_eq!(order.turns, ["a", "c"]);
+        assert_eq!(order.start_next(1), Some(key("a", "2")));
+        assert_eq!(order.start_next(1), Some(key("c", "1")));
+        assert_eq!(order.start_next(1), None);
+    }
+
+    /// A tenant whose receivers never answer the handshake holds its share of
+    /// the activation slots, and another tenant's Subscription still activates.
+    #[tokio::test]
+    async fn one_tenant_cannot_hold_every_activation_slot() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Connections complete in the backlog and are never accepted.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_uri = format!("http://{}/hook", stalled.local_addr().unwrap());
+        let hook = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&hook)
+            .await;
+        let engine = SubscriptionEngine::new(
+            SubscriptionConfig {
+                handshake_concurrency: 4,
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+            "http://localhost".into(),
+        );
+        for tenant in ["noisy", "quiet"] {
+            engine.topic_registry().add_topic(
+                tenant,
+                TopicDefinition {
+                    canonical_url: "topic".into(),
+                    title: None,
+                    resource_triggers: vec![],
+                    can_filter_by: vec![],
+                    notification_shape: vec![],
+                },
+            );
+        }
+        let register = |tenant: &str, id: &str, endpoint: &str| {
+            let resource = crate::manager::tests::build_subscription_json(
+                "topic",
+                "rest-hook",
+                Some(endpoint),
+            );
+            engine
+                .manager()
+                .register(tenant, id, &resource, FhirVersion::default())
+                .unwrap();
+            engine.manager().get_snapshot(tenant, id).unwrap()
+        };
+        assert!(engine.scheduler.start(&engine.core));
+        let state = &engine.scheduler.state;
+        assert_eq!(state.snapshot().handshake_concurrency_per_tenant, 2);
+
+        for n in 0..6 {
+            state.request_activation(register("noisy", &format!("s{n}"), &stalled_uri));
+        }
+        settle(|| state.snapshot().active_activations == 2).await;
+        assert_eq!(state.snapshot().pending_activations, 4);
+
+        let mut receipt = state.request_activation(register("quiet", "a", &hook.uri()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*receipt.borrow_and_update() {
+                if receipt.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the other tenant's activation gets a slot");
+        assert_eq!(
+            engine
+                .manager()
+                .get_snapshot("quiet", "a")
+                .unwrap()
+                .subscription
+                .status,
+            SubscriptionStatusCode::Active
+        );
+        settle(|| state.snapshot().active_activations == 2).await;
+        assert_eq!(state.snapshot().pending_activations, 4);
+    }
+
+    /// The configured share replaces the default of half the slots, and a share
+    /// equal to the limit lets one tenant run every slot.
+    #[tokio::test]
+    async fn the_configured_activation_share_is_used() {
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_uri = format!("http://{}/hook", stalled.local_addr().unwrap());
+        for (configured, running) in [(None, 2), (Some(3), 3), (Some(4), 4)] {
+            let engine = SubscriptionEngine::new(
+                SubscriptionConfig {
+                    handshake_concurrency: 4,
+                    handshake_concurrency_per_tenant: configured,
+                    allow_private_endpoints: true,
+                    ..Default::default()
+                },
+                "http://localhost".into(),
+            );
+            engine.topic_registry().add_topic(
+                "tenant",
+                TopicDefinition {
+                    canonical_url: "topic".into(),
+                    title: None,
+                    resource_triggers: vec![],
+                    can_filter_by: vec![],
+                    notification_shape: vec![],
+                },
+            );
+            assert!(engine.scheduler.start(&engine.core));
+            let state = &engine.scheduler.state;
+            assert_eq!(state.snapshot().handshake_concurrency_per_tenant, running);
+            for n in 0..4 {
+                let resource = crate::manager::tests::build_subscription_json(
+                    "topic",
+                    "rest-hook",
+                    Some(&stalled_uri),
+                );
+                engine
+                    .manager()
+                    .register(
+                        "tenant",
+                        &format!("s{n}"),
+                        &resource,
+                        FhirVersion::default(),
+                    )
+                    .unwrap();
+                state.request_activation(
+                    engine
+                        .manager()
+                        .get_snapshot("tenant", &format!("s{n}"))
+                        .unwrap(),
+                );
+            }
+            settle(|| state.snapshot().active_activations == running).await;
+            assert_eq!(state.snapshot().pending_activations, 4 - running);
+        }
+    }
+
+    /// An activation that is removed while it runs gives its slot and its place
+    /// in the tenant's share to the next one.
+    #[tokio::test]
+    async fn a_deleted_subscription_returns_its_activation_share() {
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_uri = format!("http://{}/hook", stalled.local_addr().unwrap());
+        let engine = engine(4); // one handshake slot
+        let a = snapshot_with_endpoint(&engine, "a", &stalled_uri);
+        let b = snapshot_with_endpoint(&engine, "b", &stalled_uri);
+        assert!(engine.scheduler.start(&engine.core));
+        let state = &engine.scheduler.state;
+        state.request_activation(a);
+        settle(|| state.snapshot().active_activations == 1).await;
+        state.request_activation(b.clone());
+        assert_eq!(state.snapshot().pending_activations, 1);
+
+        engine.manager().deregister("tenant", "a");
+        state.invalidate_registration("tenant", "a");
+        settle(|| {
+            let s = state.snapshot();
+            s.active_activations == 1 && s.pending_activations == 0
+        })
+        .await;
+        assert!(state.lock().activations.contains_key(&key(&b)));
+        assert_eq!(
+            state.lock().activation_order.running.get("tenant"),
+            Some(&1)
+        );
+
+        engine.manager().deregister("tenant", "b");
+        state.invalidate_registration("tenant", "b");
+        settle(|| state.snapshot().active_activations == 0).await;
+        assert!(state.lock().activation_order.running.is_empty());
+        assert!(state.lock().activations.is_empty());
+    }
+
     #[tokio::test]
     async fn attempt_waiters_acquire_fairly_and_release_the_slot_between_attempts() {
         let engine = engine(2);
         let a = snapshot(&engine, "a");
         let b = snapshot(&engine, "b");
         let state = &engine.scheduler.state;
-        let held = Arc::clone(&state.attempts).acquire_owned().await.unwrap();
+        let holder = snapshot(&engine, "holder");
+        let held = state.attempt(&holder).await.unwrap();
         let first = state.attempt(&a);
         let second = state.attempt(&b);
         tokio::pin!(first, second);
@@ -1424,6 +2016,261 @@ mod tests {
         let second = second.await.unwrap();
         assert_eq!(state.snapshot().active_attempts, 1);
         drop(second);
+        assert_eq!(state.snapshot().active_attempts, 0);
+    }
+
+    fn two_tenant_engine(dispatch_concurrency: usize) -> SubscriptionEngine {
+        tenant_engine(dispatch_concurrency, &["noisy", "quiet"])
+    }
+    fn tenant_engine(dispatch_concurrency: usize, tenants: &[&str]) -> SubscriptionEngine {
+        let engine = SubscriptionEngine::new(
+            SubscriptionConfig {
+                dispatch_concurrency,
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+            "http://localhost".into(),
+        );
+        for tenant in tenants {
+            engine.topic_registry().add_topic(
+                tenant,
+                TopicDefinition {
+                    canonical_url: "topic".into(),
+                    title: None,
+                    resource_triggers: vec![],
+                    can_filter_by: vec![],
+                    notification_shape: vec![],
+                },
+            );
+        }
+        engine
+    }
+    /// Slots held plus attempts waiting, per tenant that has either.
+    fn attempt_users(state: &SchedulerState) -> HashMap<String, usize> {
+        let inner = state.lock();
+        let order = &inner.attempt_slots.order;
+        let mut users = order.running.clone();
+        for (tenant, pending) in &order.pending {
+            *users.entry(tenant.clone()).or_default() += pending.len();
+        }
+        users
+    }
+    fn subscribe(engine: &SubscriptionEngine, tenant: &str, id: &str) -> SubscriptionSnapshot {
+        let resource = crate::manager::tests::build_subscription_json(
+            "topic",
+            "rest-hook",
+            Some("http://localhost/hook"),
+        );
+        engine
+            .manager()
+            .register(tenant, id, &resource, FhirVersion::default())
+            .unwrap();
+        engine.manager().get_snapshot(tenant, id).unwrap()
+    }
+
+    /// One tenant's attempts stop at its share of the attempt slots, so
+    /// another tenant's attempt starts while the first tenant's are held.
+    #[tokio::test]
+    async fn one_tenant_cannot_hold_every_attempt_slot() {
+        let engine = two_tenant_engine(4);
+        let state = &engine.scheduler.state;
+        assert_eq!(state.snapshot().dispatch_concurrency, 4);
+        assert_eq!(state.snapshot().dispatch_concurrency_per_tenant, 2);
+        let a = subscribe(&engine, "noisy", "a");
+        let b = subscribe(&engine, "noisy", "b");
+        let c = subscribe(&engine, "noisy", "c");
+        let q = subscribe(&engine, "quiet", "a");
+
+        let first = state.attempt(&a).await.expect("within the share");
+        let second = state.attempt(&b).await.expect("within the share");
+        let third = state.attempt(&c);
+        tokio::pin!(third);
+        assert!(futures::poll!(&mut third).is_pending());
+        assert_eq!(state.snapshot().active_attempts, 2);
+
+        let quiet = state
+            .attempt(&q)
+            .await
+            .expect("the other tenant still has a slot");
+        assert_eq!(state.snapshot().active_attempts, 3);
+        assert!(futures::poll!(&mut third).is_pending());
+
+        drop(first);
+        let third = third.await.expect("a released slot goes to the waiter");
+        assert_eq!(state.snapshot().active_attempts, 3);
+
+        drop(second);
+        drop(third);
+        drop(quiet);
+        assert_eq!(state.snapshot().active_attempts, 0);
+        assert!(attempt_users(state).is_empty());
+    }
+
+    /// A tenant waiting for its own share does not queue for the shared
+    /// slots, so it cannot delay another tenant that arrives later.
+    #[tokio::test]
+    async fn tenant_at_its_share_does_not_queue_ahead_of_another_tenant() {
+        let engine = two_tenant_engine(2);
+        let state = &engine.scheduler.state;
+        assert_eq!(state.snapshot().dispatch_concurrency_per_tenant, 1);
+        let a = subscribe(&engine, "noisy", "a");
+        let b = subscribe(&engine, "noisy", "b");
+        let q = subscribe(&engine, "quiet", "a");
+        let r = subscribe(&engine, "quiet", "b");
+
+        let held = state.attempt(&a).await.unwrap();
+        let noisy_waiter = state.attempt(&b);
+        tokio::pin!(noisy_waiter);
+        assert!(futures::poll!(&mut noisy_waiter).is_pending());
+
+        let quiet = state.attempt(&q).await.unwrap();
+        assert_eq!(state.snapshot().active_attempts, 2);
+        drop(quiet);
+        assert!(futures::poll!(&mut noisy_waiter).is_pending());
+        let quiet = state.attempt(&r).await.unwrap();
+        assert_eq!(state.snapshot().active_attempts, 2);
+
+        drop(held);
+        drop(quiet);
+        let noisy = noisy_waiter.await.unwrap();
+        assert_eq!(state.snapshot().active_attempts, 1);
+        drop(noisy);
+        assert!(attempt_users(state).is_empty());
+    }
+
+    /// Two tenants whose attempts hang hold what their shares allow, and a
+    /// tenant that holds no slot still gets one at once (#3634).
+    #[tokio::test]
+    async fn tenants_at_their_share_leave_an_attempt_slot_for_a_tenant_that_holds_none() {
+        let engine = tenant_engine(4, &["noisy", "loud", "quiet"]);
+        let state = &engine.scheduler.state;
+        assert_eq!(state.snapshot().dispatch_concurrency_per_tenant, 2);
+        let noisy: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|id| subscribe(&engine, "noisy", id))
+            .collect();
+        let loud: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|id| subscribe(&engine, "loud", id))
+            .collect();
+        let q = subscribe(&engine, "quiet", "a");
+        let r = subscribe(&engine, "quiet", "b");
+
+        let noisy_first = state.attempt(&noisy[0]).await.expect("within the share");
+        let noisy_second = state.attempt(&noisy[1]).await.expect("within the share");
+        let noisy_waiter = state.attempt(&noisy[2]);
+        let loud_first = state.attempt(&loud[0]).await.expect("holds no slot yet");
+        let loud_waiter = state.attempt(&loud[1]);
+        tokio::pin!(noisy_waiter, loud_waiter);
+        assert!(futures::poll!(&mut noisy_waiter).is_pending());
+        assert!(
+            futures::poll!(&mut loud_waiter).is_pending(),
+            "a tenant that holds a slot does not take the last free one"
+        );
+        assert_eq!(state.snapshot().active_attempts, 3);
+
+        let quiet = state.attempt(&q);
+        tokio::pin!(quiet);
+        let std::task::Poll::Ready(Some(quiet)) = futures::poll!(&mut quiet) else {
+            panic!("a tenant that holds no slot gets one while the others hang");
+        };
+        assert_eq!(state.snapshot().active_attempts, 4);
+        drop(quiet);
+        let quiet = state.attempt(&r);
+        tokio::pin!(quiet);
+        let std::task::Poll::Ready(Some(quiet)) = futures::poll!(&mut quiet) else {
+            panic!("the slot is there for the next attempt of that tenant");
+        };
+        assert!(futures::poll!(&mut loud_waiter).is_pending());
+
+        // One free slot stays reserved; a second one goes to the next tenant
+        // in turn that is below its share.
+        drop(noisy_first);
+        assert!(futures::poll!(&mut noisy_waiter).is_pending());
+        assert!(futures::poll!(&mut loud_waiter).is_pending());
+        assert_eq!(state.snapshot().active_attempts, 3);
+        drop(quiet);
+        let noisy_third = noisy_waiter.await.expect("idle capacity is used");
+        assert!(futures::poll!(&mut loud_waiter).is_pending());
+        assert_eq!(state.snapshot().active_attempts, 3);
+
+        drop(loud_first);
+        let loud_second = loud_waiter.await.expect("it holds no slot again");
+        drop((noisy_second, noisy_third, loud_second));
+        assert_eq!(state.snapshot().active_attempts, 0);
+        assert!(attempt_users(state).is_empty());
+        assert_eq!(state.lock().attempt_slots.free, 4);
+    }
+
+    /// A share equal to the concurrency reserves nothing, so a single tenant
+    /// uses every slot.
+    #[tokio::test]
+    async fn a_share_of_every_attempt_slot_reserves_none() {
+        let engine = SubscriptionEngine::new(
+            SubscriptionConfig {
+                dispatch_concurrency: 2,
+                dispatch_concurrency_per_tenant: Some(2),
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+            "http://localhost".into(),
+        );
+        engine.topic_registry().add_topic(
+            "noisy",
+            TopicDefinition {
+                canonical_url: "topic".into(),
+                title: None,
+                resource_triggers: vec![],
+                can_filter_by: vec![],
+                notification_shape: vec![],
+            },
+        );
+        let state = &engine.scheduler.state;
+        let a = subscribe(&engine, "noisy", "a");
+        let b = subscribe(&engine, "noisy", "b");
+        let first = state.attempt(&a).await.unwrap();
+        let second = state.attempt(&b);
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_ready());
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn abandoned_and_cancelled_attempt_waiters_release_their_tenant_claim() {
+        let engine = two_tenant_engine(2);
+        let state = &engine.scheduler.state;
+        let a = subscribe(&engine, "noisy", "a");
+        let b = subscribe(&engine, "noisy", "b");
+        let c = subscribe(&engine, "noisy", "c");
+        let users = || attempt_users(state).get("noisy").copied();
+
+        let held = state.attempt(&a).await.unwrap();
+        {
+            let abandoned = state.attempt(&b);
+            tokio::pin!(abandoned);
+            assert!(futures::poll!(&mut abandoned).is_pending());
+            assert_eq!(users(), Some(2));
+        }
+        assert_eq!(users(), Some(1));
+
+        let cancelled = state.attempt(&b);
+        tokio::pin!(cancelled);
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        engine.manager().deregister("noisy", "b");
+        assert!(cancelled.await.is_none());
+        assert_eq!(users(), Some(1));
+
+        drop(held);
+        assert_eq!(users(), None);
+
+        let held = state.attempt(&a).await.expect("the slot is free again");
+        let closing = state.attempt(&c);
+        tokio::pin!(closing);
+        assert!(futures::poll!(&mut closing).is_pending());
+        state.close();
+        assert!(closing.await.is_none());
+        drop(held);
+        assert_eq!(users(), None);
         assert_eq!(state.snapshot().active_attempts, 0);
     }
 
@@ -1459,6 +2306,7 @@ mod tests {
             queue.pending.push_back(DeliveryJob {
                 snapshot: replacement.clone(),
                 bundle: json!({}),
+                focus_type: "Patient".into(),
                 event_number: 1,
                 resident,
                 _completion: Some(ticket),

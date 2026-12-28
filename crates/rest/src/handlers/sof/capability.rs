@@ -97,11 +97,35 @@ pub(crate) fn reindex_definition() -> Value {
         "parameter": [
             {
                 "name": "clearExisting", "use": "in", "min": 0, "max": "1", "type": "boolean",
-                "documentation": "Clear each index before rebuilding it. Defaults to false, which overwrites entries in place; a resource deleted from the primary since the last index keeps its stale entry unless this is set."
+                "documentation": "Rebuild the scope, then drop the index entries of resources the primary no longer holds. The index is not emptied first. Defaults to false, which overwrites entries in place; a resource deleted from the primary since the last index keeps its stale entry unless this is set."
+            },
+            {
+                "name": "clearOnly", "use": "in", "min": 0, "max": "1", "type": "boolean",
+                "documentation": "Empty the scope's index entries and do not rebuild them. The scope stays unsearchable until a later rebuild."
+            },
+            {
+                "name": "metadataOnly", "use": "in", "min": 0, "max": "1", "type": "boolean",
+                "documentation": "Recompute only per-resource search metadata and leave the search index untouched. MongoDB only; 501 elsewhere."
+            },
+            {
+                "name": "skipExistingMetadata", "use": "in", "min": 0, "max": "1", "type": "boolean",
+                "documentation": "With metadataOnly, leave alone resources whose metadata is already current."
             },
             {
                 "name": "batchSize", "use": "in", "min": 0, "max": "1", "type": "integer",
-                "documentation": "Resources read and rewritten per page. Defaults to 100."
+                "documentation": "Resources read and rewritten per page. Defaults to 100; capped at 10,000."
+            },
+            {
+                "name": "idStart", "use": "in", "min": 0, "max": "1", "type": "string",
+                "documentation": "First resource id to reindex (included), compared as a string. Type level only; 501 on a backend without id ranges."
+            },
+            {
+                "name": "idEnd", "use": "in", "min": 0, "max": "1", "type": "string",
+                "documentation": "Resource id where the run stops (not included), compared as a string. Type level only; 501 on a backend without id ranges."
+            },
+            {
+                "name": "updatedSince", "use": "in", "min": 0, "max": "1", "type": "instant",
+                "documentation": "Rebuild only resources stored or updated at or after this instant. 501 on a backend without a time index."
             },
             {
                 "name": "jobId", "use": "out", "min": 1, "max": "1", "type": "string",
@@ -127,6 +151,7 @@ pub(crate) fn sql_run_definition() -> Value {
         "kind": "operation",
         "code": "sql-run",
         "base": helios_sof::canonical::SQL_RUN_OPERATION_DEFINITION,
+        "description": "Evaluates a ViewDefinition, SQLQuery Library, or SQLView Library synchronously. Over stored data, each of the three supports RFC 7240 Prefer: peek[=auto|prefix|cohort][; patients=K], wait=N for a preview in bounded time, returned as a buffered 200 response with Preference-Applied and X-HFS-Peek headers. A run over inline resources (the resource parameter) ignores Prefer: peek.",
         "system": true,
         "type": false,
         "instance": false,
@@ -157,7 +182,20 @@ pub(crate) fn sql_run_definition() -> Value {
             {"name": "patient", "use": "in", "min": 0, "max": "*", "type": "Reference"},
             {"name": "group", "use": "in", "min": 0, "max": "*", "type": "Reference"},
             {"name": "_since", "use": "in", "min": 0, "max": "1", "type": "instant"},
-            {"name": "_limit", "use": "in", "min": 0, "max": "1", "type": "integer"},
+            {
+                "name": "_limit", "use": "in", "min": 0, "max": "1", "type": "integer",
+                "documentation": format!(
+                    "Maximum number of rows to return. ViewDefinition subject: 1..={view_max}, \
+                     and 400 outside that range. SQLQuery or SQLView Library subject: any \
+                     non-negative integer; the result is cut at the smaller of _limit and the \
+                     server's row cap, and a _limit above the cap is not an error. Under \
+                     Prefer: peek, for every subject: 1..={peek_max} (default {peek_default}), \
+                     and 400 outside that range.",
+                    view_max = super::run::MAX_VIEW_LIMIT,
+                    peek_max = super::peek::PEEK_MAX_LIMIT,
+                    peek_default = super::peek::PEEK_DEFAULT_LIMIT,
+                )
+            },
             {"name": "return", "use": "out", "min": 1, "max": "1", "type": "Binary"}
         ]
     })
@@ -289,13 +327,14 @@ mod tests {
             "no HL7 counterpart to subset — unlike the SQL on FHIR pair"
         );
 
-        // The in-parameters are exactly the two the kick-off handler reads; an
-        // OperationDefinition that named others would advertise support that
-        // does not exist.
-        let names = param_names(&d);
-        assert!(names.contains(&"clearExisting"));
-        assert!(names.contains(&"batchSize"));
-        assert!(names.contains(&"jobId"));
+        // The in-parameters are exactly the ones the kick-off handler accepts:
+        // it answers 400 for any other name.
+        let mut names = param_names(&d);
+        names.sort_unstable();
+        let mut expected = crate::handlers::reindex::REINDEX_PARAMETERS.to_vec();
+        expected.push("jobId");
+        expected.sort_unstable();
+        assert_eq!(names, expected);
     }
 
     #[test]
@@ -370,5 +409,41 @@ mod tests {
     #[test]
     fn run_offers_limit() {
         assert!(param_names(&sql_run_definition()).contains(&"_limit"));
+    }
+
+    /// The text names the subjects that support peek and the `_limit` ranges
+    /// the handlers accept, each by its own subject kind.
+    #[test]
+    fn run_describes_peek_for_libraries_and_the_limit_ranges_per_subject() {
+        let d = sql_run_definition();
+        let description = d["description"].as_str().unwrap();
+        assert!(
+            description.contains("each of the three supports RFC 7240 Prefer: peek"),
+            "{description}"
+        );
+        assert!(
+            !description.contains("single ViewDefinitions"),
+            "{description}"
+        );
+        let limit = d["parameter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "_limit")
+            .unwrap()["documentation"]
+            .as_str()
+            .unwrap();
+        assert!(
+            limit.contains("ViewDefinition subject: 1..=10000"),
+            "{limit}"
+        );
+        assert!(
+            limit.contains("Library subject: any non-negative integer"),
+            "{limit}"
+        );
+        assert!(
+            limit.contains("Prefer: peek, for every subject: 1..=1000 (default 100)"),
+            "{limit}"
+        );
     }
 }

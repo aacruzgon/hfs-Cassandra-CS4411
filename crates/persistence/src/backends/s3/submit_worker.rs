@@ -25,12 +25,13 @@
 //! A `409 ConditionalRequestConflict` (a conflicting write in flight on the same
 //! key) is retried like a lost race (#2047).
 //!
-//! What S3 does *not* give is a query. Three lookups the worker and REST layer
+//! What S3 does *not* give is a query. Four lookups the worker and REST layer
 //! need are cross-tenant and cannot scan tenant prefixes:
 //!
 //! | Lookup | Index namespace |
 //! |---|---|
 //! | next claimable manifest | `_system.bulk-submit/queue/` |
+//! | tenants with a manifest in flight | `_system.bulk-submit/leases/` |
 //! | poll token → submission | `_system.bulk-submit/tokens/` |
 //! | submissions past their TTL | `_system.bulk-submit/submissions/` |
 //!
@@ -45,6 +46,7 @@
 //! misconfiguration rather than writing into an arbitrary tenant's bucket —
 //! exactly how the per-user settings store behaves.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
@@ -61,6 +63,7 @@ use crate::core::bulk_submit::{
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
 };
+use crate::core::bulk_submit_secrets::{self, FetchSecretScope};
 use crate::core::bulk_submit_worker::{
     ManifestFetchParams, ManifestLease, ManifestWorkerView, PollTokenTarget, SubmitClaimStrategy,
     SubmitFileRecord, SubmitFileRow, SubmitWorkerStorage,
@@ -76,14 +79,17 @@ use super::user_settings::retry_backoff;
 
 /// Index namespace holding one entry per manifest awaiting or under a lease.
 const QUEUE_NAMESPACE: &str = "queue";
+/// Index namespace holding one marker per lease taken and not yet given up.
+const LEASE_NAMESPACE: &str = "leases";
 /// Index namespace mapping a poll token to its submission.
 const TOKEN_NAMESPACE: &str = "tokens";
 /// Index namespace holding one entry per submission, for the TTL sweep.
 const REGISTRY_NAMESPACE: &str = "submissions";
 
-/// How many queued manifests one claim attempt will race for before reporting
-/// "nothing available". A CAS can lose; walking a few candidates keeps a worker
-/// that keeps losing the head of the queue from starving.
+/// How many queued manifests of one tenant a claim attempt considers, and how
+/// many queue entries it reads at a time. A CAS can lose; walking a few
+/// candidates keeps a worker that keeps losing the head of the queue from
+/// starving.
 const CLAIM_CANDIDATES: usize = 16;
 
 /// Attempts at a compare-and-swap that lost its race (`412`) or met a
@@ -101,6 +107,21 @@ pub(super) fn internal_error(message: impl Into<String>) -> StorageError {
 
 /// Builds a `LeaseError::LeaseLost` for a submit manifest (the shared variant
 /// carries an `ExportJobId`, so we encode `submission/manifest` into it).
+/// The scope a manifest's fetch credentials are sealed for
+/// (GHSA-g93p-8hm6-4f25).
+fn fetch_secret_scope<'a>(
+    tenant: &'a TenantContext,
+    id: &'a SubmissionId,
+    manifest_id: &'a str,
+) -> FetchSecretScope<'a> {
+    FetchSecretScope {
+        tenant: tenant.tenant_id().as_str(),
+        submitter: &id.submitter,
+        submission_id: &id.submission_id,
+        manifest_id,
+    }
+}
+
 fn lease_lost(lease: &ManifestLease) -> LeaseError {
     LeaseError::LeaseLost {
         job_id: ExportJobId::from_string(format!("{}/{}", lease.submission_id, lease.manifest_id)),
@@ -179,39 +200,14 @@ impl S3Backend {
 
     /// Reads every entry in one worker-index namespace.
     async fn list_index_entries(&self, namespace: &str) -> StorageResult<Vec<SubmitIndexEntry>> {
-        self.list_index_entries_limited(namespace, usize::MAX).await
-    }
-
-    /// Reads at most `limit` entries from one worker-index namespace, oldest
-    /// first.
-    ///
-    /// Age comes from the listing's `last_modified`, not from the entry body, so
-    /// the claim path pays one `ListObjects` plus `limit` `GetObject`s per poll
-    /// instead of one `GetObject` per queued manifest. For the queue that
-    /// ordering *is* the enqueue order, since an entry is written once when its
-    /// manifest is added and deleted when it reaches a terminal state.
-    async fn list_index_entries_limited(
-        &self,
-        namespace: &str,
-        limit: usize,
-    ) -> StorageResult<Vec<SubmitIndexEntry>> {
         let location = self.submit_index_location()?;
         let prefix = location.keyspace.submit_index_prefix(namespace);
 
-        let mut objects: Vec<_> = self
-            .list_objects_all(&location.bucket, &prefix)
-            .await?
-            .into_iter()
-            .filter(|object| object.key.ends_with(".json"))
-            .collect();
-        // Key order breaks ties: the keys are digests, so it is arbitrary but
-        // stable, which keeps a same-millisecond batch from reshuffling between
-        // polls and starving one entry.
-        objects.sort_by(|a, b| (a.last_modified, &a.key).cmp(&(b.last_modified, &b.key)));
-        objects.truncate(limit);
-
         let mut out = Vec::new();
-        for object in objects {
+        for object in self.list_objects_all(&location.bucket, &prefix).await? {
+            if !object.key.ends_with(".json") {
+                continue;
+            }
             if let Some((entry, _)) = self
                 .get_json_object::<SubmitIndexEntry>(&location.bucket, &object.key)
                 .await?
@@ -222,14 +218,26 @@ impl S3Backend {
         Ok(out)
     }
 
-    /// Queue-entry id for one manifest of one submission.
-    fn queue_object_id(tenant: &TenantContext, id: &SubmissionId, manifest_id: &str) -> String {
+    /// Digest naming one manifest of one submission.
+    fn manifest_object_id(tenant: &TenantContext, id: &SubmissionId, manifest_id: &str) -> String {
         submit_index_object_id(&[
             tenant.tenant_id().as_str(),
             &id.submitter,
             &id.submission_id,
             manifest_id,
         ])
+    }
+
+    /// Queue-entry id for one manifest of one submission.
+    ///
+    /// Starts with the tenant's digest, so a listing of the queue tells which
+    /// tenant each entry belongs to without reading it.
+    fn queue_object_id(tenant: &TenantContext, id: &SubmissionId, manifest_id: &str) -> String {
+        format!(
+            "{}/{}",
+            tenant_digest(tenant.tenant_id().as_str()),
+            Self::manifest_object_id(tenant, id, manifest_id)
+        )
     }
 
     /// Registry-entry id for one submission.
@@ -286,6 +294,12 @@ impl S3Backend {
         self.delete_index_entry(
             QUEUE_NAMESPACE,
             &Self::queue_object_id(tenant, id, manifest_id),
+        )
+        .await?;
+        // The key of an entry written before the queue was keyed by tenant.
+        self.delete_index_entry(
+            QUEUE_NAMESPACE,
+            &Self::manifest_object_id(tenant, id, manifest_id),
         )
         .await
     }
@@ -359,7 +373,7 @@ impl S3Backend {
             &id.submission_id,
             &state.manifest.manifest_id,
         );
-        let payload = self.serialize_json(state)?;
+        let payload = self.serialize_json(state.for_storage().as_ref())?;
         // No ETag means the object was absent when read, so the write must fail
         // if anyone created it since.
         let (if_match, if_none_match) = match etag {
@@ -536,6 +550,366 @@ fn is_processing(state: &SubmissionManifestState) -> bool {
     state.manifest.status == ManifestStatus::Processing
 }
 
+/// One object of the claim queue, as its listing names it.
+struct QueueSlot {
+    /// Full key of the queue entry.
+    key: String,
+    /// [`tenant_digest`] of the owning tenant, or `None` for an entry written
+    /// before the queue was keyed by tenant.
+    tenant: Option<String>,
+    /// Digest naming the manifest ([`S3Backend::manifest_object_id`]).
+    manifest: String,
+    /// When the entry was written.
+    last_modified: Option<DateTime<Utc>>,
+}
+
+/// What the lease markers say is in flight.
+#[derive(Default)]
+struct LiveLeases {
+    /// [`tenant_digest`] of every tenant holding a live lease.
+    tenants: HashSet<String>,
+    /// [`S3Backend::manifest_object_id`] of every manifest under a live lease.
+    manifests: HashSet<String>,
+}
+
+/// What one attempt to lease a queued manifest came to.
+enum ClaimAttempt {
+    Claimed(ManifestLease),
+    /// Another worker holds the manifest, or changed it between the read and
+    /// the swap: its tenant has work in flight.
+    TenantBusy,
+    /// Not claimable at all: settled, ingested by a synchronous caller, or part
+    /// of a submission that stopped being ingestable.
+    Skipped,
+}
+
+/// Key segment grouping one tenant's entries in the claim queue.
+fn tenant_digest(tenant_id: &str) -> String {
+    submit_index_object_id(&[tenant_id])
+}
+
+/// Orders queue slots oldest first.
+///
+/// Key order breaks ties: the keys are digests, so it is arbitrary but stable,
+/// which keeps a same-millisecond batch from reshuffling between polls and
+/// starving one entry.
+fn sort_by_arrival(slots: &mut [QueueSlot]) {
+    slots.sort_by(|a, b| (a.last_modified, &a.key).cmp(&(b.last_modified, &b.key)));
+}
+
+impl S3Backend {
+    /// Lists the claim queue, oldest entry first.
+    ///
+    /// Age comes from the listing's `last_modified` and the tenant from the
+    /// key, so this is `ListObjects` calls only. `last_modified` *is* the
+    /// enqueue order, since an entry is written once when its manifest is added
+    /// and deleted when it reaches a terminal state.
+    async fn list_claim_queue(&self) -> StorageResult<Vec<QueueSlot>> {
+        let location = self.submit_index_location()?;
+        let prefix = location.keyspace.submit_index_prefix(QUEUE_NAMESPACE);
+        let mut slots: Vec<QueueSlot> = self
+            .list_objects_all(&location.bucket, &prefix)
+            .await?
+            .into_iter()
+            .filter_map(|object| {
+                let name = object.key.strip_prefix(&prefix)?.strip_suffix(".json")?;
+                let (tenant, manifest) = match name.split_once('/') {
+                    Some((tenant, manifest)) => (Some(tenant.to_string()), manifest.to_string()),
+                    None => (None, name.to_string()),
+                };
+                Some(QueueSlot {
+                    tenant,
+                    manifest,
+                    last_modified: object.last_modified,
+                    key: object.key,
+                })
+            })
+            .collect();
+        sort_by_arrival(&mut slots);
+        Ok(slots)
+    }
+
+    /// Reads the entries behind `slots`, ordered on the recorded `added_at`:
+    /// that is the manifest's own arrival time, finer than the listing's
+    /// `last_modified`, which S3 reports in whole seconds.
+    async fn load_queue_batch(
+        &self,
+        slots: Vec<QueueSlot>,
+        now: DateTime<Utc>,
+    ) -> StorageResult<Vec<(QueueSlot, SubmitIndexEntry)>> {
+        let location = self.submit_index_location()?;
+        let mut batch = Vec::with_capacity(slots.len());
+        for slot in slots {
+            if let Some((entry, _)) = self
+                .get_json_object::<SubmitIndexEntry>(&location.bucket, &slot.key)
+                .await?
+            {
+                batch.push((slot, entry));
+            }
+        }
+        batch.sort_by_key(|(_, entry)| entry.added_at.unwrap_or(now));
+        Ok(batch)
+    }
+
+    /// Lease-marker id for one claim of one manifest.
+    ///
+    /// The fencing token is part of it, so a worker that gives its lease up
+    /// cannot remove the marker of the worker that claimed the manifest next.
+    fn lease_marker_id(
+        tenant: &TenantContext,
+        id: &SubmissionId,
+        manifest_id: &str,
+        fencing_token: u64,
+    ) -> String {
+        submit_index_object_id(&[
+            tenant.tenant_id().as_str(),
+            &id.submitter,
+            &id.submission_id,
+            manifest_id,
+            &fencing_token.to_string(),
+        ])
+    }
+
+    /// Records that `lease` is in flight, for the next claim's
+    /// [`Self::live_leases`].
+    ///
+    /// Best effort: the lease is already taken, and without its marker the
+    /// tenant only looks idle until a claim reads the leased manifest itself.
+    async fn put_lease_marker(&self, lease: &ManifestLease) {
+        let marker_id = Self::lease_marker_id(
+            &lease.tenant,
+            &lease.submission_id,
+            &lease.manifest_id,
+            lease.fencing_token,
+        );
+        let entry = SubmitIndexEntry {
+            tenant_id: lease.tenant.tenant_id().as_str().to_string(),
+            submitter: lease.submission_id.submitter.clone(),
+            submission_id: lease.submission_id.submission_id.clone(),
+            manifest_id: Some(lease.manifest_id.clone()),
+            added_at: None,
+            updated_at: None,
+            status: None,
+        };
+        if let Err(error) = self
+            .put_index_entry(LEASE_NAMESPACE, &marker_id, &entry)
+            .await
+        {
+            tracing::warn!(
+                submission = %lease.submission_id,
+                manifest = %lease.manifest_id,
+                %error,
+                "could not record a bulk-submit lease marker"
+            );
+        }
+    }
+
+    /// Removes the marker of a lease that ended.
+    ///
+    /// Best effort: a marker left behind no longer matches its manifest, and
+    /// the next [`Self::live_leases`] removes it.
+    async fn delete_lease_marker(&self, lease: &ManifestLease) {
+        let marker_id = Self::lease_marker_id(
+            &lease.tenant,
+            &lease.submission_id,
+            &lease.manifest_id,
+            lease.fencing_token,
+        );
+        if let Err(error) = self.delete_index_entry(LEASE_NAMESPACE, &marker_id).await {
+            tracing::warn!(
+                submission = %lease.submission_id,
+                manifest = %lease.manifest_id,
+                %error,
+                "could not remove a bulk-submit lease marker"
+            );
+        }
+    }
+
+    /// Reads which tenants and manifests are under a live lease.
+    ///
+    /// A marker only says where to look: the manifest object decides. A marker
+    /// whose manifest is gone, settled, released or claimed again since is
+    /// removed. One whose lease merely lapsed stays, because a late heartbeat
+    /// can still renew that lease.
+    async fn live_leases(&self, now: DateTime<Utc>) -> StorageResult<LiveLeases> {
+        let location = self.submit_index_location()?;
+        let prefix = location.keyspace.submit_index_prefix(LEASE_NAMESPACE);
+        let mut live = LiveLeases::default();
+        for object in self.list_objects_all(&location.bucket, &prefix).await? {
+            let Some((entry, _)) = self
+                .get_json_object::<SubmitIndexEntry>(&location.bucket, &object.key)
+                .await?
+            else {
+                continue;
+            };
+            let Some(manifest_id) = entry.manifest_id else {
+                continue;
+            };
+            let tenant = tenant_from_id(&entry.tenant_id);
+            let id = SubmissionId::new(entry.submitter, entry.submission_id);
+            let Ok(tenant_location) = self.tenant_location(&tenant) else {
+                continue;
+            };
+            let expiry = self
+                .load_manifest_for_cas(&tenant_location, &id, &manifest_id)
+                .await?
+                .filter(|(state, _)| {
+                    let marker_id =
+                        Self::lease_marker_id(&tenant, &id, &manifest_id, state.fencing_token);
+                    is_processing(state)
+                        && object.key
+                            == location
+                                .keyspace
+                                .submit_index_key(LEASE_NAMESPACE, &marker_id)
+                })
+                .and_then(|(state, _)| state.lease_expiry);
+            match expiry {
+                Some(expiry) if expiry >= now => {
+                    live.tenants.insert(tenant_digest(&entry.tenant_id));
+                    live.manifests
+                        .insert(Self::manifest_object_id(&tenant, &id, &manifest_id));
+                }
+                Some(_) => {}
+                None => {
+                    if let Err(error) = self
+                        .client
+                        .delete_object(&location.bucket, &object.key)
+                        .await
+                    {
+                        tracing::warn!(
+                            key = %object.key,
+                            ?error,
+                            "could not remove a stale bulk-submit lease marker"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(live)
+    }
+
+    /// Tries to take the lease on one queued manifest.
+    async fn try_claim(
+        &self,
+        entry: &SubmitIndexEntry,
+        worker_id: &WorkerId,
+        now: DateTime<Utc>,
+        lease_duration: StdDuration,
+    ) -> StorageResult<ClaimAttempt> {
+        let Some(manifest_id) = entry.manifest_id.clone() else {
+            return Ok(ClaimAttempt::Skipped);
+        };
+        let lease_expiry = now
+            + chrono::Duration::from_std(lease_duration)
+                .unwrap_or_else(|_| chrono::Duration::seconds(60));
+        let tenant = tenant_from_id(&entry.tenant_id);
+        let id = SubmissionId::new(entry.submitter.clone(), entry.submission_id.clone());
+        let Ok(location) = self.tenant_location(&tenant) else {
+            return Ok(ClaimAttempt::Skipped);
+        };
+
+        let Some((mut state, etag)) = self
+            .load_manifest_for_cas(&location, &id, &manifest_id)
+            .await?
+        else {
+            // The manifest is gone; the queue entry is stale.
+            self.dequeue_manifest(&tenant, &id, &manifest_id).await?;
+            return Ok(ClaimAttempt::Skipped);
+        };
+
+        // Eligible: never started, or held by a worker that stopped
+        // heartbeating. A `processing` manifest with no lease stays put: a
+        // synchronous `process_entries` caller is ingesting it right now,
+        // having promoted it without taking a lease (#1530). Anything terminal
+        // leaves the queue instead.
+        match state.manifest.status {
+            ManifestStatus::Pending => {}
+            ManifestStatus::Processing => match state.lease_expiry {
+                Some(expiry) if expiry < now => {}
+                Some(_) => return Ok(ClaimAttempt::TenantBusy),
+                None => return Ok(ClaimAttempt::Skipped),
+            },
+            ManifestStatus::Completed | ManifestStatus::Failed | ManifestStatus::Replaced => {
+                self.dequeue_manifest(&tenant, &id, &manifest_id).await?;
+                return Ok(ClaimAttempt::Skipped);
+            }
+        }
+        if state.manifest.manifest_url.is_none() {
+            return Ok(ClaimAttempt::Skipped);
+        }
+
+        // `complete` is admitted alongside `in-progress`: it means the
+        // submitter will send no further manifests, not that already registered
+        // ones should be dropped. `aborted` stays excluded.
+        let submission_status = self
+            .get_json_object::<super::models::SubmissionState>(
+                &location.bucket,
+                &location
+                    .keyspace
+                    .submit_state_key(&id.submitter, &id.submission_id),
+            )
+            .await?
+            .map(|(state, _)| state.summary.status);
+        let admissible = matches!(
+            submission_status,
+            Some(SubmissionStatus::InProgress) | Some(SubmissionStatus::Complete)
+        );
+        if !admissible {
+            return Ok(ClaimAttempt::Skipped);
+        }
+
+        let new_token = state.fencing_token + 1;
+        let previous_holder = state.worker_id.take();
+        let previous_expiry = state.lease_expiry;
+        state.manifest.status = ManifestStatus::Processing;
+        state.worker_id = Some(worker_id.as_str().to_string());
+        state.lease_expiry = Some(lease_expiry);
+        state.fencing_token = new_token;
+        state.attempts = state.attempts.saturating_add(1);
+
+        // Losing here means another worker claimed it between our read and our
+        // write, or a conflicting write was in flight (409, #2047): either way
+        // move on to the next candidate rather than retrying. In the first case
+        // it is no longer available anyway; in the second it stays queued and is
+        // claimable on the next poll.
+        if !self
+            .save_manifest_if_unchanged(&location, &id, &state, etag.as_deref())
+            .await?
+        {
+            return Ok(ClaimAttempt::TenantBusy);
+        }
+
+        // A reclaim — a previous holder whose stored expiry had passed — is the
+        // event worth seeing in a log: it re-walks the manifest from its first
+        // file (#1127), and a holder that was alive and renewing means the
+        // stored expiry was wrong (#1229).
+        tracing::debug!(
+            submission = %id,
+            manifest = %manifest_id,
+            worker = %worker_id,
+            fencing_token = new_token,
+            previous_holder = ?previous_holder,
+            previous_expiry = ?previous_expiry,
+            held_until = %lease_expiry,
+            now = %now,
+            "bulk-submit lease acquired"
+        );
+
+        let lease = ManifestLease {
+            tenant,
+            submission_id: id,
+            manifest_id,
+            worker_id: worker_id.clone(),
+            lease_expiry,
+            lease_duration,
+            fencing_token: new_token,
+            attempt: state.attempts,
+        };
+        self.put_lease_marker(&lease).await;
+        Ok(ClaimAttempt::Claimed(lease))
+    }
+}
+
 #[async_trait]
 impl SubmitClaimStrategy for S3Backend {
     async fn claim_next_manifest(
@@ -548,122 +922,77 @@ impl SubmitClaimStrategy for S3Backend {
         }
 
         let now = Utc::now();
-        let lease_expiry = now
-            + chrono::Duration::from_std(lease_duration)
-                .unwrap_or_else(|_| chrono::Duration::seconds(60));
+        let mut queue = self.list_claim_queue().await?;
+        if queue.is_empty() {
+            return Ok(None);
+        }
 
-        let mut queued = self
-            .list_index_entries_limited(QUEUE_NAMESPACE, CLAIM_CANDIDATES)
-            .await?;
-        // The listing already ordered these by write time; re-sort on the
-        // recorded `added_at`, which is the manifest's own arrival time and so
-        // survives an index entry being rewritten.
-        queued.sort_by_key(|entry| entry.added_at.unwrap_or(now));
+        // A tenant that already holds a live lease waits behind the tenants
+        // that hold none: one tenant's slow origins cannot take every worker
+        // while another tenant's manifests queue. Arrival order within each
+        // group. The window is per tenant, so a long backlog hides nobody.
+        let LiveLeases {
+            tenants: mut busy_tenants,
+            manifests: leased,
+        } = self.live_leases(now).await?;
+        let mut kept: HashMap<Option<String>, usize> = HashMap::new();
+        queue.retain(|slot| {
+            if leased.contains(&slot.manifest) {
+                return false;
+            }
+            let count = kept.entry(slot.tenant.clone()).or_default();
+            *count += 1;
+            *count <= CLAIM_CANDIDATES
+        });
 
-        for entry in queued {
-            let Some(manifest_id) = entry.manifest_id.clone() else {
-                continue;
-            };
-            let tenant = tenant_from_id(&entry.tenant_id);
-            let id = SubmissionId::new(entry.submitter.clone(), entry.submission_id.clone());
-            let Ok(location) = self.tenant_location(&tenant) else {
-                continue;
-            };
+        // First the tenants with nothing in flight. Idle workers poll on the
+        // same cadence, so several of them read the same "nobody is busy" at
+        // the same instant. The compare-and-swap settles it: losing one, or
+        // finding the manifest already leased, means the tenant is busy now,
+        // and the rest of its manifests are passed over.
+        let mut waiting = Vec::new();
+        while !queue.is_empty() {
+            let (busy, mut idle): (Vec<QueueSlot>, Vec<QueueSlot>) =
+                queue.into_iter().partition(|slot| {
+                    slot.tenant
+                        .as_ref()
+                        .is_some_and(|tenant| busy_tenants.contains(tenant))
+                });
+            waiting.extend(busy);
+            queue = idle.split_off(idle.len().min(CLAIM_CANDIDATES));
 
-            let Some((mut state, etag)) = self
-                .load_manifest_for_cas(&location, &id, &manifest_id)
-                .await?
-            else {
-                // The manifest is gone; the queue entry is stale.
-                self.dequeue_manifest(&tenant, &id, &manifest_id).await?;
-                continue;
-            };
-
-            // Eligible: never started, or held by a worker that stopped
-            // heartbeating. A `processing` manifest with no lease stays put: a
-            // synchronous `process_entries` caller is ingesting it right now,
-            // having promoted it without taking a lease (#1530). Anything
-            // terminal leaves the queue instead.
-            let eligible = match state.manifest.status {
-                ManifestStatus::Pending => true,
-                ManifestStatus::Processing => state.lease_expiry.is_some_and(|expiry| expiry < now),
-                ManifestStatus::Completed | ManifestStatus::Failed | ManifestStatus::Replaced => {
-                    self.dequeue_manifest(&tenant, &id, &manifest_id).await?;
-                    false
+            for (slot, entry) in self.load_queue_batch(idle, now).await? {
+                let tenant = tenant_digest(&entry.tenant_id);
+                if busy_tenants.contains(&tenant) {
+                    waiting.push(slot);
+                    continue;
                 }
-            };
-            if !eligible || state.manifest.manifest_url.is_none() {
-                continue;
+                match self
+                    .try_claim(&entry, worker_id, now, lease_duration)
+                    .await?
+                {
+                    ClaimAttempt::Claimed(lease) => return Ok(Some(lease)),
+                    ClaimAttempt::TenantBusy => {
+                        busy_tenants.insert(tenant);
+                    }
+                    ClaimAttempt::Skipped => {}
+                }
             }
+        }
 
-            // `complete` is admitted alongside `in-progress`: it means the
-            // submitter will send no further manifests, not that already
-            // registered ones should be dropped. `aborted` stays excluded.
-            let submission_status = self
-                .get_json_object::<super::models::SubmissionState>(
-                    &location.bucket,
-                    &location
-                        .keyspace
-                        .submit_state_key(&id.submitter, &id.submission_id),
-                )
-                .await?
-                .map(|(state, _)| state.summary.status);
-            let admissible = matches!(
-                submission_status,
-                Some(crate::core::bulk_submit::SubmissionStatus::InProgress)
-                    | Some(crate::core::bulk_submit::SubmissionStatus::Complete)
-            );
-            if !admissible {
-                continue;
+        // Only tenants with work in flight are left waiting: arrival order.
+        sort_by_arrival(&mut waiting);
+        while !waiting.is_empty() {
+            let rest = waiting.split_off(waiting.len().min(CLAIM_CANDIDATES));
+            let batch = std::mem::replace(&mut waiting, rest);
+            for (_, entry) in self.load_queue_batch(batch, now).await? {
+                if let ClaimAttempt::Claimed(lease) = self
+                    .try_claim(&entry, worker_id, now, lease_duration)
+                    .await?
+                {
+                    return Ok(Some(lease));
+                }
             }
-
-            let new_token = state.fencing_token + 1;
-            let previous_holder = state.worker_id.take();
-            let previous_expiry = state.lease_expiry;
-            state.manifest.status = ManifestStatus::Processing;
-            state.worker_id = Some(worker_id.as_str().to_string());
-            state.lease_expiry = Some(lease_expiry);
-            state.fencing_token = new_token;
-            state.attempts = state.attempts.saturating_add(1);
-
-            // Losing here means another worker claimed it between our read and
-            // our write, or a conflicting write was in flight (409, #2047):
-            // either way move on to the next candidate rather than retrying. In
-            // the first case it is no longer available anyway; in the second it
-            // stays queued and is claimable on the next poll.
-            if !self
-                .save_manifest_if_unchanged(&location, &id, &state, etag.as_deref())
-                .await?
-            {
-                continue;
-            }
-
-            // A reclaim — a previous holder whose stored expiry had passed —
-            // is the event worth seeing in a log: it re-walks the manifest
-            // from its first file (#1127), and a holder that was alive and
-            // renewing means the stored expiry was wrong (#1229).
-            tracing::debug!(
-                submission = %id,
-                manifest = %manifest_id,
-                worker = %worker_id,
-                fencing_token = new_token,
-                previous_holder = ?previous_holder,
-                previous_expiry = ?previous_expiry,
-                held_until = %lease_expiry,
-                now = %now,
-                "bulk-submit lease acquired"
-            );
-
-            return Ok(Some(ManifestLease {
-                tenant,
-                submission_id: id,
-                manifest_id,
-                worker_id: worker_id.clone(),
-                lease_expiry,
-                lease_duration,
-                fencing_token: new_token,
-                attempt: state.attempts,
-            }));
         }
 
         Ok(None)
@@ -694,10 +1023,77 @@ impl SubmitClaimStrategy for S3Backend {
             )
             .await
         {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.delete_lease_marker(&lease).await;
+                Ok(true)
+            }
             Err(LeaseError::LeaseLost { .. }) => Ok(false),
             Err(LeaseError::Storage(e)) => Err(e),
         }
+    }
+}
+
+impl S3Backend {
+    /// Counts submissions with work in flight, for one tenant or, with
+    /// `None`, across all tenants.
+    async fn active_submission_count(&self, tenant_id: Option<&str>) -> StorageResult<u64> {
+        if !self.supports_bulk_submit_worker() {
+            return Ok(0);
+        }
+        // Counted from the worker index rather than by listing `bulk/submit/`,
+        // whose prefix also contains every archived NDJSON line and entry
+        // result. Submissions written before the index existed carry no entry
+        // and so do not count toward the cap; that under-counts an old backlog
+        // rather than wrongly rejecting new work.
+        let open: Vec<SubmitIndexEntry> = self
+            .list_index_entries(REGISTRY_NAMESPACE)
+            .await?
+            .into_iter()
+            .filter(|entry| {
+                tenant_id.is_none_or(|tenant_id| entry.tenant_id == tenant_id)
+                    && matches!(
+                        entry.status,
+                        Some(SubmissionStatus::InProgress | SubmissionStatus::Complete)
+                    )
+            })
+            .collect();
+        if open.is_empty() {
+            return Ok(0);
+        }
+        // The claim queue holds one entry per pending/processing manifest, so
+        // queue presence is "work in flight", for a `complete` submission as
+        // much as an open one: the kick-off that closed it may have queued a
+        // manifest in the same request. An open submission with no queue
+        // entry counts only while it has no manifests at all (awaiting its
+        // first kick-off); with every manifest terminal it is drained and
+        // holds no slot. A closed one with no queue entry never counts.
+        let queued: std::collections::HashSet<(String, String, String)> = self
+            .list_index_entries(QUEUE_NAMESPACE)
+            .await?
+            .into_iter()
+            .filter(|entry| tenant_id.is_none_or(|tenant_id| entry.tenant_id == tenant_id))
+            .map(|entry| (entry.tenant_id, entry.submitter, entry.submission_id))
+            .collect();
+        let mut active = 0u64;
+        for entry in open {
+            if queued.contains(&(
+                entry.tenant_id.clone(),
+                entry.submitter.clone(),
+                entry.submission_id.clone(),
+            )) {
+                active += 1;
+                continue;
+            }
+            if entry.status != Some(SubmissionStatus::InProgress) {
+                continue;
+            }
+            let tenant = tenant_from_id(&entry.tenant_id);
+            let id = SubmissionId::new(entry.submitter, entry.submission_id);
+            if self.list_manifests(&tenant, &id).await?.is_empty() {
+                active += 1;
+            }
+        }
+        Ok(active)
     }
 }
 
@@ -718,6 +1114,30 @@ impl SubmitWorkerStorage for S3Backend {
         if !holds_lease(&state, lease) {
             return Err(lease_lost(lease));
         }
+        let submission_key = location.keyspace.submit_state_key(
+            &lease.submission_id.submitter,
+            &lease.submission_id.submission_id,
+        );
+        let owner_subject = self
+            .get_json_object::<super::models::SubmissionState>(&location.bucket, &submission_key)
+            .await
+            .map_err(LeaseError::Storage)?
+            .and_then(|(submission, _)| submission.owner_subject);
+
+        // Sealed at rest (GHSA-g93p-8hm6-4f25); a value that does not open
+        // fails the manifest rather than fetching without it. A state object
+        // written before sealing carries the values in the clear instead.
+        let sealed = state.sealed_file_request_headers.is_some()
+            || state.sealed_file_encryption_key.is_some();
+        let mut secrets = bulk_submit_secrets::open_fetch_secrets(
+            &fetch_secret_scope(&lease.tenant, &lease.submission_id, &lease.manifest_id),
+            state.sealed_file_request_headers.as_deref(),
+            state.sealed_file_encryption_key.as_deref(),
+        );
+        if !sealed {
+            secrets.file_request_headers = state.file_request_headers;
+            secrets.file_encryption_key = state.file_encryption_key;
+        }
 
         Ok(ManifestWorkerView {
             manifest_id: lease.manifest_id.clone(),
@@ -725,14 +1145,16 @@ impl SubmitWorkerStorage for S3Backend {
             fhir_base_url: state.fhir_base_url.clone(),
             fhir_version: fhir_version_from_output_format(state.output_format.as_deref()),
             output_format: state.output_format,
-            file_request_headers: state.file_request_headers,
+            file_request_headers: secrets.file_request_headers,
             oauth_metadata_urls: state.oauth_metadata_urls,
-            file_encryption_key: state.file_encryption_key,
+            file_encryption_key: secrets.file_encryption_key,
             import_directives: state.import_directives,
             metadata: state.submission_metadata,
             last_processed_line: state.last_processed_line,
             file_resume_lines: Vec::new(),
             completed_output_files: state.completed_output_files,
+            owner_subject,
+            fetch_secrets_error: secrets.error,
         })
     }
 
@@ -801,6 +1223,7 @@ impl SubmitWorkerStorage for S3Backend {
                 .any(|url| url == file_url)
             {
                 state.completed_output_files.push(file_url.to_string());
+                state.attempts = 0;
             }
         })
         .await
@@ -887,6 +1310,7 @@ impl SubmitWorkerStorage for S3Backend {
             state.lease_expiry = None;
         })
         .await?;
+        self.delete_lease_marker(lease).await;
         self.dequeue_manifest(&lease.tenant, &lease.submission_id, &lease.manifest_id)
             .await
             .map_err(LeaseError::Storage)
@@ -906,6 +1330,7 @@ impl SubmitWorkerStorage for S3Backend {
             state.lease_expiry = None;
         })
         .await?;
+        self.delete_lease_marker(lease).await;
         self.dequeue_manifest(&lease.tenant, &lease.submission_id, &lease.manifest_id)
             .await
             .map_err(LeaseError::Storage)
@@ -919,6 +1344,13 @@ impl SubmitWorkerStorage for S3Backend {
         params: ManifestFetchParams<'_>,
     ) -> StorageResult<()> {
         let location = self.tenant_location(tenant)?;
+        // Never stored in the clear (GHSA-g93p-8hm6-4f25).
+        let sealed = bulk_submit_secrets::seal_fetch_secrets(
+            &fetch_secret_scope(tenant, id, manifest_id),
+            params.file_request_headers,
+            params.file_encryption_key,
+        )
+        .map_err(|e| internal_error(format!("seal manifest fetch credentials: {e}")))?;
 
         for attempt in 0..CAS_ATTEMPTS {
             if attempt > 0 {
@@ -938,9 +1370,11 @@ impl SubmitWorkerStorage for S3Backend {
 
             state.fhir_base_url = params.fhir_base_url.map(str::to_string);
             state.output_format = params.output_format.map(str::to_string);
-            state.file_request_headers = params.file_request_headers.to_vec();
+            state.file_request_headers = Vec::new();
+            state.sealed_file_request_headers = sealed.file_request_headers.clone();
             state.oauth_metadata_urls = params.oauth_metadata_urls.to_vec();
-            state.file_encryption_key = params.file_encryption_key.cloned();
+            state.file_encryption_key = None;
+            state.sealed_file_encryption_key = sealed.file_encryption_key.clone();
             state.import_directives = params.import_directives.to_vec();
             state.submission_metadata = params.metadata.to_vec();
 
@@ -1181,50 +1615,12 @@ impl SubmitWorkerStorage for S3Backend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
-        if !self.supports_bulk_submit_worker() {
-            return Ok(0);
-        }
-        // Counted from the worker index rather than by listing `bulk/submit/`,
-        // whose prefix also contains every archived NDJSON line and entry
-        // result. Submissions written before the index existed carry no entry
-        // and so do not count toward the cap; that under-counts an old backlog
-        // rather than wrongly rejecting new work.
-        let tenant_id = tenant.tenant_id().as_str();
-        let open: Vec<SubmitIndexEntry> = self
-            .list_index_entries(REGISTRY_NAMESPACE)
-            .await?
-            .into_iter()
-            .filter(|entry| {
-                entry.tenant_id == tenant_id && entry.status == Some(SubmissionStatus::InProgress)
-            })
-            .collect();
-        if open.is_empty() {
-            return Ok(0);
-        }
-        // The claim queue holds one entry per pending/processing manifest, so
-        // queue presence is "work in flight". An open submission with no queue
-        // entry counts only while it has no manifests at all (awaiting its
-        // first kick-off); with every manifest terminal it is drained and
-        // holds no slot.
-        let queued: std::collections::HashSet<(String, String)> = self
-            .list_index_entries(QUEUE_NAMESPACE)
-            .await?
-            .into_iter()
-            .filter(|entry| entry.tenant_id == tenant_id)
-            .map(|entry| (entry.submitter, entry.submission_id))
-            .collect();
-        let mut active = 0u64;
-        for entry in open {
-            if queued.contains(&(entry.submitter.clone(), entry.submission_id.clone())) {
-                active += 1;
-                continue;
-            }
-            let id = SubmissionId::new(entry.submitter, entry.submission_id);
-            if self.list_manifests(tenant, &id).await?.is_empty() {
-                active += 1;
-            }
-        }
-        Ok(active)
+        self.active_submission_count(Some(tenant.tenant_id().as_str()))
+            .await
+    }
+
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        self.active_submission_count(None).await
     }
 
     async fn list_expired_submissions(
@@ -1255,12 +1651,15 @@ impl SubmitWorkerStorage for S3Backend {
             .into_iter()
             .filter(|entry| entry.updated_at.is_some_and(|updated| updated < cutoff))
             .filter(|entry| match entry.status {
-                Some(SubmissionStatus::Complete | SubmissionStatus::Aborted) => true,
-                Some(SubmissionStatus::InProgress) => !queued.contains(&(
-                    entry.tenant_id.clone(),
-                    entry.submitter.clone(),
-                    entry.submission_id.clone(),
-                )),
+                Some(SubmissionStatus::Aborted) => true,
+                // `complete` only means no further manifests will come; the
+                // ones already queued can ingest for longer than the TTL.
+                Some(SubmissionStatus::Complete | SubmissionStatus::InProgress) => !queued
+                    .contains(&(
+                        entry.tenant_id.clone(),
+                        entry.submitter.clone(),
+                        entry.submission_id.clone(),
+                    )),
                 None => false,
             })
             .collect();
@@ -1310,10 +1709,23 @@ impl SubmitWorkerStorage for S3Backend {
         if !terminal || !entry.updated_at.is_some_and(|updated| updated < cutoff) {
             return Ok(false);
         }
+        // A complete submission whose manifest is still being ingested is live
+        // work. Aborted ones have no such manifest: the abort failed them.
+        let tenant_location = self.tenant_location(tenant)?;
+        let manifest_states = self.list_manifest_states(&tenant_location, id).await?;
+        if entry.status == Some(SubmissionStatus::Complete)
+            && manifest_states.iter().any(|state| {
+                matches!(
+                    state.manifest.status,
+                    ManifestStatus::Pending | ManifestStatus::Processing
+                )
+            })
+        {
+            return Ok(false);
+        }
 
         // Index entries are derived from the submission objects, so they go
         // first; once the prefix is gone they could no longer be located.
-        let tenant_location = self.tenant_location(tenant)?;
         let state_key = tenant_location
             .keyspace
             .submit_state_key(&id.submitter, &id.submission_id);
@@ -1325,10 +1737,12 @@ impl SubmitWorkerStorage for S3Backend {
             self.delete_index_entry(TOKEN_NAMESPACE, &submit_index_object_id(&[&token]))
                 .await?;
         }
-        for manifest in self.list_manifests(tenant, id).await? {
+        for state in manifest_states {
+            let manifest_id = &state.manifest.manifest_id;
+            self.dequeue_manifest(tenant, id, manifest_id).await?;
             self.delete_index_entry(
-                QUEUE_NAMESPACE,
-                &Self::queue_object_id(tenant, id, &manifest.manifest_id),
+                LEASE_NAMESPACE,
+                &Self::lease_marker_id(tenant, id, manifest_id, state.fencing_token),
             )
             .await?;
         }

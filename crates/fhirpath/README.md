@@ -18,6 +18,7 @@ An open test server is available at https://fhirpath.heliossoftware.com/ for exp
  - [Features Implemented](#features-implemented)
    - [Expressions](#expressions)
    - [Functions](#functions)
+   - [Regular Expression Size Limit](#regular-expression-size-limit)
    - [Operations](#operations)
    - [Aggregates](#aggregates)
    - [Lexical Elements](#lexical-elements)
@@ -169,6 +170,17 @@ export FHIRPATH_TERMINOLOGY_TIMEOUT=0
 ```
 
 Values that cannot be parsed as a non-negative integer fall back to the 30s default.
+
+A successful response body is read up to **64 MiB** (after decompression). A larger
+one is not buffered: the lookup fails with an error naming
+`FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES`, the variable that sets the limit in bytes
+(`0` disables it; an unparseable value falls back to the default). Of an error
+response, only the first 64 KiB are read.
+
+A redirect from the terminology server is followed only when it stays on the same
+scheme, host and port (for example `/fhir` to `/fhir/`), at most 10 times. A
+redirect to any other origin is not followed: the call fails with the 3xx status,
+and nothing is sent to the host the redirect named.
 
 Within one evaluation, identical terminology lookups are sent once and then
 answered from a cache. "Identical" means the same operation, server and
@@ -405,9 +417,9 @@ The SQL on FHIR specification leverages FHIRPath to define flattened tabular vie
     *   [upper()](https://hl7.org/fhirpath/2025Jan/#upper--string): ✅
     *   [lower()](https://hl7.org/fhirpath/2025Jan/#lower--string): ✅
     *   [replace()](https://hl7.org/fhirpath/2025Jan/#replacepattern--string-substitution--string--string): ✅
-    *   [matches()](https://hl7.org/fhirpath/2025Jan/#matchesregex--string--boolean): ✅ (Including optional `flags` parameter: `s`, `m`, `i`, `x`)
-    *   [matchesFull()](https://hl7.org/fhirpath/2025Jan/#matchesfullregex--string--boolean) (STU): ✅ (Including optional `flags` parameter)
-    *   [replaceMatches()](https://hl7.org/fhirpath/2025Jan/#replacematchesregex--string-substitution-string--string): ✅ (Including optional `flags` parameter)
+    *   [matches()](https://hl7.org/fhirpath/2025Jan/#matchesregex--string--boolean): ✅ (Including optional `flags` parameter: `s`, `m`, `i`, `x`). Caps the compiled pattern at 1 MiB, see [Regular Expression Size Limit](#regular-expression-size-limit).
+    *   [matchesFull()](https://hl7.org/fhirpath/2025Jan/#matchesfullregex--string--boolean) (STU): ✅ (Including optional `flags` parameter). Caps the compiled pattern at 1 MiB, see [Regular Expression Size Limit](#regular-expression-size-limit).
+    *   [replaceMatches()](https://hl7.org/fhirpath/2025Jan/#replacematchesregex--string-substitution-string--string): ✅ (Including optional `flags` parameter). Caps the compiled pattern at 1 MiB, see [Regular Expression Size Limit](#regular-expression-size-limit).
     *   [length()](https://hl7.org/fhirpath/2025Jan/#length--integer): ✅
     *   [toChars()](https://hl7.org/fhirpath/2025Jan/#tochars--collection): ✅
     *   [encode()](https://hl7.org/fhirpath/2025Jan/#encodeformat--string--string): ✅
@@ -446,6 +458,30 @@ The SQL on FHIR specification leverages FHIRPath to define flattened tabular vie
 *   [Date and Time Interval Functions](https://hl7.org/fhirpath/2025Jan/#date-and-time-interval-functions) (STU)
     *   [duration()](https://hl7.org/fhirpath/2025Jan/#durationvalue-date--datetime--time-precision-identifier-integer): ✅
     *   [difference()](https://hl7.org/fhirpath/2025Jan/#differencevalue-date--datetime--time-precision-identifier-integer): ✅
+
+### Regular Expression Size Limit
+
+The `matches()`, `matchesFull()`, and `replaceMatches()` functions compile the caller's pattern with the Rust `regex` crate and cap the compiled program at 1 MiB (1,048,576 bytes), one tenth of the crate's 10 MiB default. The evaluator also caps the lazy DFA cache at 1 MiB. A pattern whose compiled program goes over the cap never runs, and the evaluator returns this error.
+
+```text
+Invalid Regex: regular expression compiles to more than 1048576 bytes; use a simpler pattern, for example ASCII classes such as [A-Za-z0-9] in place of \w or \d, or shorter counted repetitions
+```
+
+On `fhirpath-server` the same failure comes back as an HTTP 422 `OperationOutcome`.
+
+A Unicode class such as `\w`, `\d`, `\s`, `\p{L}`, or `.` compiles to tens of kilobytes. A counted repetition multiplies that size, so even a short pattern can go over the cap. The patterns below compile under the crate's 10 MiB default, and the 1 MiB cap refuses them.
+
+| Refused pattern | ASCII rewrite that compiles |
+|-----------------|-----------------------------|
+| `\w{1,100}` | `[A-Za-z0-9_]{1,100}` |
+| `\d{1,100}` | `[0-9]{1,100}` |
+| `\s{1,100}` | `[ \t\r\n]{1,100}` |
+| `\p{L}{1,50}` | `[A-Za-z]{1,50}` for Latin text |
+| `^\w{1,64}$` | `^[A-Za-z0-9_]{1,64}$` |
+
+Rewrite each Unicode class as the ASCII class that matches the characters you expect. A wide match such as `.{1,2000}` has no ASCII shorthand, so lower the repetition count or bound the match with an explicit ASCII class.
+
+The cap applies wherever these three functions run. That covers `fhirpath-cli` and `fhirpath-server`, and it covers the same functions inside `hfs` and `sof-server` during search parameter extraction, FHIRPath Patch, validator invariants, SQL on FHIR ViewDefinitions, and subscription filters.
 
 ### [Operations](https://hl7.org/fhirpath/2025Jan/#operations)
     
@@ -524,7 +560,7 @@ These functions extend the base FHIRPath specification with FHIR-specific capabi
     *   [extension()](https://build.fhir.org/fhirpath.html#functions): ✅ (Full support with variable URL resolution)
     *   [hasValue()](https://build.fhir.org/fhirpath.html#functions): ✅ (Tests if primitive has actual value beyond extensions)
     *   [getValue()](https://build.fhir.org/fhirpath.html#functions): ❌ Not Implemented
-    *   [resolve()](https://build.fhir.org/fhirpath.html#functions): ✅ (In-scope resolution: contained resources and resources in the evaluation context; returns a typed stub for unresolved `Type/id` references. The engine itself does no I/O. When HFS runs a SQL-on-FHIR view in process, references to stored resources are resolved too: `helios-persistence` reads them from the tenant's storage before evaluation and adds them to the evaluation context ([#167](https://github.com/HeliosSoftware/hfs/issues/167)). `fhirpath-cli` and `fhirpath-server` resolve in scope only.)
+    *   [resolve()](https://build.fhir.org/fhirpath.html#functions): ✅ (In-scope resolution: contained resources and resources in the evaluation context; returns a typed stub for unresolved `Type/id` references. An absolute reference resolves only when it equals a full URL the context knows (a Bundle entry's `fullUrl`, set with `EvaluationContext::set_resolution_full_urls`) or lies under the server's own base URL (`EvaluationContext::set_local_base_url`); an absolute reference to another server never picks a local resource and gets only the typed stub ([#3214](https://github.com/HeliosSoftware/hfs/issues/3214)). The engine itself does no I/O. When HFS runs a SQL-on-FHIR view in process, references to stored resources are resolved too: `helios-persistence` reads them from the tenant's storage before evaluation and adds them to the evaluation context ([#167](https://github.com/HeliosSoftware/hfs/issues/167)). `fhirpath-cli` and `fhirpath-server` resolve in scope only.)
     *   [ofType()](https://build.fhir.org/fhirpath.html#functions): ✅ (Full FHIR type support)
     *   [elementDefinition()](https://build.fhir.org/fhirpath.html#functions): ❌ Not Implemented
     *   [slice()](https://build.fhir.org/fhirpath.html#functions): ❌ Not Implemented
@@ -848,7 +884,9 @@ The server can be configured via command-line arguments or environment variables
 | Environment Variable | CLI Argument | Description | Default |
 |---------------------|--------------|-------------|---------|
 | `FHIRPATH_SERVER_PORT` | `--port` | Server port | `3000` |
-| `FHIRPATH_SERVER_HOST` | `--host` | Server host | `127.0.0.1` |
+| `FHIRPATH_SERVER_HOST` | `--host` | Server host. Any other address than loopback is logged as a warning at startup when `FHIRPATH_SERVER_API_TOKEN` is not set: see [Network placement](#network-placement) | `127.0.0.1` |
+| `FHIRPATH_ALLOWED_HOSTS` | `--allowed-hosts` | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. A request with more than one `Host` header is refused with `400`, whatever this is set to. Empty: checked only when `FHIRPATH_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included) or is not an IP address, in which case `fhirpath-server` binds `127.0.0.1`; then only `localhost` and loopback addresses are allowed. Any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound `fhirpath-server`, list the public name here. The check alone does not stop a page on another origin from reading answers while `FHIRPATH_CORS_ORIGINS` is `*`: see [Network placement](#network-placement) | (empty) |
+| `FHIRPATH_SERVER_API_TOKEN` | `--api-token` | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers `401` without it. Unset or empty leaves every route open. See [Network placement](#network-placement) | none |
 | `FHIRPATH_LOG_LEVEL` | `--log-level` | Log level (error/warn/info/debug/trace) | `info` |
 | `FHIRPATH_ENABLE_CORS` | `--enable-cors` | Enable CORS | `true` |
 | `FHIRPATH_CORS_ORIGINS` | `--cors-origins` | Allowed origins (comma-separated) | `*` |
@@ -857,9 +895,58 @@ The server can be configured via command-line arguments or environment variables
 | `FHIRPATH_MAX_BODY_SIZE` | `--max-body-size` | Max request body size in bytes, measured after decompression | `10485760` |
 | `FHIRPATH_DEBUG_TRACE` | — | Enable step-by-step debug trace output | `false` |
 | `FHIRPATH_TERMINOLOGY_SERVER` | `--terminology-server` | Terminology server base URL (required for `%terminologies` and `memberOf`) | none |
-| `FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS` | `--allowed-terminology-servers` | Further terminology servers a request's `terminologyServer` parameter may name, comma-separated. The server does not authenticate callers, so a request naming any other server is refused (400) rather than letting callers point it at hosts it can reach | none |
+| `FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS` | `--allowed-terminology-servers` | Further terminology servers a request's `terminologyServer` parameter may name, comma-separated. Unless `FHIRPATH_SERVER_API_TOKEN` is set the server does not authenticate callers, so a request naming any other server is refused (400) rather than letting callers point it at hosts it can reach | none |
 | `FHIRPATH_TERMINOLOGY_TIMEOUT` | — | Terminology request timeout in seconds (`0` disables) | `30` |
+| `FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES` | — | Largest terminology response body read, in bytes after decompression; a larger one fails the lookup (`0` disables) | `67108864` |
 | `FHIRPATH_TERMINOLOGY_MAX_CALLS` | — | Max remote terminology server calls per evaluation: each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count (`0` disables) | `1000` |
+| `FHIRPATH_MAX_EVALUATION_STEPS` | — | Max work of one evaluation, in steps: one per evaluated sub-expression (so one or more per item a function such as `select()`, `where()` or `repeat()` iterates) plus one per item of each collection produced. Past it the evaluation fails with an error naming this variable (`0` disables) | `100000000` |
+| `FHIRPATH_MAX_EVALUATION_BYTES` | — | Max memory one evaluation may hold at once, in estimated bytes: its intermediate results that are alive together (the base and arguments of a call, the collection a function is building, `$total`). An object item is a full copy, so a collection of resources is counted by its size and not by its item count. The input resources and the variables of the context are not counted, and the process uses somewhat more than the estimate. Past it the evaluation fails with an error naming this variable (`0` disables). Read by the evaluator itself, so it applies to every FHIRPath caller in the process | `536870912` (512 MiB) |
+
+Two limits are fixed and not configurable: an expression cannot build a string longer than 8 MiB (a string read from the data is passed through whatever its size), and no collection may hold more than 1,000,000 items, whether they come from the data or from the expression. Past either one the evaluation fails with an error naming the limit. The item limit does not bound memory, because an item can be a whole resource; `FHIRPATH_MAX_EVALUATION_BYTES` does.
+
+Two limits are fixed and not configurable: an expression cannot build a string longer than 8 MiB (a string read from the data is passed through whatever its size), and no collection may hold more than 1,000,000 items, whether they come from the data or from the expression. Past either one the evaluation fails with an error naming the limit.
+
+A library caller can also bound evaluations by time.
+`helios_fhirpath::with_evaluation_deadline(Some(instant), || ...)` sets a
+deadline for the evaluations the closure runs on the calling thread. An
+evaluation still running when the deadline has passed ends with
+`EvaluationError::DeadlineExceeded`. The clock is read every few hundred steps,
+so one long step can run past the deadline. No deadline is set by default, and
+no environment variable sets one. The HFS validator uses it for
+`HFS_VALIDATION_CONSTRAINT_BUDGET_MS`.
+
+#### Network placement
+
+Unless `FHIRPATH_SERVER_API_TOKEN` is set, `fhirpath-server` authenticates no
+caller. Any peer that can reach the listener can evaluate expressions and use
+the configured terminology server. Run it on a private network, behind a proxy
+that authenticates callers, or with `FHIRPATH_SERVER_API_TOKEN`, unless it is
+meant to be open.
+
+- The default bind is `127.0.0.1`. The container image binds `0.0.0.0`.
+- On any address that is not loopback, `fhirpath-server` logs a warning at
+  startup, unless `FHIRPATH_SERVER_API_TOKEN` is set.
+- On a loopback bind, a request whose `Host` header names anything but
+  `localhost` or a loopback address is refused with `421`. This stops a web
+  page from reaching the server through DNS rebinding. `FHIRPATH_ALLOWED_HOSTS`
+  lists further names, and `*` turns the check off. Any other bind is not
+  checked until names are listed.
+- A request with more than one `Host` header is refused with `400`, on any
+  bind and whatever `FHIRPATH_ALLOWED_HOSTS` is set to.
+- The `Host` check alone does not stop cross-origin reads. `FHIRPATH_CORS_ORIGINS`
+  defaults to `*`, so a page on any origin can call the server and read the
+  answer without a rebind. Set `FHIRPATH_CORS_ORIGINS` to the origins that need
+  access to close that.
+
+`FHIRPATH_SERVER_API_TOKEN` (or `--api-token`) sets one shared secret. When it
+is set, every route but `/health` and `/metrics` needs
+`Authorization: Bearer <token>`; without it, or with a wrong one, the answer is
+`401` with `WWW-Authenticate: Bearer` and an OperationOutcome (issue code
+`login`). CORS preflights are still answered. `/metrics` stays open for
+Prometheus scrapers, as on the other Helios servers; it reports only
+process-level counters. Unset or empty, every route is open as before. The
+token is compared in constant time and never logged. A client such as
+fhirpath-lab has to send the header itself.
 
 #### HTTP Compression
 

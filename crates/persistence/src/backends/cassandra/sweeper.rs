@@ -81,6 +81,22 @@
 //! at `error`, until the list has room. The intent row is never deleted for a
 //! failure.
 //!
+//! # A panic ends one unit of work, not the sweeper (SW3)
+//!
+//! A panic is contained by [`background::guard`] in the smallest unit it hits, so it is handled as that
+//! unit's failure already is. The guard logs it at `error` and counts it in
+//! `hfs_background_task_panics_total{task="cassandra_index_sweeper"}`.
+//!
+//! - **One try of an intent:** a bug (SW13, [`Invariant::Panicked`]). Its row stays in the outbox and it
+//!   is tried three times; the other intents of the slice are not affected.
+//! - **The rest of a slice** (its read and its bookkeeping): a slice that could not be read. Its shard
+//!   keeps its mark, or a startup or held slice is held, and it is read again.
+//! - **The rest of a poll, or of the startup scan:** that poll or that scan ends, and the loop goes on.
+//!   The marks already moved cover finished shards only, so the next poll reads the others again. A
+//!   scan that ends this way is not resumed; a restart scans again.
+//!
+//! What a dropped future had sent may still apply, as after a crash: it is replayed (SW22, below).
+//!
 //! # The load limit (RW4)
 //!
 //! Every statement holds permits from [`SweeperShared::permits`]: at most
@@ -123,6 +139,7 @@ use cdrs_tokio::types::rows::Row;
 use cdrs_tokio::types::value::Value;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use helios_observability::background;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -161,6 +178,8 @@ const SWEEPER_TRIES: u32 = 1;
 const INVARIANT_TRIES: u32 = 3;
 /// SW18: entries the retry list holds at most (a chosen budget).
 pub(crate) const RETRY_LIST_CAP: usize = 10_000;
+/// The sweeper's `task` label in `hfs_background_task_panics_total`, whichever unit panicked.
+const PANIC_TASK: &str = "cassandra_index_sweeper";
 /// How often the loop logs its `info` summary when there was work (SW25).
 const SUMMARY_EVERY: Duration = Duration::from_secs(60);
 
@@ -337,10 +356,13 @@ pub(crate) enum Invariant {
     UnreadableRow,
     /// The version row or the index delta failed as `WriteFailure::Permanent`: no try can succeed.
     PermanentWrite,
+    /// The try panicked, wherever it was: what it had written is replayed by the next try (SW22).
+    Panicked,
 }
 
 impl Invariant {
-    /// "missing_version_row", "unreadable_keys", "write_ts", "unreadable_row", "permanent_write".
+    /// "missing_version_row", "unreadable_keys", "write_ts", "unreadable_row", "permanent_write",
+    /// "panicked".
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::MissingVersionRow => "missing_version_row",
@@ -348,6 +370,7 @@ impl Invariant {
             Self::WriteTsMismatch => "write_ts",
             Self::UnreadableRow => "unreadable_row",
             Self::PermanentWrite => "permanent_write",
+            Self::Panicked => "panicked",
         }
     }
 }
@@ -752,7 +775,7 @@ sweeper_counters! {
         polls,
         /// Slices of I3 read, or tried.
         slices_read,
-        /// Slices whose read failed.
+        /// Slices whose read failed, or whose handling panicked.
         slice_errors,
         /// Node warnings that mentioned tombstones on I3 reads (SW10).
         tombstone_warnings,
@@ -776,7 +799,7 @@ sweeper_counters! {
         retry_expired,
         /// Failed intents the full retry list could not take.
         overflow,
-        /// Invariant violations (SW13), read errors of the outbox rows included.
+        /// Invariant violations (SW13), read errors of the outbox rows and panicked tries included.
         invariant_violations,
         /// Retry entries dropped after their third invariant failure.
         invariant_gave_up,
@@ -1195,9 +1218,19 @@ impl CassandraBackend {
                 return;
             }
             let began = std::time::Instant::now();
-            let report = self
-                .startup_scan(&state, started - startup_window(), started - grace, &scope)
-                .await;
+            // The scan shares the loop's task, so a panic here would end the loop too.
+            let Some(report) = background::guard(
+                PANIC_TASK,
+                self.startup_scan(&state, started - startup_window(), started - grace, &scope),
+            )
+            .await
+            else {
+                tracing::error!(
+                    "the startup scan panicked and is not resumed; intents it had not read wait for \
+                     the next restart"
+                );
+                return;
+            };
             let took_ms = began.elapsed().as_millis() as u64;
             self.sweeper.counters.set_startup_scan_ms(took_ms);
             tracing::info!(
@@ -1219,7 +1252,12 @@ impl CassandraBackend {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(poll) => {}
                 }
-                let report = self.poll_once(&state, Utc::now(), &scope).await;
+                // `None` after a panic, which the guard logged: nothing to report, and the lag below
+                // still tells whether the marks move.
+                let report = self
+                    .guarded_poll(&state, Utc::now(), &scope)
+                    .await
+                    .unwrap_or_default();
                 let unfinished = report.failed
                     + report.invariant
                     + report.overflow
@@ -1261,6 +1299,29 @@ impl CassandraBackend {
         };
         futures::future::join(scan, main_loop).await;
         tracing::info!("index sweeper stopped");
+    }
+
+    /// [`Self::poll_once`], a panic ending only this poll. `None` then, with the gauges set as at a
+    /// poll's end, so that the lag keeps growing while polls panic.
+    async fn guarded_poll(
+        &self,
+        state: &SweepState,
+        now: DateTime<Utc>,
+        scope: &SweepScope,
+    ) -> Option<SweepReport> {
+        let report = background::guard(PANIC_TASK, self.poll_once(state, now, scope)).await;
+        if report.is_none() {
+            self.set_gauges(state, now);
+        }
+        report
+    }
+
+    /// The gauges a poll at `now` leaves: the retry list's length and the oldest mark's lag.
+    fn set_gauges(&self, state: &SweepState, now: DateTime<Utc>) {
+        let retry_len = state.retry.lock().len() as u64;
+        self.sweeper.counters.set_retry_len(retry_len);
+        let lag = (now - state.oldest_mark()).num_milliseconds().max(0) as u64;
+        self.sweeper.counters.set_lag_ms(lag);
     }
 
     /// SW8: one poll at `now`. Each shard reads `plan_slices(s, mark(s), now - grace, POLL_SLICE)`; then the due retries.
@@ -1354,10 +1415,7 @@ impl CassandraBackend {
             retried.intents = 0;
             report.absorb(&retried);
         }
-        let retry_len = state.retry.lock().len() as u64;
-        self.sweeper.counters.set_retry_len(retry_len);
-        let lag = (now - state.oldest_mark()).num_milliseconds().max(0) as u64;
-        self.sweeper.counters.set_lag_ms(lag);
+        self.set_gauges(state, now);
         report
     }
 
@@ -1476,8 +1534,43 @@ impl CassandraBackend {
         })
     }
 
-    /// One slice: read it, keep the intents in scope, try each.
+    /// [`Self::sweep_slice`], a panic in it taken as a slice that could not be read, so its shard keeps
+    /// its mark, or the slice is held. The intents it had settled stay settled: finished ones are gone
+    /// from the outbox, and the retry list owns the failed ones.
     async fn handle_slice(
+        &self,
+        slice: &Slice,
+        rank: Rank,
+        scope: &SweepScope,
+        state: Option<&SweepState>,
+        now: DateTime<Utc>,
+    ) -> SliceOutcome {
+        let swept =
+            background::guard(PANIC_TASK, self.sweep_slice(slice, rank, scope, state, now)).await;
+        swept.unwrap_or_else(|| {
+            self.sweeper.counters.slice_failed();
+            tracing::error!(
+                bucket = %slice.bucket,
+                shard = slice.shard,
+                from = %slice.from,
+                to = %slice.to,
+                "handling an outbox slice panicked; it is read again"
+            );
+            SliceOutcome {
+                slice: slice.clone(),
+                report: SweepReport {
+                    slices: 1,
+                    slice_errors: 1,
+                    ..SweepReport::default()
+                },
+                read_ok: false,
+                overflow: false,
+            }
+        })
+    }
+
+    /// One slice: read it, keep the intents in scope, try each.
+    async fn sweep_slice(
         &self,
         slice: &Slice,
         rank: Rank,
@@ -1552,7 +1645,10 @@ impl CassandraBackend {
                     if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
                         return None;
                     }
-                    Some((intent, self.try_intent(intent, rank, refusal).await))
+                    // Boxed: a slice's futures are all built before the first runs, so each is kept small.
+                    let tried = Box::pin(self.try_intent(intent, rank, refusal));
+                    let result = background::guard(PANIC_TASK, tried).await;
+                    Some((intent, result.unwrap_or_else(|| self.panicked(intent))))
                 }
             })
             .collect();
@@ -1564,6 +1660,27 @@ impl CassandraBackend {
             }
         }
         overflow
+    }
+
+    /// The result of a try that panicked: a bug (SW13), its case unknown. The guard has logged the panic;
+    /// this line names the intent.
+    fn panicked(&self, intent: &Intent) -> IntentResult {
+        let invariant = Invariant::Panicked;
+        self.sweeper.counters.invariant();
+        tracing::error!(
+            tenant_id = %intent.tenant_id,
+            resource_type = %intent.resource_type,
+            id = %intent.id,
+            version_id = intent.version_id,
+            invariant = invariant.as_str(),
+            "a try of an intent panicked; its row is kept in the outbox"
+        );
+        IntentResult {
+            case: None,
+            result: Err(Failure::Invariant(invariant)),
+            index: IndexWriteStats::default(),
+            noop: false,
+        }
     }
 
     /// Counts one try into `report`, and updates the retry list. True on `Queued::Overflow`.
@@ -2723,7 +2840,7 @@ mod node_tests {
     use super::*;
     use crate::backends::cassandra::checkpoint::Checkpoint;
     use crate::backends::cassandra::consistency::harness::{
-        self, changed, check, context, patient, stored_keys, tenant_id,
+        self, changed, check, context, other, patient, stored_keys, tenant_id,
     };
     use crate::backends::cassandra::consistency::{assert_consistent, version_ids};
     use crate::backends::cassandra::session::Fault;
@@ -3815,6 +3932,259 @@ mod node_tests {
             .expect("the sweeper stops within 5 s")
             .unwrap();
         assert_eq!(version_ids(&backend, &t, "Patient", "p").await, vec![1, 2]);
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// SW3: a panic ends one unit of the running loop's work, not the loop. The loop's first read of a
+    /// slice panics, then the first try of the crashed create's intent; a later poll finishes it.
+    #[tokio::test]
+    async fn the_running_loop_outlives_a_panic_and_finishes_the_intent() {
+        let Some((looped, t, tenant, since)) = start_short_grace("sweeper-loop-panic").await else {
+            return;
+        };
+        looped.session.inject_fault_on_first_page(
+            StatementKind::Read,
+            "FROM pending_index_writes",
+            Fault::Panic,
+        );
+        looped
+            .session
+            .inject_fault(StatementKind::Read, "FROM resources WHERE", Fault::Panic);
+        // Another backend writes, so the faults reach the sweeper only.
+        let backend = harness::backend().await.expect("a second backend");
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(looped.clone().run_sweeper_with(
+            cancel.clone(),
+            SweepScope::Tenants(vec![t.clone()]),
+            false,
+        ));
+        let (b, ten) = (backend.clone(), tenant.clone());
+        crash(&backend, Checkpoint::AfterCas, &t, "p", 1, async move {
+            b.create(&ten, "Patient", patient(), test_fhir_version())
+                .await
+        })
+        .await;
+        let crashed = std::time::Instant::now();
+        // Grace 4 s, a 1 s poll, and 5 s before the panicked try's next one.
+        while !intents(&backend, &t, "p", since).await.is_empty() {
+            assert!(!task.is_finished(), "a panic ended the sweeper");
+            assert!(
+                crashed.elapsed() < Duration::from_secs(30),
+                "not healed after {:?}: {}",
+                crashed.elapsed(),
+                looped.sweeper_stats()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let stats = looped.sweeper_stats();
+        assert_eq!(
+            (stats.slice_errors, stats.invariant_violations, stats.done),
+            (1, 1, 1),
+            "{stats}"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the sweeper stops within 5 s")
+            .unwrap();
+        assert_eq!(rbt_rows(&backend, &t, "p").await.len(), 1);
+        assert_eq!(count(&backend, &tenant).await, 1);
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// Two creates, `p` and `q`, each crashed after its CAS, with nothing indexed.
+    async fn two_crashed_creates(backend: &Arc<CassandraBackend>, t: &str, tenant: &TenantContext) {
+        for (id, body) in [("p", patient()), ("q", other())] {
+            let (b, ten) = (backend.clone(), tenant.clone());
+            crash(backend, Checkpoint::AfterCas, t, id, 1, async move {
+                b.create(&ten, "Patient", body, test_fhir_version()).await
+            })
+            .await;
+        }
+    }
+
+    /// SW13 for a panic: only the try that panicked fails, and the poll finishes the other intent. The
+    /// one that panics every time, in the middle of its replay, is tried three times and keeps its row,
+    /// and a restart (a new state) finishes it.
+    #[tokio::test]
+    async fn an_intent_whose_try_panics_fails_alone_and_is_tried_three_times() {
+        let Some((backend, t, tenant, since)) = start("sweeper-try-panic").await else {
+            return;
+        };
+        let logs = Captured::default();
+        let _logging = logs.install();
+        two_crashed_creates(&backend, &t, &tenant).await;
+        let before = backend.sweeper_stats();
+        let start_mark = Utc::now() - chrono::Duration::minutes(2);
+        let state = SweepState::new(start_mark, CancellationToken::new());
+        let scope = SweepScope::Tenants(vec![t.clone()]);
+        let now = Utc::now() + chrono::Duration::seconds(40);
+        let mut left = Vec::new();
+        for (n, step) in [0, 6, 12, 18].into_iter().enumerate() {
+            // After the version row and before the index rows: a half-done replay.
+            if n < 3 {
+                backend.session.inject_fault(
+                    StatementKind::Write,
+                    "INSERT INTO resources_by_type",
+                    Fault::Panic,
+                );
+            }
+            let report = backend
+                .guarded_poll(&state, now + chrono::Duration::seconds(step), &scope)
+                .await
+                .expect("the panic does not reach the poll");
+            let (done, invariant, gave_up) = [(1, 1, 0), (0, 1, 0), (0, 1, 1), (0, 0, 0)][n];
+            assert_eq!(
+                (report.done, report.invariant, report.gave_up),
+                (done, invariant, gave_up),
+                "+{step} s: {report}"
+            );
+            assert_eq!(report.slice_errors, 0, "+{step} s: {report}");
+            left.push(count(&backend, &tenant).await);
+        }
+        assert_eq!(left, [1, 1, 1, 1], "the other intent is finished at once");
+        for shard in 0..16 {
+            assert!(state.mark(shard) > whole_ms(start_mark), "shard {shard}");
+        }
+        assert_eq!(
+            logs.count(
+                tracing::Level::ERROR,
+                "Background task iteration panicked; the task continues"
+            ),
+            3,
+            "{:?}",
+            logs.all()
+        );
+        assert_eq!(
+            logs.count(tracing::Level::ERROR, "a try of an intent panicked"),
+            3,
+            "{:?}",
+            logs.all()
+        );
+        let delta = backend.sweeper_stats().since(&before);
+        assert_eq!(
+            (delta.invariant_violations, delta.invariant_gave_up),
+            (3, 1),
+            "{delta}"
+        );
+        assert_eq!((delta.retries, delta.done), (2, 1), "{delta}");
+        assert_eq!(delta.retry_len, 0, "{delta}");
+        // Every permit the dropped tries held is back (RW4).
+        assert_eq!(backend.sweeper.in_flight.available_permits(), MAX_IN_FLIGHT);
+
+        let restarted = SweepState::new(start_mark, CancellationToken::new());
+        let report = backend.poll_once(&restarted, now, &scope).await;
+        assert_eq!((report.current, report.done), (1, 1), "{report}");
+        for id in ["p", "q"] {
+            assert!(intents(&backend, &t, id, since).await.is_empty(), "{id}");
+        }
+        assert_eq!(count(&backend, &tenant).await, 2);
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// SW8, SW10: a panic while a slice is read is a failed read. In a poll its shard alone keeps its
+    /// mark; in the startup scan the slice is held, and held again when its re-read panics. Each is read
+    /// again, and the intent is finished.
+    #[tokio::test]
+    async fn a_slice_whose_read_panics_is_read_again() {
+        let Some((backend, t, tenant, since)) = start("sweeper-slice-panic").await else {
+            return;
+        };
+        two_crashed_creates(&backend, &t, &tenant).await;
+        let scope = SweepScope::Tenants(vec![t.clone()]);
+        let panic_on_a_slice = || {
+            backend.session.inject_fault_on_first_page(
+                StatementKind::Read,
+                "FROM pending_index_writes",
+                Fault::Panic,
+            );
+        };
+
+        // The startup scan: all 16 slices of the first minute panic, whichever shards the intents are on.
+        let from = since;
+        let to = Utc::now() + chrono::Duration::milliseconds(1);
+        let state = SweepState::new(to, CancellationToken::new());
+        let slices = 16 * plan_slices(0, from, to, startup_slice()).len();
+        (0..slices).for_each(|_| panic_on_a_slice());
+        let report = backend.startup_scan(&state, from, to, &scope).await;
+        assert_eq!(
+            (report.slice_errors, report.done),
+            (slices as u64, 0),
+            "{report}"
+        );
+        assert_eq!(state.pending.lock().len(), slices);
+        // The held slices are due after 5 s; the polls' own window is still empty (its end is
+        // `now - grace`), so the panic hits a held slice.
+        let base = Utc::now();
+        panic_on_a_slice();
+        let report = backend
+            .poll_once(&state, base + chrono::Duration::seconds(6), &scope)
+            .await;
+        assert_eq!(report.slice_errors, 1, "{report}");
+        {
+            let held = state.pending.lock();
+            assert_eq!(held.len(), 1, "the slice that panicked is held again");
+            assert_eq!(held[0].failures, 2);
+        }
+        let report = backend
+            .poll_once(&state, base + chrono::Duration::seconds(17), &scope)
+            .await;
+        assert_eq!(report.slice_errors, 0, "{report}");
+        assert!(state.pending.lock().is_empty());
+        for id in ["p", "q"] {
+            assert!(intents(&backend, &t, id, since).await.is_empty(), "{id}");
+        }
+        assert_eq!(count(&backend, &tenant).await, 2);
+
+        // A poll: one shard's slice panics.
+        let start_mark = Utc::now() - chrono::Duration::minutes(2);
+        let state = SweepState::new(start_mark, CancellationToken::new());
+        let now = Utc::now() + chrono::Duration::seconds(40);
+        let kept = |state: &SweepState| {
+            (0..16)
+                .filter(|shard| state.mark(*shard) == whole_ms(start_mark))
+                .count()
+        };
+        panic_on_a_slice();
+        let report = backend.poll_once(&state, now, &scope).await;
+        assert_eq!(report.slice_errors, 1, "{report}");
+        assert_eq!(kept(&state), 1, "only the panicked slice's shard");
+        let lag = backend.sweeper_stats().lag_ms;
+        assert!(lag >= 160_000, "the kept mark shows as lag: {lag}");
+        backend.poll_once(&state, now, &scope).await;
+        assert_eq!(kept(&state), 0);
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// The backstop: a panic in the poll's own code, outside every slice and intent, ends that poll. The
+    /// state it leaves serves the next one, and the gauges are still set. The clock at `chrono`'s least
+    /// value makes `now - grace` panic without a hook in the poll.
+    #[tokio::test]
+    async fn a_poll_that_panics_leaves_a_state_the_next_poll_can_use() {
+        let Some((backend, t, tenant, since)) = start("sweeper-poll-panic").await else {
+            return;
+        };
+        two_crashed_creates(&backend, &t, &tenant).await;
+        let start_mark = Utc::now() - chrono::Duration::minutes(2);
+        let state = SweepState::new(start_mark, CancellationToken::new());
+        let scope = SweepScope::Tenants(vec![t.clone()]);
+        backend.sweeper.counters.set_lag_ms(7);
+        let report = backend
+            .guarded_poll(&state, DateTime::<Utc>::MIN_UTC, &scope)
+            .await;
+        assert_eq!(report, None);
+        assert_eq!(backend.sweeper_stats().lag_ms, 0, "set from the state");
+        assert_eq!(state.oldest_mark(), whole_ms(start_mark));
+
+        let now = Utc::now() + chrono::Duration::seconds(40);
+        let report = backend
+            .guarded_poll(&state, now, &scope)
+            .await
+            .expect("the next poll runs");
+        assert_eq!((report.current, report.done), (2, 2), "{report}");
+        for id in ["p", "q"] {
+            assert!(intents(&backend, &t, id, since).await.is_empty(), "{id}");
+        }
         assert_consistent(&check(&backend, &t).await);
     }
 

@@ -541,7 +541,7 @@ SELECT last_updated, id, version_id FROM uri_index
 
 `_id=a,b,c`: R1 for each id, concurrently (`read_batch`), one `resources (T,P,id)` partition per id. No index table and no tag check: the `resources` row is the truth. Drop absent and deleted rows, sort by `(last_updated DESC, id DESC)` in Rust, cut at the cursor. With other parameters, `_id` drives and each other token or URI parameter is a point read (5.8).
 
-**Several `_id` parameters are ANDed (G37).** Their id sets are intersected in Rust before any read, and only the intersection is point-read: `_id=a,b&_id=b` reads `b` only, and disjoint sets read nothing. `_id` is never checked against an index table. REST relies on this: under a `patient/` scope it appends `_id=<launch patient>` to every Patient search, "so `GET /Patient?_id=<other>` matches nothing rather than leaking" (`crates/rest/src/patient_compartment.rs:284-305`).
+**Several `_id` parameters are ANDed (G37).** Their id sets are intersected in Rust before any read, and only the intersection is point-read: `_id=a,b&_id=b` reads `b` only, and disjoint sets read nothing. `_id` is never checked against an index table. REST relies on this: under a `patient/` scope it appends `_id=<launch patient>` to every Patient search, "so `_id=<other>` matches nothing rather than leaking" (`crates/rest/src/patient_compartment.rs:284-305`).
 
 ### 5.5 `_lastUpdated`
 

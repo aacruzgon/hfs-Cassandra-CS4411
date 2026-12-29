@@ -5643,7 +5643,9 @@ where
 
 /// Cassandra flavor of the periodic registry refresh (#235).
 /// `HFS_SEARCH_PARAM_CACHE_TTL=0` disables it. A failed pass keeps serving
-/// the stale cache; the next tick retries.
+/// the stale cache; the next tick retries. A pass that panics is logged and
+/// counted by `background::guard` (#3065), and the loop goes on, as for the
+/// other backends.
 #[cfg(feature = "cassandra")]
 fn spawn_cassandra_search_param_refresh(
     backend: Arc<helios_persistence::backends::cassandra::CassandraBackend>,
@@ -5657,13 +5659,19 @@ fn spawn_cassandra_search_param_refresh(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match backend.refresh_stored_search_parameters().await {
-                Ok(stored) => {
+            match helios_observability::background::guard(
+                "search_param_refresh",
+                backend.refresh_stored_search_parameters(),
+            )
+            .await
+            {
+                Some(Ok(stored)) => {
                     tracing::debug!(stored, "SearchParameter registry refreshed from storage")
                 }
-                Err(e) => tracing::warn!(
+                Some(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
+                None => {}
             }
         }
     });

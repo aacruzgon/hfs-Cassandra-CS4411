@@ -206,8 +206,8 @@ These tests were written for one node, and on three a few fail for reasons
 that are expected today:
 
 - `node_runs_the_docker_cassandra_configuration` always fails. It fails at the
-  rack assertion (`cassandra_tests.rs:186`) if the query reaches another node,
-  and otherwise at the replication factor (`:205`), because the cluster's
+  rack assertion (`cassandra_tests.rs:259`) if the query reaches another node,
+  and otherwise at the replication factor (`:278`), because the cluster's
   keyspace is RF 3, not the single node's 1.
 The concurrent-write tests, those in `step3_suites`
 (`versioned_write_race_suite.rs`) and

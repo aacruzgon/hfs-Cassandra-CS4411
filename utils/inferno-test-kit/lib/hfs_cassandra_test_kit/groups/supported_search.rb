@@ -3,8 +3,10 @@ require 'cgi'
 module HfsCassandraTestKit
   # Group 3: the searches a Cassandra primary serves, and keyset paging that
   # follows `next` links (roadmap Step 8, "Inferno test kit", group 3). Not
-  # the terminology modifiers, whose failed expansion silently widens the
-  # result (coverage.md C8, HeliosSoftware/hfs#2019). Each test seeds its
+  # the terminology modifiers: since HeliosSoftware/hfs#3466 a failed
+  # expansion is an error under `Prefer: handling=strict`, and otherwise a
+  # 200 with a wider result and a warning entry that names the dropped
+  # parameter (coverage.md C8). Each test seeds its
   # own five Patients under a fresh `_tag`, which every search ANDs, so a
   # shared server's other data never matches. Must pass on Cassandra and on
   # PostgreSQL.

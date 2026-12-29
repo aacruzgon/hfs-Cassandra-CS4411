@@ -59,19 +59,20 @@
 //!
 //! An intent that failed goes to an in-memory list, retried after 5 s, 10 s,
 //! 20 s and so on up to 5 min, and dropped only 24 hours after it was
-//! enqueued. A bug (an invariant) is tried 3 times and then left on the
-//! intent row until its TTL. A write the node refused is tried 3 times 5 s
-//! apart, then every 5 min until the same 24 hours: it is the node's
-//! settings, not the stored rows, and an operator can fix those without
-//! restarting HFS (ADR-aacruzgon-0090). Its first three tries log at `error`,
-//! the third once more to say it is kept; later tries log at `warn`, the
-//! request path always at `error`. The list holds at most [`RETRY_LIST_CAP`]
-//! entries; when it is full the intent's shard keeps its mark, or its startup
-//! or held slice stays held, so a later poll reads it again. The poll, and
-//! the startup scan at most once a minute, log at `error` that the list is
-//! full (SW18). A refused write the full list cannot take is not counted
-//! toward its tries, though `invariant_violations` and `overflow` still count
-//! it, and logs at `warn`. SW13's count of a bug's tries off the list holds
+//! enqueued. A bug in the stored rows (an invariant) is tried 3 times and
+//! then left on the intent row until its TTL. A write the node refused, or a
+//! try that panicked, is tried 3 times 5 s apart, then every 5 min until the
+//! same 24 hours: its cause can go away while HFS runs, as when an operator
+//! fixes the node's settings (ADR-aacruzgon-0090). A refused write's first
+//! three tries log at `error`, the third once more to say it is kept; later
+//! tries log at `warn`, the request path always at `error`. The list holds at
+//! most [`RETRY_LIST_CAP`] entries; when it is full the intent's shard keeps
+//! its mark, or its startup or held slice stays held, so a later poll reads it
+//! again. The poll, and the startup scan at most once a minute, log at `error`
+//! that the list is full (SW18). A refused write or a panicked try the full
+//! list cannot take is not counted toward its tries, though
+//! `invariant_violations` and `overflow` still count it, and such a refused
+//! write logs at `warn`. SW13's count of a bug's tries off the list holds
 //! at most `GAVE_UP_CAP` (10,000) keys, the first counted first out: with
 //! more bugs than that failing at once past a full list, a bug can be evicted
 //! before its third try. How many give up then depends on how far past the
@@ -80,6 +81,24 @@
 //! (ADR-aacruzgon-0090). The rest are replayed on every poll, each try logged
 //! at `error`, until the list has room. The intent row is never deleted for a
 //! failure.
+//!
+//! # A panic ends one unit of work, not the sweeper (SW3)
+//!
+//! A panic is contained by [`background::guard`] in the smallest unit it hits, so it is handled as that
+//! unit's failure already is. The guard logs it at `error` and counts it in
+//! `hfs_background_task_panics_total{task="cassandra_index_sweeper"}`.
+//!
+//! - **One try of an intent:** a failed try ([`Invariant::Panicked`]). Its row stays in the outbox and the
+//!   retry list keeps it as it keeps a refused write (above), each try logged at `error`; the other
+//!   intents of the slice are not affected.
+//! - **The rest of a slice** (its read and its bookkeeping): a slice that could not be read. Its shard
+//!   keeps its mark, or a startup or held slice is held, and it is read again.
+//! - **The rest of a poll, or of the startup scan:** that poll or that scan ends, and the loop goes on.
+//!   The marks already moved cover finished shards only, so the next poll reads the others again. Held
+//!   slices the poll had taken and not yet held again are not read until a restart. A scan that ends
+//!   this way is not resumed; a restart scans again.
+//!
+//! What a dropped future had sent may still apply, as after a crash: it is replayed (SW22, below).
 //!
 //! # The load limit (RW4)
 //!
@@ -123,6 +142,7 @@ use cdrs_tokio::types::rows::Row;
 use cdrs_tokio::types::value::Value;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use helios_observability::background;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -161,6 +181,8 @@ const SWEEPER_TRIES: u32 = 1;
 const INVARIANT_TRIES: u32 = 3;
 /// SW18: entries the retry list holds at most (a chosen budget).
 pub(crate) const RETRY_LIST_CAP: usize = 10_000;
+/// The sweeper's `task` label in `hfs_background_task_panics_total`, whichever unit panicked.
+const PANIC_TASK: &str = "cassandra_index_sweeper";
 /// How often the loop logs its `info` summary when there was work (SW25).
 const SUMMARY_EVERY: Duration = Duration::from_secs(60);
 
@@ -337,10 +359,19 @@ pub(crate) enum Invariant {
     UnreadableRow,
     /// The version row or the index delta failed as `WriteFailure::Permanent`: no try can succeed.
     PermanentWrite,
+    /// The try panicked, wherever it was: what it had written is replayed by the next try (SW22).
+    Panicked,
 }
 
 impl Invariant {
-    /// "missing_version_row", "unreadable_keys", "write_ts", "unreadable_row", "permanent_write".
+    /// Whether an intent that keeps failing this way stays on the retry list until the horizon instead
+    /// of giving up after `INVARIANT_TRIES` (ADR-aacruzgon-0090): the cause can go away while HFS runs.
+    fn is_kept(self) -> bool {
+        matches!(self, Self::PermanentWrite | Self::Panicked)
+    }
+
+    /// "missing_version_row", "unreadable_keys", "write_ts", "unreadable_row", "permanent_write",
+    /// "panicked".
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::MissingVersionRow => "missing_version_row",
@@ -348,6 +379,7 @@ impl Invariant {
             Self::WriteTsMismatch => "write_ts",
             Self::UnreadableRow => "unreadable_row",
             Self::PermanentWrite => "permanent_write",
+            Self::Panicked => "panicked",
         }
     }
 }
@@ -404,7 +436,7 @@ pub(crate) struct RetryList {
     gave_up_order: std::collections::VecDeque<RetryKey>,
     /// Tries of intents that hit an invariant while the list was full, so the third still gives up
     /// (SW13): each key with the order it was first counted in, and its count. At most `GAVE_UP_CAP`.
-    /// A write the node refused is not counted here (ADR-aacruzgon-0090).
+    /// A write the node refused, or a try that panicked, is not counted here (ADR-aacruzgon-0090).
     overflow_tries: BTreeMap<RetryKey, (u64, u32)>,
     overflow_seen: u64,
 }
@@ -431,6 +463,10 @@ struct Entry {
     intent: Intent,
     failures: u32,
     invariant_failures: u32,
+    /// Whether the line that says a refused write is kept was logged for this entry, and the one for a
+    /// panicked try: each kind logs its own, once, even when the tries before were of the other kind.
+    refusal_told: bool,
+    panic_told: bool,
     next_at: DateTime<Utc>,
 }
 
@@ -444,8 +480,9 @@ pub(crate) enum Queued {
     GaveUp,
     /// Not added: the list is full. The caller holds its partition's mark (SW18).
     Overflow,
-    /// Kept: a write the node refused (`PermanentWrite`) for the third time or later, tried again at
-    /// `next_at`, `RETRY_MAX` on (ADR-aacruzgon-0090). `first` on the third, which logs at `error`.
+    /// Kept: a write the node refused (`PermanentWrite`), or a try that panicked (`Panicked`), at the
+    /// entry's third invariant failure or later, tried again at `next_at`, `RETRY_MAX` on
+    /// (ADR-aacruzgon-0090). `first` the first time for that kind, which logs at `error`.
     Refused { next_at: DateTime<Utc>, first: bool },
 }
 
@@ -481,9 +518,10 @@ impl RetryList {
     /// Records a failed try at `now`. Backoff after the k-th transient failure: `min(RETRY_FIRST x 2^(k-1), RETRY_MAX)`;
     /// an invariant failure is retried after `RETRY_FIRST` and counts toward `INVARIANT_TRIES`. A write the node
     /// refused (`PermanentWrite`) is not a bug in the stored rows but the node's settings, which an operator can
-    /// fix without restarting HFS: after its third try it stays on the list, tried every `RETRY_MAX`, until the
-    /// retry horizon (SW18; ADR-aacruzgon-0090). It never gives up, and a full list holds its mark as for a
-    /// transient failure.
+    /// fix without restarting HFS, and what made a try panic can go away too: after its third try such an intent
+    /// stays on the list, tried every `RETRY_MAX`, until the retry horizon (SW18; ADR-aacruzgon-0090). It never
+    /// gives up, and a full list holds its mark as for a transient failure. All invariant failures of an entry
+    /// share one count, and the one that reaches `INVARIANT_TRIES` decides.
     pub(crate) fn failed(
         &mut self,
         intent: Intent,
@@ -497,12 +535,11 @@ impl RetryList {
         }
         if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
             // A bug is tried three times however full the list is (SW13), while at most `GAVE_UP_CAP`
-            // fail at once (past that, see the module doc); a transient failure, or a write the node
-            // refused, holds the mark (SW18) and is not counted toward its tries. A refused write off
-            // the list logs at `warn` (`refusal_log`); the "retry list is full" line is the `error`
-            // (ADR-aacruzgon-0090).
-            if matches!(failure, Failure::Invariant(invariant) if invariant != Invariant::PermanentWrite)
-            {
+            // fail at once (past that, see the module doc); a transient failure, a write the node
+            // refused, or a panicked try holds the mark (SW18) and is not counted toward its tries. A
+            // refused write off the list logs at `warn` (`refusal_log`); the "retry list is full" line
+            // is the `error` (ADR-aacruzgon-0090).
+            if matches!(failure, Failure::Invariant(invariant) if !invariant.is_kept()) {
                 let seen = self.overflow_seen;
                 let tries = {
                     let (_, tries) = self.overflow_tries.entry(key.clone()).or_insert((seen, 0));
@@ -536,6 +573,8 @@ impl RetryList {
             intent,
             failures: 0,
             invariant_failures: 0,
+            refusal_told: false,
+            panic_told: false,
             next_at: now,
         });
         match failure {
@@ -543,13 +582,18 @@ impl RetryList {
                 entry.failures += 1;
                 entry.next_at = now + backoff(entry.failures);
             }
-            Failure::Invariant(Invariant::PermanentWrite) => {
+            Failure::Invariant(invariant) if invariant.is_kept() => {
                 entry.invariant_failures += 1;
                 if entry.invariant_failures >= INVARIANT_TRIES {
                     entry.next_at = now + retry_max();
+                    let told = if invariant == Invariant::Panicked {
+                        &mut entry.panic_told
+                    } else {
+                        &mut entry.refusal_told
+                    };
                     return Queued::Refused {
                         next_at: entry.next_at,
-                        first: entry.invariant_failures == INVARIANT_TRIES,
+                        first: !std::mem::replace(told, true),
                     };
                 }
                 entry.next_at = now + retry_first();
@@ -570,16 +614,15 @@ impl RetryList {
         }
     }
 
-    /// The level the next try of `intent` logs a refused write at (ADR-aacruzgon-0090): `warn` once the
-    /// list has counted `INVARIANT_TRIES` invariant failures for its entry, since the third refusal
-    /// already logged at `error` that the sweeper keeps trying (only a refused write gets that far
-    /// without giving up), and `warn` when it has no entry and the list is full, so a refusal could not
-    /// be queued: it is not counted toward its tries (`invariant_violations` and `overflow` still count
-    /// it), and the "retry list is full" line is the `error`. `error` otherwise, and the request path
-    /// always logs at `error`.
+    /// The level the next try of `intent` logs a refused write at (ADR-aacruzgon-0090): `warn` once a
+    /// refusal of its entry logged at `error` that the sweeper keeps trying (at its third invariant
+    /// failure, or later when the ones before were panics), and `warn` when it has no entry and the list
+    /// is full, so a refusal could not be queued: it is not counted toward its tries
+    /// (`invariant_violations` and `overflow` still count it), and the "retry list is full" line is the
+    /// `error`. `error` otherwise, and the request path always logs at `error`.
     pub(crate) fn refusal_log(&self, intent: &Intent) -> RefusalLog {
         match self.entries.get(&retry_key(intent)) {
-            Some(entry) if entry.invariant_failures >= INVARIANT_TRIES => RefusalLog::Warn,
+            Some(entry) if entry.refusal_told => RefusalLog::Warn,
             Some(_) => RefusalLog::Error,
             None if self.entries.len() >= self.cap => RefusalLog::Warn,
             None => RefusalLog::Error,
@@ -752,7 +795,7 @@ sweeper_counters! {
         polls,
         /// Slices of I3 read, or tried.
         slices_read,
-        /// Slices whose read failed.
+        /// Slices whose read failed, or whose handling panicked.
         slice_errors,
         /// Node warnings that mentioned tombstones on I3 reads (SW10).
         tombstone_warnings,
@@ -776,7 +819,7 @@ sweeper_counters! {
         retry_expired,
         /// Failed intents the full retry list could not take.
         overflow,
-        /// Invariant violations (SW13), read errors of the outbox rows included.
+        /// Invariant violations (SW13), read errors of the outbox rows and panicked tries included.
         invariant_violations,
         /// Retry entries dropped after their third invariant failure.
         invariant_gave_up,
@@ -890,6 +933,10 @@ pub(crate) struct SweeperShared {
     pub(crate) counters: SweeperCounters,
     in_flight: tokio::sync::Semaphore,
     startup_in_flight: tokio::sync::Semaphore,
+    /// Sites whose next pass panics once ([`Self::injected_panic`]), for the guards around code no
+    /// statement fault reaches (tests only).
+    #[cfg(test)]
+    panics: parking_lot::Mutex<Vec<&'static str>>,
 }
 
 impl Default for SweeperShared {
@@ -898,6 +945,8 @@ impl Default for SweeperShared {
             counters: SweeperCounters::default(),
             in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
             startup_in_flight: tokio::sync::Semaphore::new(STARTUP_IN_FLIGHT),
+            #[cfg(test)]
+            panics: parking_lot::Mutex::default(),
         }
     }
 }
@@ -909,6 +958,17 @@ pub(crate) struct Permits<'a> {
 }
 
 impl SweeperShared {
+    /// Panics if a test asked for one at `site`, once.
+    #[cfg(test)]
+    fn injected_panic(&self, site: &'static str) {
+        let mut panics = self.panics.lock();
+        if let Some(at) = panics.iter().position(|armed| *armed == site) {
+            panics.remove(at);
+            drop(panics);
+            panic!("an injected panic at {site}");
+        }
+    }
+
     /// `n` permits (clamped to 1..=8) of `in_flight`; a `Startup` caller first takes `n` of `startup_in_flight`.
     /// Held until the returned guard drops. The semaphores are never closed, so `expect` is allowed here.
     pub(crate) async fn permits(&self, rank: Rank, n: usize) -> Permits<'_> {
@@ -1195,9 +1255,19 @@ impl CassandraBackend {
                 return;
             }
             let began = std::time::Instant::now();
-            let report = self
-                .startup_scan(&state, started - startup_window(), started - grace, &scope)
-                .await;
+            // The scan shares the loop's task, so a panic here would end the loop too.
+            let Some(report) = background::guard(
+                PANIC_TASK,
+                self.startup_scan(&state, started - startup_window(), started - grace, &scope),
+            )
+            .await
+            else {
+                tracing::error!(
+                    "the startup scan panicked and is not resumed; intents it had not read wait for \
+                     the next restart"
+                );
+                return;
+            };
             let took_ms = began.elapsed().as_millis() as u64;
             self.sweeper.counters.set_startup_scan_ms(took_ms);
             tracing::info!(
@@ -1219,7 +1289,12 @@ impl CassandraBackend {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(poll) => {}
                 }
-                let report = self.poll_once(&state, Utc::now(), &scope).await;
+                // `None` after a panic, which the guard logged: nothing to report, and the lag below
+                // still tells whether the marks move.
+                let report = self
+                    .guarded_poll(&state, Utc::now(), &scope)
+                    .await
+                    .unwrap_or_default();
                 let unfinished = report.failed
                     + report.invariant
                     + report.overflow
@@ -1263,6 +1338,29 @@ impl CassandraBackend {
         tracing::info!("index sweeper stopped");
     }
 
+    /// [`Self::poll_once`], a panic ending only this poll. `None` then, with the gauges set as at a
+    /// poll's end, so that the lag keeps growing while polls panic.
+    async fn guarded_poll(
+        &self,
+        state: &SweepState,
+        now: DateTime<Utc>,
+        scope: &SweepScope,
+    ) -> Option<SweepReport> {
+        let report = background::guard(PANIC_TASK, self.poll_once(state, now, scope)).await;
+        if report.is_none() {
+            self.set_gauges(state, now);
+        }
+        report
+    }
+
+    /// The gauges a poll at `now` leaves: the retry list's length and the oldest mark's lag.
+    fn set_gauges(&self, state: &SweepState, now: DateTime<Utc>) {
+        let retry_len = state.retry.lock().len() as u64;
+        self.sweeper.counters.set_retry_len(retry_len);
+        let lag = (now - state.oldest_mark()).num_milliseconds().max(0) as u64;
+        self.sweeper.counters.set_lag_ms(lag);
+    }
+
     /// SW8: one poll at `now`. Each shard reads `plan_slices(s, mark(s), now - grace, POLL_SLICE)`; then the due retries.
     pub(crate) async fn poll_once(
         &self,
@@ -1271,6 +1369,8 @@ impl CassandraBackend {
         scope: &SweepScope,
     ) -> SweepReport {
         self.sweeper.counters.polled();
+        #[cfg(test)]
+        self.sweeper.injected_panic("poll");
         let grace = chrono::Duration::from_std(self.config.sweeper_grace())
             .unwrap_or(chrono::Duration::MAX);
         let to = whole_ms(now - grace);
@@ -1354,10 +1454,7 @@ impl CassandraBackend {
             retried.intents = 0;
             report.absorb(&retried);
         }
-        let retry_len = state.retry.lock().len() as u64;
-        self.sweeper.counters.set_retry_len(retry_len);
-        let lag = (now - state.oldest_mark()).num_milliseconds().max(0) as u64;
-        self.sweeper.counters.set_lag_ms(lag);
+        self.set_gauges(state, now);
         report
     }
 
@@ -1369,6 +1466,8 @@ impl CassandraBackend {
         to: DateTime<Utc>,
         scope: &SweepScope,
     ) -> SweepReport {
+        #[cfg(test)]
+        self.sweeper.injected_panic("startup scan");
         self.scan_window(from, to, scope, Rank::Startup, Some(state), &state.cancel)
             .await
     }
@@ -1476,8 +1575,43 @@ impl CassandraBackend {
         })
     }
 
-    /// One slice: read it, keep the intents in scope, try each.
+    /// [`Self::sweep_slice`], a panic in it taken as a slice that could not be read, so its shard keeps
+    /// its mark, or the slice is held. The intents it had settled stay settled: finished ones are gone
+    /// from the outbox, and the retry list owns the failed ones.
     async fn handle_slice(
+        &self,
+        slice: &Slice,
+        rank: Rank,
+        scope: &SweepScope,
+        state: Option<&SweepState>,
+        now: DateTime<Utc>,
+    ) -> SliceOutcome {
+        let swept =
+            background::guard(PANIC_TASK, self.sweep_slice(slice, rank, scope, state, now)).await;
+        swept.unwrap_or_else(|| {
+            self.sweeper.counters.slice_failed();
+            tracing::error!(
+                bucket = %slice.bucket,
+                shard = slice.shard,
+                from = %slice.from,
+                to = %slice.to,
+                "handling an outbox slice panicked; it is read again"
+            );
+            SliceOutcome {
+                slice: slice.clone(),
+                report: SweepReport {
+                    slices: 1,
+                    slice_errors: 1,
+                    ..SweepReport::default()
+                },
+                read_ok: false,
+                overflow: false,
+            }
+        })
+    }
+
+    /// One slice: read it, keep the intents in scope, try each.
+    async fn sweep_slice(
         &self,
         slice: &Slice,
         rank: Rank,
@@ -1552,7 +1686,10 @@ impl CassandraBackend {
                     if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
                         return None;
                     }
-                    Some((intent, self.try_intent(intent, rank, refusal).await))
+                    // Boxed: a slice's futures are all built before the first runs, so each is kept small.
+                    let tried = Box::pin(self.try_intent(intent, rank, refusal));
+                    let result = background::guard(PANIC_TASK, tried).await;
+                    Some((intent, result.unwrap_or_else(|| self.panicked(intent))))
                 }
             })
             .collect();
@@ -1564,6 +1701,27 @@ impl CassandraBackend {
             }
         }
         overflow
+    }
+
+    /// The result of a try that panicked, its case unknown. The guard has logged the panic; this line
+    /// names the intent.
+    fn panicked(&self, intent: &Intent) -> IntentResult {
+        let invariant = Invariant::Panicked;
+        self.sweeper.counters.invariant();
+        tracing::error!(
+            tenant_id = %intent.tenant_id,
+            resource_type = %intent.resource_type,
+            id = %intent.id,
+            version_id = intent.version_id,
+            invariant = invariant.as_str(),
+            "a try of an intent panicked; its row is kept in the outbox"
+        );
+        IntentResult {
+            case: None,
+            result: Err(Failure::Invariant(invariant)),
+            index: IndexWriteStats::default(),
+            noop: false,
+        }
     }
 
     /// Counts one try into `report`, and updates the retry list. True on `Queued::Overflow`.
@@ -1614,7 +1772,16 @@ impl CassandraBackend {
         match queued {
             Queued::Retry { .. } => false,
             Queued::Refused { first, .. } => {
-                if first {
+                if first && failure == Failure::Invariant(Invariant::Panicked) {
+                    tracing::error!(
+                        tenant_id = %intent.tenant_id,
+                        resource_type = %intent.resource_type,
+                        id = %intent.id,
+                        version_id = intent.version_id,
+                        "an intent keeps failing, its last try by a panic; the sweeper tries it again \
+                         every 5 minutes until 24 hours after it was enqueued"
+                    );
+                } else if first {
                     tracing::error!(
                         tenant_id = %intent.tenant_id,
                         resource_type = %intent.resource_type,
@@ -2460,6 +2627,76 @@ mod tests {
         assert_eq!(bugs.refusal_log(&m), RefusalLog::Error);
     }
 
+    /// A panicked try on the retry list: ADR-aacruzgon-0090's schedule, and its one count of an entry's
+    /// invariant failures shared with refused writes and data bugs. Whichever kind reaches the third
+    /// decides, a data bug past it gives up at once, and each kept kind says once that it is kept, so
+    /// that a refusal after three panics is still logged at `error`.
+    #[test]
+    fn a_panicked_try_is_kept_like_a_refused_write_and_shares_its_count() {
+        let t0 = at("2026-11-22T10:00:00Z");
+        let panicked = Failure::Invariant(Invariant::Panicked);
+        let refused = Failure::Invariant(Invariant::PermanentWrite);
+        let missing = Failure::Invariant(Invariant::MissingVersionRow);
+        let five = Queued::Retry {
+            next_at: t0 + chrono::Duration::seconds(5),
+        };
+        let kept = |first| Queued::Refused {
+            next_at: t0 + chrono::Duration::minutes(5),
+            first,
+        };
+        let run = |failures: &[Failure]| -> Vec<Queued> {
+            let mut list = RetryList::new(RETRY_LIST_CAP);
+            failures
+                .iter()
+                .map(|failure| list.failed(intent("i", t0), *failure, t0))
+                .collect()
+        };
+        assert_eq!(
+            run(&[panicked, panicked, panicked, panicked]),
+            [five, five, kept(true), kept(false)]
+        );
+        assert_eq!(
+            run(&[panicked, panicked, panicked, refused, refused, panicked]),
+            [five, five, kept(true), kept(true), kept(false), kept(false)]
+        );
+        assert_eq!(
+            run(&[refused, refused, refused, panicked, panicked]),
+            [five, five, kept(true), kept(true), kept(false)]
+        );
+        assert_eq!(
+            run(&[missing, missing, panicked, missing]),
+            [five, five, kept(true), Queued::GaveUp]
+        );
+        assert_eq!(
+            run(&[panicked, panicked, missing]),
+            [five, five, Queued::GaveUp]
+        );
+
+        // The level of a refusal after three panics: `error` until one has said it is kept.
+        let i = intent("i", t0);
+        let mut list = RetryList::new(RETRY_LIST_CAP);
+        for _ in 0..3 {
+            list.failed(i.clone(), panicked, t0);
+        }
+        assert_eq!(list.refusal_log(&i), RefusalLog::Error);
+        list.failed(i.clone(), refused, t0);
+        assert_eq!(list.refusal_log(&i), RefusalLog::Warn);
+        assert_eq!(
+            list.failed(i.clone(), panicked, t0 + chrono::Duration::hours(24)),
+            Queued::Expired
+        );
+        assert_eq!(list.len(), 0);
+
+        // A full list cannot take it: it holds its mark, is not counted, and never gives up.
+        let mut full = RetryList::new(1);
+        full.failed(intent("a", t0), Failure::Transient("index"), t0);
+        for _ in 0..4 {
+            assert_eq!(full.failed(i.clone(), panicked, t0), Queued::Overflow);
+        }
+        assert!(!full.owns(&i, t0));
+        assert!(full.overflow_tries.is_empty());
+    }
+
     /// ADR-aacruzgon-0090 and SW13 on a full list: refused writes the list cannot take are not counted
     /// toward their tries, so a data bug among them still gives up on its third try even with more
     /// refusals than `GAVE_UP_CAP` (more bugs than that may not, depending on how far past the cap
@@ -2723,7 +2960,7 @@ mod node_tests {
     use super::*;
     use crate::backends::cassandra::checkpoint::Checkpoint;
     use crate::backends::cassandra::consistency::harness::{
-        self, changed, check, context, patient, stored_keys, tenant_id,
+        self, changed, check, context, other, patient, stored_keys, tenant_id,
     };
     use crate::backends::cassandra::consistency::{assert_consistent, version_ids};
     use crate::backends::cassandra::session::Fault;
@@ -3815,6 +4052,288 @@ mod node_tests {
             .expect("the sweeper stops within 5 s")
             .unwrap();
         assert_eq!(version_ids(&backend, &t, "Patient", "p").await, vec![1, 2]);
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// SW3: a panic ends one unit of the running loop's work, not the loop. The startup scan panics, then
+    /// the first poll, a slice read, and the first try of the crashed create's intent; a later poll
+    /// finishes it.
+    #[tokio::test]
+    async fn the_running_loop_outlives_a_panic_and_finishes_the_intent() {
+        let Some((looped, t, tenant, since)) = start_short_grace("sweeper-loop-panic").await else {
+            return;
+        };
+        *looped.sweeper.panics.lock() = vec!["startup scan", "poll"];
+        looped.session.inject_fault_on_first_page(
+            StatementKind::Read,
+            "FROM pending_index_writes",
+            Fault::Panic,
+        );
+        looped
+            .session
+            .inject_fault(StatementKind::Read, "FROM resources WHERE", Fault::Panic);
+        // Another backend writes, so the faults reach the sweeper only.
+        let backend = harness::backend().await.expect("a second backend");
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(looped.clone().run_sweeper_with(
+            cancel.clone(),
+            SweepScope::Tenants(vec![t.clone()]),
+            true,
+        ));
+        let (b, ten) = (backend.clone(), tenant.clone());
+        crash(&backend, Checkpoint::AfterCas, &t, "p", 1, async move {
+            b.create(&ten, "Patient", patient(), test_fhir_version())
+                .await
+        })
+        .await;
+        let crashed = std::time::Instant::now();
+        // Grace 4 s, a 1 s poll, and 5 s before the panicked try's next one.
+        while !intents(&backend, &t, "p", since).await.is_empty() {
+            assert!(!task.is_finished(), "a panic ended the sweeper");
+            assert!(
+                crashed.elapsed() < Duration::from_secs(30),
+                "not healed after {:?}: {}",
+                crashed.elapsed(),
+                looped.sweeper_stats()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let stats = looped.sweeper_stats();
+        assert!(looped.sweeper.panics.lock().is_empty(), "both panicked");
+        assert_eq!(stats.startup_slices, 0, "the scan is not resumed: {stats}");
+        assert_eq!(
+            (stats.slice_errors, stats.invariant_violations, stats.done),
+            (1, 1, 1),
+            "{stats}"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the sweeper stops within 5 s")
+            .unwrap();
+        assert_eq!(rbt_rows(&backend, &t, "p").await.len(), 1);
+        assert_eq!(count(&backend, &tenant).await, 1);
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// Two creates, `p` and `q`, each crashed after its CAS, with nothing indexed.
+    async fn two_crashed_creates(backend: &Arc<CassandraBackend>, t: &str, tenant: &TenantContext) {
+        for (id, body) in [("p", patient()), ("q", other())] {
+            let (b, ten) = (backend.clone(), tenant.clone());
+            crash(backend, Checkpoint::AfterCas, t, id, 1, async move {
+                b.create(&ten, "Patient", body, test_fhir_version()).await
+            })
+            .await;
+        }
+    }
+
+    /// ADR-aacruzgon-0090's schedule for a panic: only the try that panicked fails, and the poll finishes
+    /// the other intent. The one that keeps panicking, in the middle of its replay, is tried three times
+    /// 5 s apart and then every 5 minutes, never given up, each try logged at `error`; once the cause is
+    /// gone, the same sweeper finishes it.
+    #[tokio::test]
+    async fn an_intent_whose_tries_panic_fails_alone_and_is_retried_until_it_is_finished() {
+        let Some((backend, t, tenant, since)) = start("sweeper-try-panic").await else {
+            return;
+        };
+        let logs = Captured::default();
+        let _logging = logs.install();
+        two_crashed_creates(&backend, &t, &tenant).await;
+        let before = backend.sweeper_stats();
+        let start_mark = Utc::now() - chrono::Duration::minutes(2);
+        let state = SweepState::new(start_mark, CancellationToken::new());
+        let scope = SweepScope::Tenants(vec![t.clone()]);
+        let now = Utc::now() + chrono::Duration::seconds(40);
+        // Seconds, whether a try is due and panics, and the poll's (done, invariant).
+        for (step, panics, expected) in [
+            (0, true, (1, 1)),
+            (6, true, (0, 1)),
+            (12, true, (0, 1)),
+            (18, false, (0, 0)),
+            (12 + 299, false, (0, 0)),
+            (12 + 301, true, (0, 1)),
+            (12 + 301 + 299, false, (0, 0)),
+        ] {
+            // After the version row and before the index rows: a half-done replay.
+            if panics {
+                backend.session.inject_fault(
+                    StatementKind::Write,
+                    "INSERT INTO resources_by_type",
+                    Fault::Panic,
+                );
+            }
+            let report = backend
+                .guarded_poll(&state, now + chrono::Duration::seconds(step), &scope)
+                .await
+                .expect("the panic does not reach the poll");
+            assert_eq!(
+                (report.done, report.invariant),
+                expected,
+                "+{step} s: {report}"
+            );
+            assert_eq!(
+                (report.gave_up, report.slice_errors),
+                (0, 0),
+                "+{step} s: {report}"
+            );
+            assert_eq!(state.retry.lock().len(), 1, "+{step} s: kept");
+            assert_eq!(
+                count(&backend, &tenant).await,
+                1,
+                "the other intent is finished at once"
+            );
+        }
+        for shard in 0..16 {
+            assert!(state.mark(shard) > whole_ms(start_mark), "shard {shard}");
+        }
+        for (text, times) in [
+            ("Background task iteration panicked; the task continues", 4),
+            ("a try of an intent panicked", 4),
+            ("an intent keeps failing, its last try by a panic", 1),
+            ("the node refused an intent's writes", 0),
+        ] {
+            assert_eq!(
+                logs.count(tracing::Level::ERROR, text),
+                times,
+                "{text}: {:?}",
+                logs.all()
+            );
+        }
+        let delta = backend.sweeper_stats().since(&before);
+        assert_eq!(
+            (
+                delta.invariant_violations,
+                delta.invariant_gave_up,
+                delta.retries,
+                delta.done
+            ),
+            (4, 0, 4, 1),
+            "{delta}"
+        );
+        // Every permit the dropped tries held is back (RW4).
+        assert_eq!(backend.sweeper.in_flight.available_permits(), MAX_IN_FLIGHT);
+
+        // The cause is gone: the next retry of the same sweeper finishes the intent.
+        let report = backend
+            .guarded_poll(
+                &state,
+                now + chrono::Duration::seconds(12 + 301 + 301),
+                &scope,
+            )
+            .await
+            .expect("no panic");
+        assert_eq!((report.current, report.done), (1, 1), "{report}");
+        assert_eq!(state.retry.lock().len(), 0);
+        for id in ["p", "q"] {
+            assert!(intents(&backend, &t, id, since).await.is_empty(), "{id}");
+        }
+        assert_eq!(count(&backend, &tenant).await, 2);
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// SW8, SW10: a panic while a slice is read is a failed read. In a poll its shard alone keeps its
+    /// mark; in the startup scan the slice is held, and held again when its re-read panics. Each is read
+    /// again, and the intent is finished.
+    #[tokio::test]
+    async fn a_slice_whose_read_panics_is_read_again() {
+        let Some((backend, t, tenant, since)) = start("sweeper-slice-panic").await else {
+            return;
+        };
+        two_crashed_creates(&backend, &t, &tenant).await;
+        let scope = SweepScope::Tenants(vec![t.clone()]);
+        let panic_on_a_slice = || {
+            backend.session.inject_fault_on_first_page(
+                StatementKind::Read,
+                "FROM pending_index_writes",
+                Fault::Panic,
+            );
+        };
+
+        // The startup scan: all 16 slices of the first minute panic, whichever shards the intents are on.
+        let from = since;
+        let to = Utc::now() + chrono::Duration::milliseconds(1);
+        let state = SweepState::new(to, CancellationToken::new());
+        let slices = 16 * plan_slices(0, from, to, startup_slice()).len();
+        (0..slices).for_each(|_| panic_on_a_slice());
+        let report = backend.startup_scan(&state, from, to, &scope).await;
+        assert_eq!(
+            (report.slice_errors, report.done),
+            (slices as u64, 0),
+            "{report}"
+        );
+        assert_eq!(state.pending.lock().len(), slices);
+        // The held slices are due after 5 s; the polls' own window is still empty (its end is
+        // `now - grace`), so the panic hits a held slice.
+        let base = Utc::now();
+        panic_on_a_slice();
+        let report = backend
+            .poll_once(&state, base + chrono::Duration::seconds(6), &scope)
+            .await;
+        assert_eq!(report.slice_errors, 1, "{report}");
+        {
+            let held = state.pending.lock();
+            assert_eq!(held.len(), 1, "the slice that panicked is held again");
+            assert_eq!(held[0].failures, 2);
+        }
+        let report = backend
+            .poll_once(&state, base + chrono::Duration::seconds(17), &scope)
+            .await;
+        assert_eq!(report.slice_errors, 0, "{report}");
+        assert!(state.pending.lock().is_empty());
+        for id in ["p", "q"] {
+            assert!(intents(&backend, &t, id, since).await.is_empty(), "{id}");
+        }
+        assert_eq!(count(&backend, &tenant).await, 2);
+
+        // A poll: one shard's slice panics.
+        let start_mark = Utc::now() - chrono::Duration::minutes(2);
+        let state = SweepState::new(start_mark, CancellationToken::new());
+        let now = Utc::now() + chrono::Duration::seconds(40);
+        let kept = |state: &SweepState| {
+            (0..16)
+                .filter(|shard| state.mark(*shard) == whole_ms(start_mark))
+                .count()
+        };
+        panic_on_a_slice();
+        let report = backend.poll_once(&state, now, &scope).await;
+        assert_eq!(report.slice_errors, 1, "{report}");
+        assert_eq!(kept(&state), 1, "only the panicked slice's shard");
+        let lag = backend.sweeper_stats().lag_ms;
+        assert!(lag >= 160_000, "the kept mark shows as lag: {lag}");
+        backend.poll_once(&state, now, &scope).await;
+        assert_eq!(kept(&state), 0);
+        assert_consistent(&check(&backend, &t).await);
+    }
+
+    /// The backstop: a panic in the poll's own code, outside every slice and intent, ends that poll. The
+    /// state it leaves serves the next one, and the gauges are still set. The clock at `chrono`'s least
+    /// value makes `now - grace` panic without a hook in the poll.
+    #[tokio::test]
+    async fn a_poll_that_panics_leaves_a_state_the_next_poll_can_use() {
+        let Some((backend, t, tenant, since)) = start("sweeper-poll-panic").await else {
+            return;
+        };
+        two_crashed_creates(&backend, &t, &tenant).await;
+        let start_mark = Utc::now() - chrono::Duration::minutes(2);
+        let state = SweepState::new(start_mark, CancellationToken::new());
+        let scope = SweepScope::Tenants(vec![t.clone()]);
+        backend.sweeper.counters.set_lag_ms(7);
+        let report = backend
+            .guarded_poll(&state, DateTime::<Utc>::MIN_UTC, &scope)
+            .await;
+        assert_eq!(report, None);
+        assert_eq!(backend.sweeper_stats().lag_ms, 0, "set from the state");
+        assert_eq!(state.oldest_mark(), whole_ms(start_mark));
+
+        let now = Utc::now() + chrono::Duration::seconds(40);
+        let report = backend
+            .guarded_poll(&state, now, &scope)
+            .await
+            .expect("the next poll runs");
+        assert_eq!((report.current, report.done), (2, 2), "{report}");
+        for id in ["p", "q"] {
+            assert!(intents(&backend, &t, id, since).await.is_empty(), "{id}");
+        }
         assert_consistent(&check(&backend, &t).await);
     }
 

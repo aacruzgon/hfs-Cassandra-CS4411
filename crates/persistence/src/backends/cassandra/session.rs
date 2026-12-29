@@ -914,6 +914,7 @@ impl From<TimeoutWriteType> for cdrs_tokio::frame::message_error::WriteType {
 /// | `TimeOutWithoutApplying` | `WriteTimeout`/`BATCH_LOG`, not applied: the batchlog write timed out, and the batch never reached it |
 /// | `ApplyLate` | `WriteTimeout` with its `write_type` now, applied just before the next statement of kind `before`: the batchlog's replay (`BatchLog`, then applied, is what a three-node cluster showed, IW15) |
 /// | `PassThrough` | sent as usual |
+/// | `Panic` | panics, not sent |
 /// | every other fault | the same error as for one statement, not applied |
 ///
 /// A real `BATCH_LOG` timeout says only that the batchlog write timed out:
@@ -987,6 +988,8 @@ pub(crate) enum Fault {
     /// until its caller drops it, as behind a stalled coordinator. A test
     /// holds a write this way to cut its caller at a deadline after it began.
     Hold,
+    /// Panic in the caller's task without sending: a bug anywhere under the statement's caller.
+    Panic,
 }
 
 #[cfg(test)]
@@ -1140,6 +1143,7 @@ mod faults {
                     );
                 }
                 Fault::Hold => std::future::pending::<()>().await,
+                Fault::Panic => panic!("an injected panic"),
                 Fault::TimeOutWithoutApplying | Fault::FailWithCasTimeout => {}
             }
             let (consistency, write_type) = match fault {
@@ -1210,6 +1214,7 @@ mod faults {
                     unreachable!("an injected foreign row is for reads, not a batch")
                 }
                 Fault::Hold => std::future::pending().await,
+                Fault::Panic => panic!("an injected panic"),
             })
         }
     }
